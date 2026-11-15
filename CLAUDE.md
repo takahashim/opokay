@@ -14,7 +14,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 
 ## 現状 (2026-11-15 時点)
 
-- **開発の中心は Qwen3.5-4B** (ユーザーの決定。手元は lmstudio の Q8_0)。27B は節目の検証用。
+- **開発の中心は Qwen3.5-9B の Q4_K_M** (ユーザーの決定、`lmstudio-community/Qwen3.5-9B-GGUF`、§8.14)。27B は節目の検証用。
 
 - 済: フォーク、llama.cpp の基準取り、`crates/yaxen-qwen35` (f32 の CPU 参照、HF と一致)、
   Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)、PLaMo の経路の削除 (§8.10)。
@@ -25,7 +25,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 長い文脈のデコードは split-K で 16k でも 4.1 tok/s。長いプリフィルは遅い (16k で 38 tok/s、§8.12)。
 - P3 (§8.13): スナップショット (会話の 2 ターン目以降は前のターンを流し直さない)、複数系列のエンジン、`yaxen` コマンド
   (`chat`、OpenAI 互換の `serve`)。
-- 次の候補: 4B Q4_K_M (要ダウンロード 約 2.7 GB)、P4 の投機的デコード、長いプロンプトのプリフィル、KV の f16。
+- 次の候補: MTP による自己投機 (9B の MTP は HF の safetensors にだけある)、出力行列の Q4_K 化、Q5_K の GPU カーネル、
+  長いプロンプトのプリフィル、KV の f16。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 
@@ -61,7 +62,7 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - モデル (HF キャッシュ `~/.cache/huggingface/hub`): Qwen/Qwen3.5-0.8B、Qwen/Qwen3.5-4B (safetensors)、
   Qwen/Qwen3.8-27B (トークナイザと設定だけ、重みなし)、lmstudio-community/Qwen3.8-27B-GGUF の Q4_K_M
   (yaxen の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので yaxen では読めない)、
-  unsloth/Qwen3.5-0.8B-GGUF の BF16、lmstudio-community/Qwen3.5-2B-GGUF と 4B-GGUF の Q8_0。
+  unsloth/Qwen3.5-0.8B-GGUF の BF16、lmstudio-community/Qwen3.5-2B-GGUF と 4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (開発の中心)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
 - HF の参照実装用 Python: `~/.venvs/yaxen-ref/bin/python` (torch 2.15 CPU、transformers 5.23)。
   golden の生成スクリプトは `tests/golden/gen_*.py`。
