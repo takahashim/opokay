@@ -236,7 +236,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 /// [`RECURRENCE`] with the loops over the 64 state entries of a lane written out: indexed by
 /// a loop variable, Mesa turns each access to the register array into a chain of 64
-/// selects (DESIGN §8.1).
+/// selects (HISTORY 8.1).
 pub fn recurrence() -> String {
     let lines = |f: &dyn Fn(usize) -> String| (0..64).map(f).collect::<Vec<_>>().join("\n        ");
     RECURRENCE

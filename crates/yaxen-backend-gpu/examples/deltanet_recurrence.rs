@@ -1,4 +1,4 @@
-//! Measures the sequential Gated DeltaNet recurrence on the GPU (DESIGN §8.1 item 2): one
+//! Measures the sequential Gated DeltaNet recurrence on the GPU (HISTORY 8.1 item 2): one
 //! workgroup per value head walks the tokens of a pass in order, holding the 128x128 state
 //! in registers. The inputs are what the kernels before it produce (q and k L2-normalised,
 //! q scaled, `exp(g)` and `beta`); the result is checked against the CPU formula of

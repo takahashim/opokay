@@ -1,635 +1,226 @@
-# yaxen 設計メモ
+# yaxen 設計書
 
-yaxus (PLaMo 3 翻訳サーバ) のエンジンを引き継ぎ、汎用の LLM 推論エンジンにする。
-最初の対象は `Qwen/Qwen3.8-27B` の Q4_K_M。yaxus の設計と計測の記録は
-[docs/from-yaxus](docs/from-yaxus) にそのまま残してある (§番号は yaxus の DESIGN.md を指す)。
+Qwen3.5 / Qwen3.8 (アーキテクチャ `qwen35`: Gated DeltaNet とゲート付き attention の混成) を、この機械の GPU で
+動かす Rust の推論エンジン。PLaMo 3 翻訳サーバ yaxus のエンジン (GGUF の読み込み、量子化した行列積のカーネル、ページ式
+KV) から始めて、PLaMo の経路は外した。用途は汎用チャットで、端末の対話と OpenAI 互換のサーバを持つ。
 
-## 1. 実行マシン
+- 経緯と計測の一次記録は [HISTORY.md](HISTORY.md) (本文の「HISTORY 8.12」などはその節)。
+- llama.cpp での基準値と GGUF の中身は [docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md)。
+- yaxus の設計と記録は [docs/from-yaxus](docs/from-yaxus) (編集しない)。
 
-yaxus と同じ。Ryzen 7 8745H / Radeon 780M、60 GiB (GPU と共有、GTT 上限 約 31 GiB)、
-DDR5-5600 2 チャネル。GPU の読み出し実測上限は 82〜84 GB/s (yaxus 経緯 11.27)。
-デコードは帯域律速なので、速さはほぼ「重み総バイト数 ÷ 帯域」で決まる。
+## 1. 前提
 
-## 2. 対象モデル
+### 1.1 実行マシン
 
-`Qwen/Qwen3.8-27B` (`model_type: qwen3_5`、GGUF の architecture は `qwen35`)。密なモデルで MoE ではない。
-`config.json` と `model.safetensors.index.json` から確認した値:
+Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命令なし、`KHR_coopmat` あり)、60 GiB の共有メモリ
+(GTT 上限 約 31 GiB)、DDR5-5600 2 チャネル。GPU の読み出しの実測上限は 82〜84 GB/s (yaxus 11.27)。デコードは帯域律速で、
+速さはほぼ「1 トークンで読むバイト数 ÷ 帯域」で決まる。
 
-| 項目 | 値 |
+### 1.2 モデル
+
+| | 0.8B / 2B / 4B / 9B (Qwen3.5、`config.json` と GGUF のメタデータ) | 27B (Qwen3.8) |
+|---|---|---|
+| 層 | 24 / 24 / 32 / 32 (4 層ごとに full attention) | 64 (DeltaNet 48、full attention 16) |
+| hidden / FFN | 1024 / 3584、2048 / 6144、2560 / 9216、4096 / 12288 | 5120 / 17408 |
+| full attention | q 8 / 8 / 16 / 16 ヘッド、KV 2 / 2 / 4 / 4、head_dim 256 | q 24、KV 4、head_dim 256 |
+| DeltaNet | K 16 ヘッド、V 16 / 16 / 32 / 32、ヘッド次元 128 | K 16、V 48、ヘッド次元 128 |
+| 語彙 | 248,320 (0.8B、2B、4B は出力行列と埋め込みを共有、9B は共有しない) | 248,320 (共有しない) |
+| MTP 層 | 1 (HF の safetensors に `mtp.*`) | 1 (GGUF の `blk.64.nextn`) |
+
+- **開発の中心は Qwen3.5-9B の Q4_K_M** (`lmstudio-community/Qwen3.5-9B-GGUF`、ユーザーの決定)。27B は節目の検証に使う。
+- 読めるファイル: HF のチェックポイント (bf16 の safetensors のディレクトリ) と GGUF (F32、F16、BF16、Q4_0、Q4_1、Q5_0、
+  Q5_1、Q8_0、Q2_K〜Q6_K。IQ 系は読めない)。トークナイザは `tokenizer.json` か GGUF の語彙から作る。
+- GGUF の約束事 (llama.cpp の変換器): `block_count` は MTP 層を含む (`nextn_predict_layers` を引く)、`linear_attn.norm` 以外の
+  norm の重みに +1 が足してある (読み込みで引く)、`ssm_a` は `-exp(A_log)` 済み、V ヘッドは tiled 順 (HF は grouped 順)。
+- MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
+  取り寄せて `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
+
+### 1.3 計算 (HF の `modeling_qwen3_5.py` と一致することを確かめた形)
+
+- RMSNorm は `x / sqrt(mean(x²) + eps) * (1 + w)`。DeltaNet のゲート付き RMSNorm (`linear_attn.norm`) だけは `w` をそのまま使い
+  `silu(z)` を掛ける。
+- full attention: `q_proj` の出力はヘッドごとに `[q, gate]` (各 head_dim)。q と k はヘッドごとに RMSNorm、RoPE は先頭の 64 次元に
+  half-split (theta 1e7。テキストだけなら mrope は普通の RoPE と同じ)。出力に `sigmoid(gate)` を掛けて `o_proj`。
+- DeltaNet: `in_proj_qkv` の出力 (q、k、v) に kernel 4 の depthwise 因果 conv と SiLU、q と k を L2 正規化 (q はさらに
+  `1/sqrt(128)`)、`beta = sigmoid(b)`、`g = -exp(A_log) * softplus(a + dt_bias)`。状態 `S[128, 128]` (f32) に
+  `S *= exp(g); delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`。V ヘッド `h` の K ヘッドは grouped なら `h / (V/K)`、
+  tiled なら `h % K`。
+- MTP: 本体の最終 norm 後の隠れ状態 `h_p` と次のトークン `x_{p+1}` の埋め込みを別々に RMSNorm し、`[e, h]` を `fc` で
+  hidden に戻して、full attention の 1 層 (本体と同じ形、専用の KV) と FFN、`mtp.norm`、本体と共有の出力行列で `x_{p+2}` の
+  logits を出す。組 `(h_p, x_{p+1})` は位置 `p + 1` に置く (位置 0 の項目は無い。llama.cpp の `graph_mtp` と同じ)。
+
+## 2. 全体構成
+
+| クレート | 内容 |
 |---|---|
-| 層数 | 64 (`linear_attention` 48 + `full_attention` 16。`full_attention_interval = 4`) |
-| hidden_size / intermediate_size | 5120 / 17408 (SwiGLU、gate/up/down が別テンソル) |
-| vocab_size | 248320 (`lm_head` は embedding と非共有) |
-| full attention | Q 24 ヘッド、KV 4 ヘッド、head_dim 256、`attn_output_gate`、q_norm/k_norm |
-| RoPE | `partial_rotary_factor 0.25` (256 次元のうち 64 次元)、theta 1e7、mrope (interleaved、section 11/11/10) |
-| Gated DeltaNet | V 48 ヘッド、QK 16 ヘッド、ヘッド次元 128、`linear_conv_kernel_dim 4`、状態は f32 (`mamba_ssm_dtype`) |
-| 付属 | 画像・動画の encoder (27 層)、MTP 層 1 つ |
-| 最大長 | 262144 |
+| `yaxen-model` | GGUF と safetensors の読み込み (`TensorRef`、`stack_rows`、`split_cols`)、ggml の形式と GPU 用の並べ替え、量子化 (Q8、Q4、Q4_K)、ページ式の KV (`KvCache`、`PassMeta`) |
+| `yaxen-qwen35` | 設定、`QwenOps` と `Model<B>`、f32 の CPU 参照 (`Cpu`)、エンジン、トークナイザ、チャットテンプレート、サンプラー、端末の対話 (`repl`) |
+| `yaxen-backend-gpu` | wgpu (Vulkan、Metal) のカーネルと `GpuBackend`、qwen35 の実装 `QwenGpu` (`src/qwen/`) |
+| `yaxen` | コマンド `yaxen chat` と `yaxen serve` (axum) |
 
-safetensors のテンソル名 (言語モデル側): 線形 attention 層は `linear_attn.{in_proj_qkv, in_proj_z,
-in_proj_a, in_proj_b, conv1d, A_log, dt_bias, norm, out_proj}`、full attention 層は
-`self_attn.{q_proj, k_proj, v_proj, o_proj, q_norm, k_norm}`。
+## 3. 推論 (`yaxen-qwen35`)
 
-GGUF 側のテンソル名と型、llama.cpp の変換器が行う変形 (V ヘッドの並べ替え、norm の +1 など) は
-[docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md) に記録した。要点:
+### 3.1 `QwenOps` と `Model<B>`
 
-- `block_count` は 65 で、最後の `blk.64.*` は MTP 層 (`nextn.*`)。読み込みでは無視してよい。
-- 線形 attention 層は `attn_qkv`、`attn_gate` (z)、`ssm_{alpha,beta,conv1d,a,dt.bias,norm,out}`、
-  full attention 層は `attn_{q,k,v,output,q_norm,k_norm}`。FFN は両方に `ffn_{gate,up,down}`。
-- V ヘッドは GGUF では tiled 順に並べ替え済み。safetensors (grouped 順) を直接読むなら同じ並べ替えが要る。
-- **UD-Q4_K_M は IQ4_XS、IQ4_NL、IQ3_S が約 38%、Q5_K が約 32% を占める。** yaxen は IQ 系の型を
-  読めず (`GgmlType` に無い)、Q5_K は読めるが GPU のカーネルが無く Q8 に変換される。
-  Q4_K と Q6_K だけでできた `lmstudio-community/Qwen3.8-27B-GGUF` の Q4_K_M (15.65 GiB) なら、
-  既存のカーネルだけで動く。方針は §5。
+- `QwenOps` (`backend.rs`) は forward に要る演算の trait: 重みの読み込み (`load_matrix`、`load_stacked`、`load_output`、
+  `load_embedding`、`load_vector`)、状態の置き場 (`new_store`、`clear_slot`、`copy_slot`、`restore_checkpoint`、`copy_kv_page`)、
+  パス (`begin_pass`、`embed`、`rmsnorm`、`add_rmsnorm`、`matmul`、`matmul_glu`、`select_rows`、`deltanet`、
+  `gated_attention`、`to_host`)。テンソルは行優先の f32。
+- `Model<B>` (`model.rs`) が重みを持ち層を回す。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
+  連結して 1 本の行列にする (ファイルの型のまま)。
+- **パス:** 1 パスは 1 つ以上の系列の行を持つ (`Pass`: 行ごとの位置・KV の slot・ページ表と、DeltaNet の状態スロット)。
+  同じ系列の行は連続していて (run)、DeltaNet は run ごとに状態を進める。長い入力は `Model::chunk` (512) 行ずつのパスに分ける
+  (結果は 1 パスと同じ)。入口は `forward`、`forward_rows` (指定した行の logits)、`forward_batch` (複数の系列)、
+  `forward_hidden` (最終 norm 後の隠れ状態も)、`verify` (行ごとの状態を控える)。
 
-### 速度の見込み
+### 3.2 系列の状態
 
-Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok/s。llama.cpp (Vulkan) の実測は
-デコード 4.53 tok/s、プリフィル (512 トークン) 86.6 tok/s (lmstudio-community の Q4_K_M)。これが yaxen の基準。線形 attention 層の状態は系列の長さによらず一定で、KV は 16 層分だけなので、
-長いコンテキストでも KV は小さい。
+- **KV:** full attention 層ごとのアリーナに、128 位置のページ単位 (`KvCache`)。系列のフォークはページを共有し、書くときに写す。
+  f32 (トークンあたり 27B で 128 KB、9B で 64 KB。MTP があれば 1 層分増える)。
+- **DeltaNet:** 状態スロット (conv の窓と再帰行列、27B で 1 スロット約 150 MB、9B で約 50 MB)。`Options::slots` (同時の系列) と
+  `Options::snapshots` の合計だけ確保する。
+- **スナップショット:** `Model::snapshot` が状態を写して残し (スロットの複写と KV のフォーク)、`Model::resume(prompt)` が
+  トークン列が一致する最長のものから系列を作る。DeltaNet の状態は位置で戻せないので、使えるのはスナップショットの長さ全体だけ。
+  LRU で、スロットや KV が足りなくなると古いものから捨てる。
 
-## 3. yaxus から変えるところ
+### 3.3 MTP による投機
 
-重い順。
+- `Model::load_mtp` が MTP 層を読む (HF のディレクトリ、`mtp.*` だけの safetensors、GGUF の `blk.N.nextn` のどれでも)。`fc` は
+  列で 2 つに分け、`fc_e · e + fc_h · h` で計算する。MTP の KV はストアの full attention 層の後ろに 1 層足し、位置 0 のキーは
+  飛ばす (`gated_attention` の `first_key`)。MTP の行の位置は本体より 1 つ先なので、ページは `KvCache::reserve_ahead` で先に取る。
+- `Model::spec_round`: MTP で `k` 個 (1〜3) を下書きし (2 つ目からは MTP 自身の隠れ状態で続ける)、直前に選んだトークンと合わせて
+  1 パスで検証し、受理したものと 1 つ多くを返す。検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`、最大
+  `MAX_CHECKPOINTS` = 3 行)、外れたら受理した行の後の状態をスロットに写し (`Model::rollback`)、KV は `truncate` する。本体を
+  流し直すことはない。次のラウンドの MTP は、検証で得た本物の隠れ状態から始める (`Pending`)。
+- 受理は `Sampler::sample_draft`: 下書きをそのトークンの確率で残し、外れたら下書きを除いた分布から引く (下書きは argmax なので
+  これで分布が変わらない)。greedy では一致するかどうか。
+- 下書きの数は系列ごとに選ぶ (`engine::best_drafts`): 受理の割合 `a` を減衰つきで数え、`(1 + a + … + a^k) / (1 + c k)` が最大の
+  `k` (`c` は下書き 1 つのコスト、`Model::draft_cost`)。
 
-1. **Gated DeltaNet 層。** 因果 conv1d (kernel 4) と、そのバッファ。q/k の L2 正規化。ゲート
-   (`beta = sigmoid(b)`、`g = -exp(A_log) * softplus(a + dt_bias)`)。ヘッドごとの 128×128 状態を
-   持つ delta rule の再帰更新。ゲート付き RMSNorm (`silu(z)`)。デコード (1 行) は単純。
-   プリフィルも逐次の再帰カーネルで足りることを測って確かめた (§8.1 の 2)。chunked 版 (WY 表現) は作らない。
-2. **状態の管理 (§3.3、§3.4 の前提が崩れる)。** 再帰状態は位置で巻き戻せず、途中の位置でフォークも
-   できない。プレフィックス再利用は状態のスナップショットを持つ形に、投機的デコードの
-   `truncate` は「検証の前に保存して戻す」形に変える。
-3. **attention。** head_dim 256、Q のゲート (`q_proj` の出力が 2 倍)、partial RoPE (64 次元)。
-   `Backend::attention` が plamo3 の形 (qkv 融合の分割など) を前提にしているので、トレイトの
-   切り方を見直す。mrope はテキストだけなら位置が 3 成分とも同じで、通常の RoPE と一致する。
-4. **トークナイザとプロンプト。** 語彙 248k のバイトレベル BPE と、ChatML 系のチャットテンプレート
-   (thinking の有無)。いまの `yaxen-tokenizer` は PLaMo 用。(済、§7)
-5. **サンプリング。** yaxus は greedy 固定 (§10)。Qwen の thinking モードは greedy だと繰り返しに
-   陥りやすいので、温度・top-p などのサンプリングが要る。(済、§7)
-6. **メモリ。** 埋め込み表 248320×5120 は bf16 で約 2.5 GB で、wgpu の 1 バッファ上限
-   (2047 MiB) を超える。GGUF の埋め込みが Q4_K なら既存の `embed_q4k` の経路で足りるはず。
-   テンソルの型を確認する。
-7. **対象外 (当面)。** 画像・動画 (mmproj)、MTP 層。
+### 3.4 エンジン (`engine.rs`)
 
-## 4. 進め方
+- 要求 (`Request`: プロンプトのトークン、サンプラー、`max_new`、停止トークン) を受け付け、イベント (`Token`、`Done`、`Error`) を
+  sink に送る。sink が `false` を返すと打ち切る。
+- 1 ステップ: 待ちの要求を 1 つ始め (`resume`)、そのプロンプトを 512 トークン流し、生成中の全系列を 1 パスで 1 トークン進める。
+  生成中が 1 系列だけで待ちもプリフィルも無く、MTP があれば投機のラウンドにする (MTP があればプリフィルでも MTP を流す)。
+- プロンプトの終わりと、停止トークンで終わった答えの終わりでスナップショットを取る (ラウンドの途中で停止したときは、状態が
+  答えより先まで進んでいるので取らない)。
 
-1. (済) llama.cpp (Vulkan) で Q4_K_M を動かし、速度と出力を記録した ([docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md))。
-2. 開発は同じ `qwen35` の小さいモデル (Qwen3.5-0.8B / 2B) で行う。27B の HF 参照実装は
-   bf16 で約 55 GB あり、この RAM では動かせない。小さいモデルなら HF の logits と突き合わせられる。
-3. 順番: (a) CPU バックエンドで GGUF 読み込み、DeltaNet、attention の変更 (済、§6) → (b) HF との
-   logits 一致 (済、§6) → (c) トークナイザ、チャットテンプレート、サンプリング (済、§7) → (d) GPU カーネル
-   (§8) → (e) 27B、状態のスナップショット (再利用・投機)。
-4. PLaMo 3 の経路は当面は保守しない (§8.9 の決定)。共有のカーネルや `Backend` を qwen35 のために変えてよく、
-   PLaMo のテストが壊れても直さない。邪魔になったコードは消す。PLaMo は yaxus に残っている。
+### 3.5 トークナイザ、チャットテンプレート、サンプラー
 
-## 5. 未決
+- トークナイザ (`tokenizer.rs`): 追加トークンを最左最長で切り出し、NFC、`tokenizer.json` と同じ正規表現で分割、GPT-2 のバイト表で
+  BPE。HF の 3.5 と 3.8 のトークナイザ、GGUF の語彙と一致する (36 のテキスト、ランダムな Unicode 40,000 件、実ファイル 372 断片。
+  例外は U+05C8 と U+05C9 で、新しい Unicode に従う)。`StreamDecoder` は文字の途中を出さない。
+- チャットテンプレート (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を移したもの。`enable_thinking`、`reasoning_effort`、
+  `preserve_thinking` を扱い、16 の会話で HF と文字列で一致する。ツールと画像は未対応。thinking を有効にすると生成は `<think>\n` の
+  後から始まり、`</think>` までが推論。
+- サンプラー (`sampler.rs`): 繰り返し・presence のペナルティ、温度、top-k、top-p、min-p。既定は Qwen の `generation_config.json`
+  (温度 1.0、top-k 20、top-p 0.95)。温度 0 は greedy。seed で再現する (投機をすると、同じ seed でも投機なしとは別の出力になる)。
 
-- 量子化型の扱い: `lmstudio-community` の Q4_K_M (Q4_K + Q6_K) で進める。UD (unsloth) との差は PPL で約 2%
-  (docs/llama-cpp-baseline.md)。この差のために IQ4_XS と Q5_K の読み込みとカーネルを足すかは、動いてから判断する (§2)。
-- 用途は汎用チャット (§8.9 の決定)。サーバ API の形は指定なし。P3 の CLI の後に決める。
-- yaxus との共通部分 (GGUF、量子化、デバイス層) を共有クレートに切り出すか。形が固まってから決める。
-- GitHub への公開と、リポジトリの名前空間。
+### 3.6 CPU 参照 (`Cpu`)
 
-## 6. CPU 参照実装 (`yaxen-qwen35`)
+f32 の素直なループで `QwenOps` を実装したもの。HF transformers と一致する (0.8B と 4B の safetensors で隠れ状態 < 2e-6、
+上位 20 logits < 2e-5、全位置の argmax と greedy 32 トークン)。bf16 の重みは mmap から借り、それ以外は f32 に展開するので
+小さいモデル向け。GPU の正しさはこれと比べて確かめる。
 
-`Backend` トレイトの `attention` が PLaMo 3 の構造とページ式 KV に結びついており、DeltaNet には系列ごとの
-再帰状態が要るがトレイトにはその置き場が無い。そこで、トレイトに演算を足す前に、`Backend` を使わない
-単独の f32 CPU 実装を作った (`crates/yaxen-qwen35`、`src` で約 820 行)。GPU の段階でこれを基準にし、
-必要な演算とトレイトの形はそのときに決める。
+## 4. GPU バックエンド (`yaxen-backend-gpu`)
 
-**検証 (すべて `cargo test --release -p yaxen-qwen35 -- --ignored`)。**
+### 4.1 構成
 
-| モデル | 形式 | 結果 |
-|---|---|---|
-| Qwen3.5-0.8B | safetensors (bf16) | 隠れ状態の相対誤差 < 2e-6、上位 20 logits の絶対誤差 < 2e-5、全位置の argmax と greedy 32 トークンが 4 ケースとも一致 |
-| Qwen3.5-0.8B | GGUF BF16 | 同上 (テンソル名、norm の +1、`ssm_a`、conv の配置を含む) |
-| Qwen3.5-4B (K 16 / V 32) | safetensors (bf16) | 同上 (grouped 順) |
-| Qwen3.5-4B | GGUF Q8_0 | 隠れ状態 約 3e-3、最後の位置の argmax は 4 ケースとも一致、全位置では 97〜100% 一致 (Q8_0 の誤差の範囲) |
+- `GpuBackend` が行列積、norm、埋め込み、argmax、KV のページの複写などを固有メソッドとして持つ。`QwenGpu` (`src/qwen/gpu.rs`)
+  がそれと qwen35 のカーネル (`src/qwen/shaders.rs`) で `QwenOps` を実装する。
+- すべての演算は 1 つのコマンドエンコーダに記録し、読み戻し (`to_host`) でまとめて投入する。
+- qwen35 の実装は native のみ (`to_host` が同期のため)。カーネルの文字列は wasm32 でもビルドし、ループ検査と naga の検証に掛ける。
 
-- 系列を 1 回で流しても、1・100・残りに分けて流しても、logits はビット単位で同じ (`pieces_equal_whole`)。
-  状態 (conv の窓、再帰行列、KV) の引き継ぎとデコード (1 トークンずつ) が正しい。
-- **V ヘッドの順序の証拠** (`gguf_value_heads_are_tiled`): 4B の GGUF を tiled で読むと上位 20 logits の最大誤差は
-  7.9e-2、grouped で読むと 15.5 (約 200 倍)。GGUF は tiled、safetensors は grouped で、実装は
-  `Config::key_head` の対応だけで切り替える (重みの並べ替えはしない)。
+### 4.2 重みの形式
 
-**確認できた計算式 (HF の `modeling_qwen3_5.py` と一致)。** GPU 実装の仕様として使う。
+- 行列は既定 (`Quant::Auto`) でファイルの形式のまま GPU 用に並べ替える: Q8_0、Q4_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K。bf16 の
+  行列 (HF のチェックポイント、MTP 層) は Q8 に変換する。f32 の経路 (`Quant::Bf16`) は bf16 のまま。
+- Q5_K は Q4_K のヘッダと nibble に 5 ビット目の面を足した並び (44 u32 / 256 値、`ggml::q5k_from_q5_k`)。
+- 出力行列だけ別の形式にできる (`QwenGpu::output_quant`、`yaxen --output-quant q4k`: 読み込み時に Q4_K に量子化し直す)。既定は
+  ファイルのまま (HISTORY 8.16: 9B で 4〜8% 速くなるが PPL +0.38%、読み込みが 6 s 遅い)。
 
-- RMSNorm は `x / sqrt(mean(x²) + eps) * (1 + w)`。ただし DeltaNet 内のゲート付き RMSNorm
-  (`linear_attn.norm`、重みは f32) は `w` をそのまま使い、`silu(z)` を掛ける。
-- full attention の `q_proj` の出力は、ヘッドごとに `[q (head_dim), gate (head_dim)]` の並び
-  (前半が全ヘッドの q、ではない)。`q_norm` と `k_norm` はヘッドごと。RoPE は各ヘッドの先頭 `rotary_dim` (=64) 次元に
-  half-split (`i` と `i + 32` の対) で掛ける。出力は `sigmoid(gate)` を掛けてから `o_proj`。
-- DeltaNet: `qkv = in_proj_qkv(x)` を q、k、v の順に分け (`key_dim`、`key_dim`、`value_dim`)、q、k、v を連結した
-  チャネルに kernel 4 の depthwise 因果 conv (バイアスなし) と SiLU。q と k は L2 正規化 (eps 1e-6)、q は
-  さらに `1/sqrt(k_head_dim)`。`beta = sigmoid(b)`、`g = -exp(A_log) * softplus(a + dt_bias)`。
-  状態 `S[k_dim, v_dim]` に対し `S *= exp(g); delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`。
-- 状態の大きさ: DeltaNet 層あたり、conv が `conv_dim × (kernel - 1)`、再帰が `v_heads × k_dim × v_dim` (f32)。
-  27B で 48 層 × (10240×3 + 48×128×128) × 4 B ≒ 160 MB。
-- 隠れ状態の列は HF の `hidden_states` と同じ並び (埋め込みの出力、各層の出力、最後は最終 norm の出力)。
+### 4.3 qwen35 のカーネル (すべて f32)
 
-**未実装・制限。**
-
-- 重みは bf16 (mmap から借用)。それ以外 (GGUF の Q8_0 など) は f32 に展開するので、27B の量子化 GGUF は
-  この実装では動かせない (f32 で 100 GB を超える)。27B は GPU 実装の段階で扱う。
-- 速さは考えていない。`examples/timing.rs` の実測 (Ryzen 7 8745H、f32 の CPU、bf16 の重みを借用): 0.8B は
-  プリフィル 256 トークンで 177 tok/s、デコード 27 tok/s。4B は 28 tok/s、6 tok/s (bf16 8.4 GB を 166 ms で読むので
-  メモリ帯域は約 50 GB/s)。
-- トークナイザ、チャットテンプレート、サンプリングは未着手 (§3 の 4、5)。入力はトークン ID。
-- DeltaNet のプリフィルは 1 トークンずつの再帰。GPU も同じ逐次の形にする (§8.1 の 2)。
-
-**`QwenOps` への組み替え (2026-11-15)。** forward は `Model<B: QwenOps>` (`model.rs`) になり、上の計算は
-`Cpu` (`cpu.rs`) が `QwenOps` として持つ。KV はページ式 (`yaxen_model::KvCache`、GPU と同じ)、DeltaNet の状態は
-スロットに置く。組み替えの前後で、logits (全位置)、各層の隠れ状態、ページ境界をまたぐ分割、greedy のビットが
-0.8B (safetensors) と 4B (GGUF Q8_0) で一致した (`examples/bits.rs` のダイジェスト)。
-
-## 7. トークナイザ、チャットテンプレート、サンプリング (`yaxen-qwen35`)
-
-文字列からトークン ID、ID から文字列までを、HF に頼らず Rust だけで行う。`examples/chat.rs` が全部をつなぐ
-(`cargo run --release -p yaxen-qwen35 --example chat -- MODEL [PROMPT]`。小さいモデル向けの CPU 版)。
-
-- **トークナイザ** (`tokenizer.rs`): HF の `tokenizer.json` と GGUF 内蔵の語彙 (`tokenizer.ggml.*`、`gpt2` + `qwen35`)
-  のどちらからでも作れる。手順は、追加トークン (`<|im_start|>`、`<think>` など 33 個) を最左最長で切り出す →
-  残りを NFC に正規化 → 正規表現で分割 (`tokenizer.json` と同じ式、`fancy-regex`) → GPT-2 のバイト表で
-  文字にして BPE (最小ランク、同順位は左) でマージ。復号はバイトに戻して UTF-8 (不正は U+FFFD)。
-  `StreamDecoder` は、複数トークンにまたがる文字の途中を出さずに待つ。
-- **検証:** 36 個のテキスト (空、空白の並び、改行、数字、省略形、絵文字、結合文字、全角、特殊トークンを含む文など) の
-  ID と復号が HF の 3.8 と 3.5 のトークナイザ、および GGUF 内蔵のものと一致する (`tests/tokenizer.rs`)。
-  さらにランダムな Unicode 40,000 件と実ファイル 372 断片で不一致 0 (`fuzz_tokenizer_qwen35.py`)。
-  **例外:** U+05C8、U+05C9。HF の `tokenizers` より新しい Unicode で割り当てられた結合文字で、
-  yaxen の `unicode-normalization` (Unicode 18) は結合文字の後でこれを並べ替え、HF は並べ替えない。
-  実用上は現れない文字なので、新しい Unicode に従う。
-- **チャットテンプレート** (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を手で移した。system、user、assistant
-  (推論 `reasoning_content` つき) に対応し、`enable_thinking`、`reasoning_effort` (xhigh、medium、low)、
-  `preserve_thinking`、`add_generation_prompt` を扱う。16 の会話で HF の出力と文字列で一致する。
-  **未対応:** ツール定義とツール呼び出し、画像・動画。
-- **サンプラー** (`sampler.rs`): 繰り返しペナルティ、presence ペナルティ、温度、top-k、top-p、min-p。既定は
-  Qwen3.8 の `generation_config.json` (温度 1.0、top-k 20、top-p 0.95)。温度 0 は greedy。乱数は seed
-  で決まるので、実行は再現する。
-- 動作確認: 4B で「東京の特徴を三つ」に自然な日本語で答える。0.8B で thinking を有効にすると、テンプレートの
-  「Reasoning effort is set to xhigh」を読んで考え始める。GGUF 内蔵のトークナイザだけでも複数ターンの会話ができる。
-
-## 8. GPU 実装の設計案
-
-§6 の CPU 参照実装を基準に、27B の Q4_K_M を 780M で動かすための設計。数字のうち「見積もり」と書いたものは測っていない。
-
-### 8.1 要点
-
-1. **トレイトは qwen35 用に新しく作る。** yaxus の `yaxen_model::Backend` は PLaMo 3 の層 (qkv 融合、サンドイッチ norm、SWA)
-   の形をしていた。PLaMo の経路は消した (§8.10) ので、`yaxen-qwen35` に qwen35 用のトレイト `QwenOps` を定義し、
-   `yaxen-backend-gpu` がそれを実装する。行列積、RMSNorm、埋め込み、argmax などのカーネルは `GpuBackend` の固有メソッドとして残っている。
-2. **DeltaNet のプリフィルは逐次の再帰カーネルで足りる (実測、2026-11-15)。** chunked 版 (WY 表現) は作らない。
-   `crates/yaxen-backend-gpu/examples/deltanet_recurrence.rs` で、27B の形 (V 48 / K 16) の再帰だけを測った
-   (V ヘッドごとに 1 ワークグループ、256 スレッド、状態はレジスタ)。CPU の式との相対誤差は 5e-7。
-   1 層の時間は 1 トークンで 0.09 ms、512 トークンで 3.5 ms (1 ステップ 6.8 µs)。
-   64 層の 27B に当てはめると、512 トークンのプリフィルで 48 層 × 3.5 ms ≒ 0.17 s (llama.cpp のプリフィル約 5.9 s の約 3%)、
-   デコードで 1 トークン 4.2 ms (約 220 ms の約 2%。状態 3 MB/層 の読み書きで、これより縮まない)。
-   - 見積もり (1 ステップ 1 µs) より 7 倍遅い。理由は 2 つ。(a) 1 層の状態 3 MB が 780M のレジスタファイル
-     (仕様からの計算で 12 CU × 2 SIMD × 128 KB、約 3 MB) と同じ大きさで、48 ワークグループが同時に常駐できない (RADV の表示で SIMD あたり 4 wave)。
-     ヘッド数を 4、16、48、96 にすると 1 ステップは 1.8、3.7、7.9、15.7 µs (`vec4` 化の前) で、16 を超えるとほぼ比例する。
-     (b) 1 ステップに 4 回の `workgroupBarrier` と、読み込みの待ち。
-   - **WGSL の落とし穴:** レジスタ配列 (`var st: array<f32, 64>`) をループ変数で引くと、Mesa は 1 回の参照を
-     64 個の比較と選択の連鎖にする (スクラッチには出ないので、統計では気づかない)。ループを Rust 側で展開して添字を定数にすると、
-     44 µs が 7.9 µs になった。k と q を LDS から `vec4` で読むと 6.8 µs。wgpu のループ回数チェックの有無は効かない
-     (外すと 44 µs が 59 µs になった)。ISA は `RADV_DEBUG=shaders,shaderstats` で見られる。
-3. **状態は「KV のページ」と「DeltaNet の状態スロット」の 2 種類。** KV は今のページ式のまま、どの位置でも
-   フォーク・切り詰めができる。DeltaNet の状態 (1 系列 157 MB) はスロット単位で持ち、プレフィックス再利用は
-   決まった位置 (プロンプトの終わりと、生成の終わり) のスナップショットからだけ行う。
-4. **投機の巻き戻しは「更新ログ」で行う。** delta rule の 1 トークンの更新は rank-1 (`S ← e^g S + k δᵀ`) なので、
-   検証パスでは状態を書き換えずに各行の `(k, δ, e^g)` を記録し、採用した n 行分だけ後から適用する。
-   状態のコピーは要らず、ログは 1 トークンあたり約 2.4 MB。
-5. **エンジンは qwen35 用に新しく作る。** yaxus の `Engine` は greedy 固定で、PLaMo の `Model` と KV の前提に
-   結びついている。サンプリング、停止トークン、状態スロットを持つ小さなスケジューラから始め、
-   複数系列のバッチと投機は後の段階で足す。
-
-### 8.2 クレートとトレイト
-
-```
-yaxen-model        GGUF・safetensors・量子化・KV のページ管理
-yaxen-qwen35       Config、CPU 参照、トークナイザ、テンプレート、サンプラー
-                   + QwenOps トレイト、Model<B: QwenOps> (CPU 参照とは別の、バックエンド汎用の forward)
-                   + 状態スロット、スケジューラ
-yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを使う QwenOps の実装。yaxen-qwen35 に依存する
-```
-
-`QwenOps` の演算 (行優先 `[rows, cols]` の f32 活性、1 パスは複数系列の行を含んでよい):
-
-| 演算 | 内容 | GPU |
-|---|---|---|
-| `embed`、`rmsnorm` (offset 1)、`matmul`、`matmul_glu`、`select_rows`、`argmax_rows`、`to_host` | 既存と同じ | 既存のカーネル |
-| `add_rmsnorm` | `x += d; return rmsnorm(x)` (post-norm なし) | `add_norm` の変種 |
-| `gated_attention` | q と gate の分離、q/k の RMSNorm、部分 RoPE (256 次元中 64)、KV への書き込み、因果 GQA、`sigmoid(gate)` を掛ける | `qk_rope` と attention を head_dim 256 に一般化 |
-| `deltanet` | conv (状態つき) + SiLU、q/k の L2 正規化、`g` と `beta`、再帰、ゲート付き RMSNorm | 新規 3〜4 カーネル |
-| `commit_states(n)` | 更新ログの先頭 n 行を状態に適用 (投機の検証のとき) | 新規 |
-
-- **重みの読み込み:** `ffn_gate` と `ffn_up` は lmstudio 版で全層 Q4_K なので、行を連結して `matmul_glu` に渡す。
-  `ssm_alpha` と `ssm_beta` (各 48 行、Q4_K) も連結する。`attn_qkv` は層によって Q6_K と Q4_K、`attn_gate` (z) は
-  Q4_K なので、連結しない。MTP 層 (`blk.64`) は読まない。
-- **PassMeta** に、行ごとの状態スロット番号と「系列内の何行目か」を足す。再帰カーネルは (系列, V ヘッド) ごとに
-  1 ワークグループで、その系列の行を順に処理する。
-
-### 8.3 カーネル
-
-- **行列積:** Q4_K、Q6_K、Q8_0 の GEMV/GEMM はそのまま使う。新しい形状 (K=5120、N=17408 など) は既存の plan で決まる。
-- **attention:** 既存のカーネルは `HEAD_DIM = 128` を前提にしている。256 に一般化する。タイル版は K/V を LDS に載せるので、
-  LDS が倍要る (128 で 38 KB 必要とあり、256 では 76 KB 前後。780M の 64 KB を超える)。タイルのキー数を半分にする。
-- **DeltaNet:**
-  1. `conv_silu`: q/k/v 連結の 10240 チャネル × (状態の 3 行 + パスの行)。状態の更新も行う。
-  2. `l2norm_gates`: q と k の L2 正規化 (q は `1/√128` も)、`g = -exp(A_log)·softplus(a + dt_bias)`、`β = sigmoid(b)`。
-  3. `recurrence`: (系列, V ヘッド) ごとに 1 ワークグループ (256 スレッド)。128×128 の状態をレジスタに分けて持つ
-     (1 スレッド 64 個)。行ごとに `S *= e^g`、`Sᵀk` (ワークグループ内リダクション)、`S += kδᵀ`、`o = Sᵀq`。
-     検証パスでは状態を書き戻さず、`(k, δ, e^g)` をログに書く。
-  4. `gated_norm`: V ヘッドごとの RMSNorm × w × `silu(z)`。
-- **数値:** 再帰と状態は f32。行列積の活性の丸め (int16 の 2 プレーン) は yaxus と同じ。
-
-### 8.4 状態管理
-
-1 系列の状態 = full attention 16 層の KV (ページ) + DeltaNet 48 層の状態 (conv 10240×3 と 再帰 48×128×128、f32)。
-
-- **DeltaNet の状態スロット:** 1 スロット 157 MB を `--state-slots` 個 (既定 8) 確保する。生きている系列が 1 つずつ持つ。
-- **スナップショット:** プロンプトのプリフィルが終わったときと、生成が終わったときに、その時点の状態をスロットにコピーして
-  トークン列と組で LRU に置く。新しいプロンプトがスナップショットのトークン列で始まるなら、そのスロットをコピーし、KV は
-  今のページ共有でフォークして、残りだけプリフィルする。
-  - 会話の次のターンは、前のターンのプロンプト (`...<|im_start|>assistant\n<think>\n` まで) で始まる
-    (`preserve_thinking` が既定の true のとき)。生成した答えをテンプレートで描き直すとトークン列が変わることがあるが、
-    プロンプトの終わりのスナップショットなら影響を受けない。
-  - 途中の位置からのフォークはできない (KV はできるが DeltaNet の状態が無い)。
-- **投機の巻き戻し:** 8.1 の更新ログ。conv の状態は、パスの入力行 (qkv) が活性に残っているので、採用した行数から作り直す。
-- **切り詰め (`truncate`):** 直前のパスの範囲内だけ、更新ログで可能。それより前に戻すにはスナップショットが要る。
-
-### 8.5 メモリの見積もり (GTT 上限 約 31 GiB)
-
-| 項目 | 大きさ |
+| カーネル | 内容 |
 |---|---|
-| 重み (lmstudio Q4_K_M) | 15.65 GiB (うち MTP 層は読まない) |
-| KV (16 層 × 1024 × K/V × f32 = 128 KB/トークン) | 32k トークンで 4 GiB |
-| DeltaNet の状態スロット (157 MB × 8) | 1.25 GiB |
-| 活性 (512 行のプリフィル) と logits (最後の行だけ) | 1 GiB 未満 |
-| 合計 | 約 22 GiB |
+| `qw_conv`、`qw_conv_state` | conv と SiLU (状態の窓とパスの行から)、その後の窓。検証のパスでは行ごとの窓を控える |
+| `qw_l2norm`、`qw_gates` | q と k の L2 正規化、`exp(g)` と `beta` |
+| `qw_recurrence` | delta rule。(V ヘッド, run) ごとに 1 ワークグループ、128×128 の状態をレジスタに持ち run の行を順に処理。レジスタ配列の添字を定数にするためループは展開 (HISTORY 8.1 の 2)。検証のパスでは行ごとの状態を控える |
+| `qw_gated_norm` | ゲート付き RMSNorm |
+| `qw_qk_prep` | q/k の RMSNorm、部分 RoPE、K と V を KV の slot に書く |
+| `qw_attention_g{G}_d256` + `qw_attn_combine` | 16 行以下のパス (デコード、検証): (行, KV ヘッド) ごとに G 個の q ヘッドをまとめ、キーを 256 以上ずつワークグループに分けて (約 256 ワークグループになるまで) 後で合わせる |
+| `qw_attn_tile_d256` | 17 行以上のパス (プリフィル): (最大 32 行のタイル, q ヘッド) ごとに、K を 32 キーずつワークグループのメモリに載せてタイルの全行で使う。部分の内積は同じ行の 8 レーンで subgroup のシャッフルで足し、V は arena から読む。レーンは 8 vec4 おきに受け持つ (連続させると 8 重のバンク衝突、HISTORY 8.19)。subgroup が無ければ前の行のカーネル |
 
-1 バッファの上限 2047 MiB に触れる最大のテンソルは `output.weight` (Q6_K、約 1.0 GB)。KV は層ごとのバッファなので
-32k トークンで 128 MB。KV を f16 にすれば半分になるが、yaxus で取り消した経緯 (11.20) があるので、まず f32 で始める。
+行列積は yaxus のカーネル群 (f32 の GEMV/GEMM、整数の GEMV/GEMM、行列コアの GEMM、Apple の MSL)。780M の既定はプリフィルの
+GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、27B の PPL は +0.07%)、デコードの GEMV が int16。
 
-### 8.6 サンプリングと読み戻し
+### 4.4 メモリ (27B、見積もり)
 
-最初は最後の行の logits (248320 個の f32、約 1 MB) をホストに読み戻し、`Sampler` で選ぶ。4.5 tok/s では
-1 トークンあたり 1 MB の読み戻しは無視できる (UMA)。複数系列や投機で読み戻しが効いてきたら、GPU 上の top-k を足す。
+重み 15.8 GB、KV 128 KB/トークン (32k で 4 GiB、MTP で 1 層分増える)、DeltaNet のスロット 約 150 MB × (slots + snapshots)、
+検証のチェックポイント 約 0.45 GB、活性 1 GB 未満。GTT の上限 (約 31 GiB) に収まる。
 
-### 8.7 検証
+## 5. 精度と再現性
 
-- **GPU 対 CPU 参照:** f32 のカーネル (`--prefill-precision f32 --decode-precision f32`) で 0.8B と 4B の safetensors を流し、
-  `yaxen-qwen35` の CPU 参照と隠れ状態・logits を比べる (目標: 相対誤差 1e-4)。整数の経路は argmax の一致率で見る。
-- **27B 対 llama.cpp:** 同じ lmstudio の Q4_K_M で、perplexity (llama.cpp の値は 5.7681) と greedy の出力を比べる。
-  perplexity を出す小さなツールを作る。
-- **状態:** 一括と分割のプリフィルが一致すること (CPU と同じテスト)、スナップショットからの再開が最初からと一致すること、
-  更新ログでの巻き戻しが「採用した行だけを流した」状態と一致すること。
+- **f32 の経路** (`Quant::Bf16`、f32 の GEMM と GEMV) は CPU 参照と相対誤差 3e-6 以内で一致する (0.8B と 4B、全層の隠れ状態と
+  logits、分割、デコード、2 系列のパス、スナップショットからの再開、巻き戻し)。
+- **既定の経路** は量子化と活性の丸めの分だけずれる (4B の Q8_0 で logits 6.9e-4)。llama.cpp と同じ GGUF で perplexity が揃い
+  (27B 5.5182 / llama.cpp 5.5196、9B 6.9477 / 6.9505)、greedy の答えが一字一句同じ (27B と 9B の「東京の特徴を三つ」)。
+- **投機** は greedy の出力を変えず、サンプリングでは分布を変えない。ただし乱数の使い方が変わるので、同じ seed でも投機なしとは
+  別の出力になる (ユーザーの了承済み)。
 
-### 8.8 段階と完了の条件
+## 6. コマンドとサーバ
 
-| 段階 | 内容 | 完了の条件 |
-|---|---|---|
-| P1 | `QwenOps`、`Model<B>`、GPU の新規カーネル (f32)、1 系列の生成 | 0.8B と 4B が GPU で CPU 参照と一致。再帰カーネルの時間を測る |
-| P2 | 量子化の経路で 27B | 27B が動き、perplexity と greedy が llama.cpp と揃う。デコード 4.53 tok/s、プリフィル 86.6 tok/s と比べる |
-| P3 | 状態スロット、スナップショット、複数系列のスケジューラ、CLI | 会話の 2 ターン目がプレフィックスを再利用する。複数系列を同時に進められる |
-| P4 | 投機的デコード (0.8B を下書きに。語彙とトークナイザが同じことは確認済み) | 出力が変わらずに速くなる (サンプリング時は受理の規則を確率的にする) |
+- `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
+  オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
+  `--fixed-drafts`、`--output-quant q4k`。
+- サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
+  `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と
+  `chat_template_kwargs.enable_thinking`)。推論は `reasoning_content` で返す。`usage.prompt_tokens_details.cached_tokens` は
+  スナップショットから使ったトークン数。`GET /v1/models`、`GET /health`。モデルとエンジンは専用のスレッドが持ち、要求とトークンは
+  チャンネルで渡す。クライアントが切れると打ち切る。ツール呼び出し、画像、`stop` (文字列) は未対応。
 
-### 8.9 決定 (2026-11-15、ユーザー)
+## 7. 検証と計測
 
-- **PLaMo の経路は残さない。** 当面は無視する (将来は別に考える)。`Backend` と `Engine` を qwen35 のために
-  作り変えてよく、共有カーネルを変えるときに PLaMo のテストを通す必要はない。
-- **投機的デコードでは、seed による再現性は要らない。** 温度つきのサンプリングで投機をするとき、同じ seed でも
-  出力が投機なしと変わってよい (受理の規則は speculative sampling で確率的に正しくする)。
-- **用途は汎用チャット。** サーバ API の形は指定なし (OpenAI 互換の `/v1/chat/completions` にする)。
-- **開発の中心は Qwen3.5-9B の Q4_K_M (2026-11-15)。** 27B のデコード 4.7 tok/s は thinking つきの対話には遅い (1,000
-  トークン考えると約 3.5 分、見積もり)。いったん 4B (Q8_0、15.5 tok/s) にし、同じ世代の 9B (`lmstudio-community/
-  Qwen3.5-9B-GGUF`、5.63 GB) に移した (§8.14)。27B は節目の検証と投機的デコードの対象にする。
+- テスト (CLAUDE.md にコマンド): HF との一致 (`yaxen-qwen35/tests/golden.rs`)、トークナイザとテンプレート (`tests/tokenizer.rs`)、
+  エンジン (`tests/engine.rs`)、GPU と CPU の一致 (`yaxen-backend-gpu/tests/qwen_vs_cpu.rs`: 既定は 0.8B の f32 の経路、
+  `YAXEN_QWEN35` で他のモデル、`YAXEN_GPU_TUNED=1` で既定の経路)、カーネル単体 (`tests/kernels.rs`: 各形式の行列積をホスト側と
+  比べる)、カーネルの文字列の検査 (`kernels.rs` の単体テスト: ループが終わる、naga で検証できる、名前が重ならない)。
+- 計測用の example: `qwen_timing` (プリフィルとデコード)、`qwen_ppl` (llama-perplexity と同じ切り方の perplexity)、
+  `qwen_mtp` (MTP の下書きの的中)、`qwen_spec` (投機と普通の greedy)、`bits` (CPU 参照の出力のダイジェスト)、
+  `deltanet_recurrence` (再帰カーネル単体)。
 
-### 8.10 PLaMo の経路を消した (2026-11-15)
-
-§8.9 の決定を受けて、P1 の前に消した。git の履歴と yaxus には残っている。
-
-- 消したもの: `yaxen-tokenizer` (PLaMo のトークナイザ)、`yaxen-backend-cpu` (PLaMo の CPU バックエンド)、`yaxen-model` の
-  `Config`、`Model`、`Engine` (スケジューラ、ヒント、応答キャッシュ)、`Backend`/`SyncReadback`/`AsyncReadback`、GGUF の
-  PLaMo 用の読み替え (`Gguf::config`、`vocab`、`weights`)、PLaMo の golden とその生成スクリプト、GPU の `vs_cpu` テスト
-  (PLaMo のモデルで GPU と CPU を比べていた)。
-- GPU 側: `Backend` の実装は `GpuBackend` の固有メソッドになった。attention は前処理 (`qk_rope`: 融合 qkv の分割、q/k の
-  norm、全次元の RoPE、K/V の書き込み) と sliding/full の RoPE 表を消し、ページ式 KV を読む核 (`Gpu::attend`、per-row・split・
-  tile のカーネル) だけを残した。qwen35 の前処理 (q とゲートの分離、部分 RoPE、head_dim 256) は P1 で作る。
-  `new_kv` は `(層数, kv_dim, ページ数)` を取る。`reserve_activations` は PLaMo の形だったので消した。
-- 残したもの: `yaxen-model` の GGUF・safetensors・量子化・`KvCache` (`append` と `PassRows` は qwen35 のスケジューラ用に公開した)、
-  GPU のカーネル単体テスト (`tests/kernels.rs`、ホスト側の参照と比べる)。Metal と WebGPU (wasm) の経路は PLaMo に依存しないので残した
-  (wasm32 のビルドは通る)。
-
-### 8.11 P1 の結果 (2026-11-15)
-
-- **形:** `QwenOps` (`yaxen-qwen35/src/backend.rs`) と `Model<B>` (`model.rs`)。CPU 参照は `Cpu` (`cpu.rs`)、GPU は
-  `yaxen_backend_gpu::QwenGpu` (`src/qwen/`)。1 パスは複数の系列を含んでよく (`Model::forward_batch`)、系列の行の並び
-  (run) ごとに DeltaNet の状態スロットを持つ。§8.2 の案と違うところ: `add_rmsnorm` は GPU では `add` と `rmsnorm` の 2 回、
-  `ssm_beta` と `ssm_alpha` は `[b; a]` に、`ffn_gate` と `ffn_up` は `[gate; up]` に連結して 1 本の行列にした
-  (`TensorRef::stack_rows`、ファイルの型のまま)。投機用の更新ログ (`commit_states`) は P4 で足す。
-- **GPU の新しいカーネル** (`qwen/shaders.rs`、すべて f32): conv+SiLU、conv の状態の更新、q/k の L2 正規化、ゲート、
-  再帰 (§8.1 の 2 で測ったもの)、ゲート付き RMSNorm、q/k の norm と部分 RoPE と K/V の書き込み、head_dim 256 の
-  attention (行×ヘッドごとに 1 ワークグループ、256 キーずつの online softmax。タイル版は P2)。
-  qwen の GPU 実装は native のみ (`to_host` が同期のため)。カーネルの文字列は wasm でもビルドし、ループ検査と naga の検証に掛ける。
-- **検証** (`cargo test --release -p yaxen-backend-gpu --test qwen_vs_cpu -- --ignored --nocapture`、GPU は f32 の経路):
-
-| モデル | 隠れ状態 (層ごとの相対誤差) | logits | argmax (40 位置) | greedy 16 |
-|---|---|---|---|---|
-| 0.8B safetensors | 1.3〜1.5e-6 | 1.7e-6 | 40/40 | 一致 |
-| 4B safetensors (K 16 / V 32、grouped) | 2.1〜2.9e-6 | 1.9e-6 | 40/40 | 一致 |
-| 4B GGUF Q8_0 (tiled) | 0.8〜1.5e-3 | 6.7e-4 | 40/40 | 一致 |
-
-  分割 (1、129、170 トークン、ページ境界をまたぐ) とデコード 4 歩も同じ誤差。GGUF の誤差は層 0 から 1.5e-3 あり、GPU が
-  埋め込み表を bf16 に丸めるため。2 系列を 1 パスで流した logits は単独のときとビット単位で同じ。
-- **速さ** (`examples/qwen_timing.rs`、512 トークン、計測 1 回):
-
-| モデル | 経路 | プリフィル | デコード |
-|---|---|---|---|
-| 0.8B | f32 | 926 tok/s | 42 tok/s |
-| 0.8B | 既定 (bf16 → Q8、整数カーネル) | 1,270 tok/s | 71 tok/s |
-| 4B | f32 (bf16) | 173 tok/s | 8.9 tok/s |
-| 4B GGUF Q8_0 | 既定 | 258 tok/s | 15.5 tok/s |
-
-  4B Q8_0 のデコードは 4.47 GB を 64 ms で読む計算で約 70 GB/s (上限 82〜84 GB/s)。**既定の経路 (整数カーネル) の出力は
-  CPU とまだ比べていない** (P2 で行う)。
-
-### 8.12 P2: 27B (2026-11-15)
-
-`lmstudio-community/Qwen3.8-27B-GGUF` の Q4_K_M (Q4_K 433、Q6_K 65、F32 353 テンソル。`ffn_gate`/`ffn_up` と
-`ssm_beta`/`ssm_alpha` は全層で同じ Q4_K なので連結できる) が、変更なしで読み込めて動いた。読み込み 14〜18 s、
-最大 RSS 16.4 GB。
-
-- **出力:** 「東京の特徴を三つ、簡潔に挙げてください。」(thinking なし、greedy) の答えが llama.cpp (`llama-cli -st
-  --reasoning off --temp 0`) と一字一句同じ (当時の `examples/qwen_chat.rs`、今は `yaxen chat --greedy`)。
-- **perplexity** (`examples/qwen_ppl.rs`、llama-perplexity と同じ切り方: 512 トークンのチャンクを空の状態から流し、
-  後半 255 トークンを採点)。`tests/golden/corpus/*.txt` を名前順に連結した 65,107 バイト (16,136 トークン、31 チャンク)。
-  llama.cpp の値も同じファイルで測り直した (前の 5.7681 は連結の順序が違うファイル)。
-
-| | PPL |
-|---|---|
-| llama.cpp (Vulkan) | 5.5196 ± 0.155 |
-| yaxen、GEMM int16 | 5.5142 ± 0.155 |
-| yaxen、GEMM int8 (既定) | 5.5182 ± 0.155 |
-
-  チャンクごとの累積値も 31 個すべてで llama.cpp と 0.4% 以内。
-- **既定の経路の精度** (`YAXEN_GPU_TUNED=1` の `qwen_vs_cpu`): 4B Q8_0 で logits の相対誤差 6.9e-4、argmax 40/40、
-  greedy 16/16 (f32 の経路とほぼ同じ)。0.8B safetensors は bf16 を Q8 にするので 1.4e-2、greedy は 3/16 で分かれる。
-- **速さ** (`qwen_timing`、512 トークン、計測 1 回):
-
-| | プリフィル | デコード |
-|---|---|---|
-| llama.cpp (pp512 / tg64) | 86.6 tok/s | 4.53 tok/s |
-| yaxen、int16 (`--gemm int16`) | 59.6 tok/s | 4.7 tok/s |
-| yaxen、int8 (既定) | 92.0 tok/s | 4.7 tok/s |
-
-  - プリフィルの GEMM は、780M に整数の内積命令が無いので int16 (2 プレーン) は重い。int8 (1 プレーン) で 1.5 倍。
-    行列コアの f16 (`coop`) は 39.7 tok/s で、どちらより遅い。
-  - attention は最初の per-row 版 (行×q ヘッドごとに K/V を読み直す) が 512 トークンで 1.74 s (プリフィルの約 2 割)
-    だった。(行, KV ヘッド) ごとに 1 ワークグループで、KV ヘッドを共有する 6 つの q ヘッドをまとめて処理し、キーの内積を
-    8 レーンで分ける形 (`qwen::shaders::attention`、ヘッドのループは展開) にして 0.36 s。
-  - DeltaNet のカーネルは合計 0.33 s (うち再帰 0.25 s)。
-- **既定の GEMM は int8** (ユーザーの決定、2026-11-15。`Tuning::radeon_780m`)。
-- **長い文脈** (`qwen_timing`、27B):
-
-| 文脈 | プリフィル | デコード (分割なし) | デコード (split-K) |
-|---|---|---|---|
-| 512 | 91.7 tok/s | 214 ms | 211 ms |
-| 4,096 | 69.6 tok/s | 258 ms | 219 ms |
-| 16,384 | 38.0 tok/s | 411 ms | 245 ms |
-
-  - デコードの 1 行のパスでは attention が KV ヘッド数 (4) のワークグループしか使わなかった。キーを `span` (256 以上) ずつ
-    ワークグループに分け (約 256 ワークグループになるまで)、部分の (最大, 和, 出力) を `ATTN_COMBINE` で合わせる。
-    16k で残る 33 ms は f32 の KV の読み出し (16 層 × 16k × 1024 × 2 × 4 B = 2.1 GB、80 GB/s で 27 ms) とほぼ同じ。
-    KV を f16 にすれば半分になる。
-  - 長いプロンプトは `Model::chunk` (512) 行ずつのパスに分けて流す (FFN の活性 512 × 34816 × 4 B が 1 バッファの上限の
-    内に収まるように)。分けても logits は 1 パスと同じ。
-  - 長い文脈のプリフィルは attention が重い (16k で約 250 s と見積もり: 512 行の各パスで 2048 ワークグループが
-    それぞれ全部のキーを読む)。数行ぶんのクエリで K/V の読み出しを共有する形が要る。
-  - PLaMo の attention のカーネル (`ops/attention.rs` の `attend`、head_dim 128) は使っていない。
-
-### 8.13 P3: スナップショット (2026-11-15)
-
-- `Model::snapshot(&State)` はその時点の状態を残す: DeltaNet の状態スロットを別のスロットに写し (`QwenOps::copy_slot`。
-  GPU では同じバッファ内のコピーができないので 1 スロット分の作業バッファを経由)、KV は系列をフォークしてページを共有する
-  (使いかけの最後のページだけ写す)。`Model::resume(prompt)` は、トークン列が `prompt` の先頭と一致する最長の
-  スナップショットから系列を作る (少なくとも 1 トークンは残す)。`Options::snapshots` 個まで LRU で持ち、状態スロットや
-  KV が足りなくなると古いものから捨てる。
-- `repl::run` はプロンプトの終わりと答えの終わりでスナップショットを取る。27B で 2 ターン目のプロンプト 174 トークンの
-  うち 146 (1 ターン目のプロンプト 24 + 答え 122) を再利用し、28 トークンだけ流した。答えをテンプレートで描き直した
-  トークン列が生成したものと一致したので、答えの終わりのスナップショットが使えた。
-- 検証: スナップショットから再開した logits は、最初から流したものと GPU でも CPU でもビット単位で同じ
-  (`resumed_from_a_snapshot_matches_fresh`、130 トークンで取って使いかけのページの複写も通る)。
-- **エンジン** (`yaxen-qwen35/src/engine.rs`): 要求を受け付け、プロンプトを `Model::chunk` ずつ流し、その合間に生成中の
-  全系列を 1 パスで 1 トークンずつ進める。要求ごとにサンプラーと停止トークンを持ち、トークンは sink に送る (sink が `false`
-  を返すと打ち切り)。プロンプトは `resume` で始め、プロンプトの終わりと答えの終わり (停止トークンで終わったとき) で
-  スナップショットを取る。テスト (`tests/engine.rs`、CPU の 0.8B): 2 つを並べた greedy が単独と同じ、続きのプロンプトが
-  スナップショットから 150 トークンを再利用して最初からと同じ。
-- **`yaxen` コマンド** (`crates/yaxen`): `yaxen chat MODEL` (`repl` の対話) と `yaxen serve MODEL`。サーバは OpenAI 互換の
-  `/v1/chat/completions` (SSE のストリーミング、thinking は `reasoning_content`、`reasoning_effort` で切り替え) と
-  `/v1/models`。axum。モデルとエンジンは専用のスレッドが持ち、要求とトークンはチャンネルで渡す。クライアントが切れると
-  打ち切る。ツール呼び出しと画像は未対応。
-- 4B Q8_0 で確かめたこと: 2 ターン目の 49 トークンのうち 26 を再利用 (`cached_tokens`)。同時に 2 要求 (28 + 39 トークン)
-  が 2.7 s (1 要求 28 トークンは 1.8 s)。
-- 残り: プロンプトのプリフィル中は他の系列のデコードが 512 トークンごとに挟まるだけ (同じパスに混ぜていない)。
-  要求の `stop` (文字列) は未対応。
-
-### 8.14 Qwen3.5-9B (2026-11-15)
-
-- 構成は 4B と同じ形 (32 層、hidden 4096、full attention 16 / 4 ヘッド、head_dim 256、DeltaNet K 16 / V 32、ヘッド次元 128)。
-  lmstudio の Q4_K_M は Q4_K 204、Q6_K 22、F32 177、**Q5_K 24** (DeltaNet 層の `attn_qkv`)。Q5_K は当初 GPU のカーネルが
-  無く Q8 に変換して持った (§8.17 で Q5_K のまま読むようにした)。MTP 層は GGUF に入っていない (HF の safetensors には `mtp.*` が 15 テンソルある)。
-- 速さ (`qwen_timing`、512 トークン): プリフィル 291.5 tok/s、デコード 13.6 tok/s (読み込み 6.1 s)。
-- perplexity (コーパス、§8.12 と同じファイル): yaxen 6.9470 ± 0.208、llama.cpp 6.9505 ± 0.208。チャンクごとの累積値の差は
-  最大 0.13%。27B (5.51) との差は大きい。
-- 「東京の特徴を三つ」の greedy は、2 項目目の途中 (「浅草寺」/「浅草」) まで llama.cpp と同じで、そこから分かれる。
-  Q5_K を Q8 に変換している差 (と活性の丸め) と考える: PPL が揃っているのでバグではない。
-- **語彙を削る案の見積もり** (トークナイザの 248,044 語を文字種で分けた): ASCII と記号だけ 51.8%、漢字 21.5%、キリル 7.5%、
-  アクセント付きラテン 5.8%、アラビア 3.6%、ハングル 2.7%、タイ 2.3%、かな 1.4%。日本語に無い漢字 (JIS X 0213 外) か
-  注音を含む「明らかな中国語」は 21,601 語 (8.7%)。出力行列 (Q6_K 0.83 GB) は 1 トークンで読む量の約 14% なので、中国語を
-  落としてデコードは約 1%、日本語と英語以外を全部落としても約 4% 速くなるだけ (見積もり)。出力行列の Q4_K 化 (約 5%) や
-  MTP (1.3〜1.6 倍の見込み) の方が効く。
-- **語彙を削るのは後回し** (ユーザーの決定、2026-11-15)。
-- MTP の重み (`mtp.*`、bf16 で約 0.49 GB と見積もり) は HF の safetensors の 3 シャード (00002 に 3、00003 に 2、00004 に 10) に
-  分かれている。シャード全体は約 14 GB なので、ヘッダの位置から MTP のテンソルだけを範囲指定で取り寄せる案。
-
-### 8.15 MTP による自己投機 (2026-11-15、設計中)
-
-- **計算** (llama.cpp `src/models/qwen35.cpp` の `graph_mtp` と `common/speculative.cpp` の `draft_mtp` から): 本体の最終 norm 後の
-  隠れ状態 `h_p` と次のトークン `x_{p+1}` の埋め込みを、それぞれ `pre_fc_norm_hidden`・`pre_fc_norm_embedding` で RMSNorm し、
-  `[e, h]` の順に連結して `mtp.fc` (8192 → 4096) に通す。full attention の 1 層 (本体と同じ形: q とゲート、q/k norm、部分 RoPE、
-  MTP 専用の KV) と FFN、`mtp.norm`、本体と共有の出力行列で `x_{p+2}` の logits。組 `(h_p, x_{p+1})` は **位置 p+1** に置く
-  (RoPE と KV。位置 0 の項目は無い)。norm はすべて `1 + w` の形 (変換器が +1 する)。
-- **重み:** 9B は HF の safetensors の 3 シャードに分かれていたので、範囲指定で `mtp.*` の 15 テンソル (486.6 MB、bf16) だけを
-  取り寄せて `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` にした。27B の lmstudio の GGUF には `blk.64.nextn.*` として入っている。
-- **llama.cpp での受理率** (27B、`llama-server --spec-type draft-mtp --spec-draft-n-max 3`、greedy、thinking なし、200 トークンまで):
-  「東京の特徴を三つ」は 68/162 (42%)、6.3 tok/s。「フィボナッチの Python 関数」は 147/156 (94%)、10.7 tok/s。MTP なしは 4.53 tok/s。
-- **見積もり (9B):** 下書き 1 つに MTP 層 (bf16 0.49 GB、Q8 なら 0.26 GB) と出力行列 (0.83 GB) を読む。本体 1 回 5.9 GB の 19〜22%。
-  27B (16 GB) では 8% で、9B は下書きの相対コストが重い。下書きの数は 1〜2 が良さそう。下書きの出力行列だけ語彙を絞れば
-  (検証は全語彙なので出力は変わらない) 下書きのコストが下がる。
-- **作るもの:** (1) MTP の読み込み (safetensors と GGUF の nextn) と forward、(2) 検証パスで不採用になった行の巻き戻し
-  (DeltaNet の状態を行ごとに控えて戻す、KV は `truncate`)、(3) MTP の KV (位置 p+1 を本体の系列のページで先に確保する)、
-  (4) 温度つきのときの受理の規則 (下書きは argmax なので、`p(d)` の確率で受理し、外れたら `d` を除いた分布から引く)。
-  まず greedy で受理率を測り、27B では llama.cpp の値と比べる。
-- **9B の MTP の下書きの的中率** (`examples/qwen_mtp.rs`、greedy、thinking なし、各 200 トークンまで。本体は普通にデコードし、
-  毎ステップ MTP で次の次を下書きして、本体が次に選んだトークンと比べる):
-
-| プロンプト | 的中 | 本体 1 ステップ | MTP 1 ステップ |
-|---|---|---|---|
-| 東京の特徴を三つ | 93/122 (76%) | 72.3 ms | 14.4 ms |
-| フィボナッチの Python 関数 | 190/199 (95%) | 72.6 ms | 14.5 ms |
-| 日本の四季 | 124/192 (65%) | 72.5 ms | 14.4 ms |
-| TCP と UDP | 169/199 (85%) | 72.6 ms | 14.5 ms |
-| 合計 | 576/712 (81%) | | |
-
-  MTP の 1 ステップは本体の 20% (見積もりどおり)。下書き 1 つなら 1 ラウンド (2 行の検証 + MTP) で 1.81 トークン、約 1.45 倍
-  (見積もり)。
-- 実装: `Model::load_mtp` (safetensors の `mtp.*`、`fc` は列で 2 つに分けて `fc_e · e + fc_h · h`)、`Model::forward_hidden`
-  (最終 norm 後の隠れ状態を返す)、`Model::mtp` (位置 p+1 のページを `KvCache::reserve_ahead` で先に確保)。MTP の KV は
-  ストアの full attention 層の後ろに 1 層足す。MTP の attention は位置 0 のキーを飛ばす (`gated_attention` の `first_key`)。
-- **投機** (`Model::prefill_mtp`、`Model::spec_round`): MTP で `k` 個 (最大 `MAX_CHECKPOINTS` = 3) を下書きし (2 つ目からは
-  MTP 自身の隠れ状態で続ける)、直前に選んだトークンと合わせて 1 パスで検証 (`Model::verify`)。採用されなかった行は
-  `Model::rollback` で戻す: 検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`。GPU は conv と再帰のカーネルが
-  控えのバッファに書く)、受理した行の後の状態をスロットに写し、KV は `truncate`。次のラウンドの MTP の入力は検証で得た
-  本物の隠れ状態。受理は `Sampler::sample_draft` (下書きをその確率で残し、外れたら残りから引く。greedy では一致するか)。
-  テスト: 検証 4 トークンを 2 トークンに戻した後の logits が、その 2 トークンだけを流したものと GPU・CPU ともビット単位で同じ
-  (`rollback_matches_feeding_the_kept_tokens`)。
-- **9B の速さ** (`examples/qwen_spec.rs`、greedy、thinking なし、200 トークンまで。出力はすべて普通の greedy と同じ):
-
-| プロンプト | 普通 | 下書き 1 | 下書き 2 | 下書き 3 |
-|---|---|---|---|---|
-| 東京の特徴を三つ | 13.9 tok/s | 19.2 (受理 72%) | 20.3 (59%) | 18.7 (43%) |
-| フィボナッチの Python 関数 | 13.7 | 21.5 (93%) | 26.0 (90%) | 27.9 (81%) |
-| 日本の四季 | 13.8 | 18.3 (66%) | 20.1 (58%) | 18.8 (44%) |
-| TCP と UDP | 13.7 | 20.4 (84%) | 22.0 (68%) | 22.4 (59%) |
-
-  日本語で 1.46 倍、英語 1.6 倍、コード 2.0 倍。下書き 2 が全体に良い。
-- **エンジンへの組み込み:** MTP があり `Engine::drafts` > 0 のとき、生成中の系列が 1 つだけなら投機する (並んでいれば
-  これまでどおり 1 パスで 1 トークンずつ、その系列はもう投機しない)。プリフィルもチャンクごとに MTP を流す。ラウンドの途中で
-  停止トークンが出たら、そこで切る (状態が答えより先まで進んでいるので、答えの終わりのスナップショットは取らない)。
-  `repl::run` (端末の対話) もエンジンで動かすようにした。`yaxen chat/serve --mtp FILE [--drafts N]` (既定 2)。`load_mtp` は
-  チェックポイントのディレクトリも受け付ける (手元の 0.8B と 4B の HF 版には `mtp.*` がある)。
-- テスト (`qwen_vs_cpu`、0.8B の HF 版の MTP): MTP の下書きの logits が GPU と CPU で 1.4e-6、エンジンの投機つき greedy が
-  GPU・CPU とも普通の greedy と同じトークン。サンプラーの `sample_draft` は分布を変えない (単体テスト)。
-- **`yaxen chat` での速さ** (9B、200 トークンまで、計測 1 回。温度 1.0 は Qwen の既定: top-k 20、top-p 0.95):
-
-| | 下書き 0 | 1 | 2 | 3 |
-|---|---|---|---|---|
-| 日本の四季、greedy | 13.7 tok/s | | 19.9 | |
-| 日本の四季、温度 1.0 | 13.6 | 16.4 | 15.3 | 13.8 |
-| フィボナッチ、温度 1.0 | 13.6 | 20.9 | 24.9 | 29.4 |
-
-  温度つきでは下書きが本体の確率でしか残らないので受理が減り、良い下書きの数が内容で変わる (日本語 1、コード 3)。
-  受理率で下書きの数を変える仕組みを足した (下)。
-- **下書きの数の自動選択** (`engine::best_drafts`): 系列ごとに下書きの受理を減衰つきで数えて受理率 `a` を推定し、毎ラウンド
-  `(1 + a + … + a^k) / (1 + c k)` が最大の `k` (1〜`--drafts`、既定 3) を選ぶ。`c` は下書き 1 つのコスト
-  (`Model::draft_cost`: MTP と出力行列のバイト数 ÷ 本体のバイト数 + 4%。9B で 0.30 と出るが、GPU では bf16 の MTP と
-  Q5_K が Q8 になるので実測は約 0.24)。9B の 4 プロンプトでの平均 (`yaxen chat`、300 トークン、計測 1 回ずつ):
-
-| | greedy | 温度 1.0 |
-|---|---|---|
-| 固定 2 (`--drafts 2 --fixed-drafts`) | 22.2 tok/s | 19.8 tok/s |
-| 自動 (c = 0.30、既定) | 22.3 | 20.0 |
-| 自動 (c = 0.24 / 0.18、実験) | 22.3 / 22.2 | 19.8 / 20.7 |
-
-  **9B では固定 2 との差は計測のばらつきの範囲で、効果は確認できなかった。** 下書きが相対的に安い 27B (c 約 0.1、見積もり)
-  では多めに選ぶはずなので、自動のまま残す。
-- **27B** (GGUF の `blk.64.nextn` から MTP を読む: `yaxen chat MODEL.gguf --mtp MODEL.gguf`。`eh_proj` は量子化ブロックの境目で
-  列を 2 つに分ける `TensorRef::split_cols`、norm は 1 を引く): 下書きの的中 590/719 (82%、日本語 73%・コード 99%)。MTP の 1
-  ステップ 17.3 ms、本体 209 ms (8%、`draft_cost` は 0.12)。`yaxen chat`、200 トークンまで、計測 1 回:
-
-| | 投機なし | 固定 2 | 自動 (上限 3) | llama.cpp (MTP、下書き 3) |
-|---|---|---|---|---|
-| 東京の特徴、greedy | 4.8 tok/s | 8.7 | 8.4 | 6.3 |
-| 東京の特徴、温度 1.0 | 4.8 | 7.5 | 7.2 | |
-| フィボナッチ、greedy | 4.8 | 11.8 | 14.2 | 10.7 |
-| フィボナッチ、温度 1.0 | 4.8 | 11.5 | 13.5 | |
-
-  日本語で 1.8 倍、コードで約 3 倍。llama.cpp の MTP 投機 (§8.15 の上) より速い。自動の選択はコードで固定 2 より 2 割速く、
-  日本語では 3〜4% 遅い。
-
-### 8.16 出力行列を軽くする (2026-11-15)
-
-出力行列 (語彙 248,320 行) は毎ステップと MTP の下書きのたびに全部読まれる。`QwenGpu::output_quant` (`yaxen --output-quant`、
-`qwen_timing`・`qwen_ppl` の `--output`) で、これだけ別の形式にできる。Q4_K は読み込み時に CPU で量子化し直す
-(`quant::quantize_q4_k`、llama.cpp の `quantize_row_q4_K_ref` と同じ手順。Q4_K の GPU カーネルは既存)。
-
-| | デコード | PPL (コーパス) | 読み込み |
-|---|---|---|---|
-| 9B、Q6_K (ファイルのまま) | 73.6 ms/token | 6.9470 | 6.1 s |
-| 9B、Q4 (yaxen 独自、`max/7` の対称) | 70.7 ms | 7.0299 (+1.2%) | |
-| 9B、Q4_K | 70.9 ms (3.8% 速い) | 6.9734 (+0.38%) | 12.5 s |
-| 27B、Q6_K | 211.3 ms | 5.5182 | 17.8 s |
-| 27B、Q4_K | 208.1 ms (1.5% 速い) | 5.5332 (+0.27%) | 35.5 s |
-
-- 9B の MTP つき greedy (`yaxen chat`): 日本語 19.9 → 20.7 tok/s (+4%)、コード 28.5 → 30.7 (+8%)。
-- 得るものは小さく (9B で 4〜8%、27B で 1.5%)、PPL が少し悪くなり、読み込みが遅くなる (量子化に 9B で 6 s、27B で 18 s)。
-  **既定はファイルのまま**にし、オプションとして残す。読み込みの遅さは、量子化した結果をファイルに置けば無くせる。
-- テスト: Q4_K の量子化の往復 (`quant::q4k_tests`)、bf16 から Q4_K にした行列の GPU の行列積がホスト側と合う
-  (`kernels::matmul_kernels_match_host`)。
-
-### 8.17 Q5_K の GPU カーネル (2026-11-15)
-
-9B の lmstudio Q4_K_M は DeltaNet 層の `attn_qkv` 24 本が Q5_K で、これまでは Q8 に変換して持っていた。GPU に `Format::Q5K` を
-足した: 1 ブロック (256 値) を 44 u32 で持つ (Q4_K と同じヘッダ 4、要素の順の nibble 32、5 ビット目を要素の順に 8。
-`ggml::q5k_from_q5_k`)。f32 の読み方 (`W_Q5K`、`W_Q5K_16`) と整数 GEMV・GEMM の形式 (値は 0..31 を 16 引いて int8) は
-Q4_K のものに 5 ビット目を足した形。MSL (Metal) には無い (`msl::access` が `None` を返すので Metal では使われない)。
-
-| 9B | Q8 に変換 (前) | Q5_K のまま |
-|---|---|---|
-| デコード | 73.6 ms/token (13.6 tok/s) | 69.7 ms (14.4 tok/s) |
-| プリフィル (512) | 288.6 tok/s | 297.7 tok/s |
-| 読み込み | 6.1 s | 4.8 s |
-| PPL (コーパス) | 6.9470 | 6.9477 (llama.cpp 6.9505) |
-
-- 「東京の特徴を三つ」の greedy が llama.cpp と一字一句同じになった (§8.14 で分かれていたのは Q8 への変換のため)。
-- MTP つき (`yaxen chat --mtp`、200 トークン、計測 1 回): 日本語 greedy 21.5 tok/s (前 19.9)、温度 1.0 17.2、コード greedy 29.2
-  (前 28.5)、温度 1.0 29.3。
-- テスト: GPU の並びが GGUF の逆量子化と一致 (`ggml::tests::q5k_layout_matches_dequant`)、Q5_K のブロックで全種類の行列積の
-  カーネルがホスト側と合う (`kernels::ggml_matmul_kernels_match_host`)。
-
-### 8.18 llama.cpp との速さの比較 (2026-11-15)
-
-同じ GGUF (lmstudio の Q4_K_M)。llama.cpp は `llama-bench -ngl 99` (プリフィルは `-p N`: 空から N トークン、デコードは
-`-n 16〜64 -d N`: 文脈 N の後)、yaxen は `examples/qwen_timing.rs` (N トークンのプリフィルの平均と、その後のデコード)。計測 1 回。
+## 8. 性能 (同じ GGUF、llama.cpp は `llama-bench`、計測 1 回)
 
 | | llama.cpp | yaxen |
 |---|---|---|
-| 9B プリフィル 512 | 287.8 tok/s | 297.7 |
-| 9B プリフィル 4,096 | 283.7 | 207.3 (−27%)、タイル化後 286.1 |
-| 9B プリフィル 16,384 | 259.5 | 101.5 (−61%)、タイル化後 215.5 |
-| 9B デコード (文脈 512 / 4,096 / 16,384) | 14.39 / 13.75 / 12.74 | 14.4 / 13.7 / 12.0 |
-| 27B プリフィル 512 | 86.6 | 91.5 |
-| 27B プリフィル 4,096 | 83.6 | 69.6 (−17%)、タイル化後 88.4 |
-| 27B プリフィル 16,384 | 76.9 | 38.0 (−51%)、タイル化後 68.0 |
-| 27B デコード (文脈 512 / 4,096 / 16,384) | 4.53 / 4.58 / 4.36 | 4.7 / 4.6 / 4.1 |
+| 9B プリフィル 512 / 4,096 / 16,384 (tok/s) | 287.8 / 283.7 / 259.5 | 297.7 / 286.1 / 215.5 |
+| 9B デコード (文脈 512 / 4k / 16k) | 14.39 / 13.75 / 12.74 | 14.4 / 13.7 / 12.0 |
+| 27B プリフィル 512 / 4,096 / 16,384 | 86.6 / 83.6 / 76.9 | 91.5 / 88.4 / 68.0 |
+| 27B デコード (文脈 512 / 4k / 16k) | 4.53 / 4.58 / 4.36 | 4.7 / 4.6 / 4.1 |
+| 27B、MTP の投機、greedy (日本語 / コード、200 トークン) | 6.3 / 10.7 | 8.4〜8.7 / 14.2 |
+| 9B、MTP の投機、greedy (日本語 / コード) | (GGUF に MTP 層が無い) | 21.5 / 29.2 |
 
-- デコードは互角 (どちらも帯域で頭打ち)。16k の文脈では yaxen が 6% 遅い (f32 の KV を読む分、§8.12)。
-- **プリフィルは長くなるほど yaxen が遅れる。** llama.cpp は 16k でも 512 の 9 割を保つが、yaxen は 3〜4 割に落ちる。attention が
-  原因: yaxen は (行, KV ヘッド) ごとにワークグループが全部のキーを読み直す (§8.12)。数行ぶんのクエリで K/V の読み出しを共有する
-  (タイル化する) 必要がある。
-- MTP の投機を入れると yaxen が速い (27B の greedy で日本語 8.4〜8.7 / コード 14.2 tok/s、llama.cpp の MTP は 6.3 / 10.7)。
+- デコードは互角 (どちらも帯域で頭打ち)。長い文脈で yaxen が遅いのは f32 の KV を読む分。
+- 16k のプリフィルは 1〜2 割遅い (attention が q ヘッドごとに K を読み直す)。
+- 温度 1.0 の投機は日本語で 1.1〜1.2 倍に下がる (下書きが本体の確率でしか残らない)、コードでは 2 倍前後。
 
-### 8.19 プリフィルの attention のタイル化 (2026-11-16)
+## 9. 決定事項と残課題
 
-16 行を超えるパスは `qwen::shaders::attn_tile` を使う (デコードと検証は §8.12 の per-row 版と split-K のまま)。1 ワークグループが
-タイル (`MetaBuf::Tiles`: 同じ系列の連続した位置の最大 32 行) と q ヘッド 1 つを受け持つ。K を 32 キーずつワークグループの
-メモリに載せてタイルの全行で使い、V は arena から直接読む。レーン `li` は行 `li / 8` の q と出力の 8 vec4 をレジスタに持ち、
-部分の内積を同じ行の 8 レーンで subgroup のシャッフルで足すので、各レーンが行の 32 個の得点をレジスタに持つ (キーのループは
-展開)。subgroup が無い装置では per-row 版。
+**決定 (ユーザー)**
 
-経緯 (9B のプリフィル、tok/s):
+- PLaMo の経路は持たない (当面は無視する)。
+- 投機的デコードでは seed の再現性は要らない。
+- 用途は汎用チャット、サーバは OpenAI 互換。
+- 開発の中心は Qwen3.5-9B の Q4_K_M。
+- プリフィルの GEMM の既定は int8。
+- 語彙を削る案は後回し (中国語の語彙を落としても約 1%、日本語と英語以外を全部落として約 4% と見積もり、HISTORY 8.14)。
 
-| | 4,096 | 16,384 |
-|---|---|---|
-| per-row 版 (前) | 207.3 | 101.5 |
-| 1 版: K と V を 16 キーずつワークグループのメモリに、部分和と得点もメモリで (約 50 KB、CU に 1 つ、16 キーごとにバリア 4 回) | 177.1 | 74.0 |
-| 2 版: 部分和を subgroup のシャッフルで、V は arena から、K だけ 32 キー (33 KB) | 233.5 | 132.2 |
-| 3 版: レーンの受け持ちを `sub, sub + 8, ..` の vec4 に (2 版は連続した 8 vec4 で、同じ行の 8 レーンが 128 バイトおきに読み、ワークグループのメモリで 8 重のバンク衝突) | 286.1 | 215.5 |
-| llama.cpp | 283.7 | 259.5 |
+**残課題**
 
-- 2 版のプロファイル (8k のプロンプトを 512 ずつ同期して流した) で attention は 1 回 141 ms、約 0.24 TFLOPS だった。原因はバンク
-  衝突 (読み出しの並びだけを変えた 3 版で 1.6 倍)。
-- 27B: 4,096 で 88.4 tok/s (前 69.6、llama.cpp 83.6)、16,384 で 68.0 (前 38.0、llama.cpp 76.9)。16k の差は 12% まで縮んだ。
-- 正しさは変わらない (`qwen_vs_cpu` の 7 テスト: 40 行・130〜512 行のプリフィル、2 系列のパスを含む)。naga の解析と
-  ワークグループのメモリの大きさは `kernels::qwen_kernels_parse_and_validate` で見る (WebGPU の検証テストは 32 KiB の装置の
-  想定でこのカーネルを含まない。1 版では予約語 `active` に気づけなかった)。
-
+- KV の f16 化 (llama.cpp の既定は f16。yaxus では精度を理由に取り消した、yaxus 11.20)。
+- 16k のプリフィルの残りの差 (同じ KV ヘッドの q ヘッドをまとめて K の読み出しを減らす)。
+- MTP の変換の約束事をテストで固定する (受理率のしきい値)。`Model::draft_cost` をファイルのバイト数ではなく GPU 上の形式で
+  計算する (いまは 9B で 0.30 と出るが実測は約 0.24)。
+- 並んで生成する系列の投機、プリフィルとデコードを同じパスに混ぜること。
+- ツール呼び出し、画像、`stop` の文字列。Q5_K の MSL (Metal) の読み方。

@@ -1,37 +1,26 @@
 # yaxen: 作業メモ (Claude Code 向け)
 
-yaxus (PLaMo 3 翻訳サーバ、`~/git/yaxus`) からフォークした Rust の LLM 推論エンジン。最初の目標は
-`Qwen/Qwen3.8-27B` (architecture `qwen35`: Gated DeltaNet + gated attention) の Q4_K_M を、この機械
-(Ryzen 7 8745H / Radeon 780M、60 GiB 共有メモリ、GTT 上限 約 31 GiB) の GPU で動かすこと。
+yaxus (PLaMo 3 翻訳サーバ、`~/git/yaxus`) からフォークした Rust の LLM 推論エンジン。Qwen3.5 / Qwen3.8 (architecture
+`qwen35`: Gated DeltaNet + gated attention) を、この機械 (Ryzen 7 8745H / Radeon 780M、60 GiB 共有メモリ、GTT 上限
+約 31 GiB) の GPU で動かす。用途は汎用チャット (`yaxen chat`、OpenAI 互換の `yaxen serve`)。
 GitHub にはまだ公開していない (remote なし)。公開はユーザーの指示があってから。
 
 ## まず読むもの
 
-- `DESIGN.md`: §2 (モデル)、§3 (yaxus から変えるところ)、§6 (CPU 参照実装)、§7 (トークナイザ等)、
-  **§8 (GPU 実装の設計案)**。経緯の一次情報はここと git の履歴。
+- `DESIGN.md`: いまの設計 (モデル、`QwenOps` と状態、MTP の投機、エンジン、GPU のカーネル、精度、コマンド、性能、
+  決定事項と残課題)。
+- `HISTORY.md`: 経緯と計測を書いた順に残したもの (節番号はもとの設計メモのまま、書き換えない。新しい記録は末尾に 8.20 から)。
+  文書の「HISTORY 8.12」はこの節。
 - `docs/llama-cpp-baseline.md`: llama.cpp での基準値、GGUF のテンソル構成、変換器が重みに行う変形。
 - `docs/from-yaxus/`: yaxus の設計書と計測の記録 (編集しない。GPU カーネルの経緯はここ)。
 
-## 現状 (2026-11-15 時点)
+## 現状 (2026-11-16 時点)
 
-- **開発の中心は Qwen3.5-9B の Q4_K_M** (ユーザーの決定、`lmstudio-community/Qwen3.5-9B-GGUF`、§8.14)。27B は節目の検証用。
-
-- 済: フォーク、llama.cpp の基準取り、`crates/yaxen-qwen35` (f32 の CPU 参照、HF と一致)、
-  Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)、PLaMo の経路の削除 (§8.10)。
-- P1 済 (§8.11): `QwenOps`、`Model<B>`、CPU 参照 `Cpu`、GPU の `QwenGpu`。0.8B と 4B が GPU (f32 の経路) で CPU 参照と
-  相対誤差 3e-6 以内で一致。
-- P2 (§8.12): 27B の Q4_K_M が GPU で動き、greedy の出力が llama.cpp と同じ、PPL 5.5142 (llama.cpp 5.5196)。
-  デコード 4.7 tok/s、プリフィル 92.0 tok/s (既定の GEMM は int8、ユーザーの決定)。llama.cpp は 4.53 / 86.6。
-- 長い文脈のデコードは split-K で 16k でも 4.1 tok/s。長いプリフィルは遅い (16k で 38 tok/s、§8.12)。
-- P3 (§8.13): スナップショット (会話の 2 ターン目以降は前のターンを流し直さない)、複数系列のエンジン、`yaxen` コマンド
-  (`chat`、OpenAI 互換の `serve`)。
-- MTP の投機 (§8.15): `yaxen chat/serve --mtp ~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (27B は `--mtp` に同じ GGUF)。
-  9B の greedy で 1.45 倍、温度 1.0 では 1.1〜2.2 倍。27B は日本語 1.8 倍 (8.7 tok/s)、コード 3 倍 (14 tok/s)。
-- 9B の Q5_K は GPU で そのまま読む (§8.17)。9B 単体でデコード 14.4 tok/s、greedy は llama.cpp と一字一句同じ。
-- プリフィルの attention はタイル化した (§8.19): 4k で llama.cpp と同等以上、16k で 1〜2 割遅い。
-- 次の候補: KV の f16、16k のプリフィルの残りの差。出力行列の Q4_K 化はオプション (§8.16)。
-- 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
-  再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
+- **開発の中心は Qwen3.5-9B の Q4_K_M** (`lmstudio-community/Qwen3.5-9B-GGUF`、ユーザーの決定)。27B は節目の検証用。
+- 9B と 27B が GPU で動き、llama.cpp と greedy の答えが一字一句同じ、perplexity も揃う。デコードは互角、プリフィルは 4k まで
+  同等以上で 16k では 1〜2 割遅い。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
+- 次の候補 (DESIGN §9): MTP の変換をテストで固定する、`draft_cost` の修正、KV の f16 化、16k のプリフィルの残りの差。
+- 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8 など)。
 
 ## コマンド
 
@@ -80,13 +69,15 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - Qwen3.5-0.8B と 2B は K ヘッドと V ヘッドが同数 (16/16) で、V ヘッドの順序 (GGUF は tiled、safetensors は grouped)
   を検証できない。順序の確認には 4B 以上 (16/32) を使う。
 - Qwen3.5 の小さいモデルは `tie_word_embeddings: true`。27B は false。
-- WGSL でレジスタ配列をループ変数で引くと、Mesa が比較と選択の連鎖にして遅くなる (§8.1 の 2)。添字は定数に。
+- WGSL でレジスタ配列をループ変数で引くと、Mesa が比較と選択の連鎖にして遅くなる (HISTORY 8.1 の 2)。添字は定数に。
 - example を変えたら `cargo build --release --examples` してから `./target/release/examples/...` を動かす (古いバイナリで測った失敗がある)。
 - WGSL の予約語 (`meta`、`active` など) は naga で弾かれる。新しいカーネルは `kernels::qwen_kernels_parse_and_validate` に足す。
-- ワークグループのメモリで、同じ wave のレーンが 128 バイトおきに読むと 8 重のバンク衝突になる (§8.19)。
+- ワークグループのメモリで、同じ wave のレーンが 128 バイトおきに読むと 8 重のバンク衝突になる (HISTORY 8.19)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方
 
 - 段階ごとに main へ直接コミットしてきた (remote は無い)。コミットメッセージは英語、文書は日本語。
 - 大きなダウンロード (数 GB 以上) や設計の分かれ目は、ユーザーに確認してから進めてきた。
+- 計測や試行の記録は `HISTORY.md` の末尾に節を足し (書いた時点の記述として残す)、設計が変わったら `DESIGN.md` を
+  いまの形に書き直す。

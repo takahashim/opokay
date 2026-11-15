@@ -11,7 +11,7 @@ is `Qwen/Qwen3.8-27B` (architecture `qwen35`: Gated DeltaNet + gated attention) 
 on an integrated GPU (Radeon 780M, 60 GiB shared memory).
 
 **Status:** Qwen3.5 / Qwen3.8 models run on the GPU and match the f32 CPU reference, which matches HF
-transformers (see [DESIGN.md](DESIGN.md) §6, §8). On a Radeon 780M, Qwen3.8-27B at Q4_K_M decodes at
+transformers (see [DESIGN.md](DESIGN.md); the record of how it got there is [HISTORY.md](HISTORY.md)). On a Radeon 780M, Qwen3.8-27B at Q4_K_M decodes at
 4.7 tok/s and prefills at 92 tok/s (llama.cpp: 4.53 and 86.6), with the same greedy output and
 perplexity. yaxus's own design notes and measurement log are kept, unedited, in
 [docs/from-yaxus](docs/from-yaxus).
