@@ -30,14 +30,21 @@ safetensors のテンソル名 (言語モデル側): 線形 attention 層は `li
 in_proj_a, in_proj_b, conv1d, A_log, dt_bias, norm, out_proj}`、full attention 層は
 `self_attn.{q_proj, k_proj, v_proj, o_proj, q_norm, k_norm}`。
 
-GGUF (unsloth の `UD-Q4_K_M`、15.43 GiB) 側のテンソル名と、llama.cpp の変換器が
-行う変形 (V ヘッドの並べ替え、norm のオフセットなど) は、まだ確認していない。実装前に
-llama.cpp の `convert_hf_to_gguf.py` とグラフ構築を読んで確認する。
+GGUF 側のテンソル名と型、llama.cpp の変換器が行う変形 (V ヘッドの並べ替え、norm の +1 など) は
+[docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md) に記録した。要点:
+
+- `block_count` は 65 で、最後の `blk.64.*` は MTP 層 (`nextn.*`)。読み込みでは無視してよい。
+- 線形 attention 層は `attn_qkv`、`attn_gate` (z)、`ssm_{alpha,beta,conv1d,a,dt.bias,norm,out}`、
+  full attention 層は `attn_{q,k,v,output,q_norm,k_norm}`。FFN は両方に `ffn_{gate,up,down}`。
+- V ヘッドは GGUF では tiled 順に並べ替え済み。safetensors (grouped 順) を直接読むなら同じ並べ替えが要る。
+- **UD-Q4_K_M は IQ4_XS、Q5_K、IQ4_NL、IQ3_S が全体の約 69% を占める。** yaxen が直接持つのは
+  Q8_0、Q4_0、Q6_K、Q4_K、Q3_K、Q2_K だけなので、そのまま読むと Q8 に変換されて約 25 GiB になる。
+  カーネルを足すか、Q4_K と Q6_K だけの Q4_K_M を使うかを決める必要がある (§5)。
 
 ### 速度の見込み
 
-Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok/s、実効で 3〜4 tok/s (見積もり。
-実測していない)。線形 attention 層の状態は系列の長さによらず一定で、KV は 16 層分だけなので、
+Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok/s。llama.cpp (Vulkan) の実測は
+デコード 4.72 tok/s、プリフィル (512 トークン) 95 tok/s。これが yaxen の基準。線形 attention 層の状態は系列の長さによらず一定で、KV は 16 層分だけなので、
 長いコンテキストでも KV は小さい。
 
 ## 3. yaxus から変えるところ
@@ -66,7 +73,7 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 
 ## 4. 進め方
 
-1. llama.cpp (Vulkan) で Q4_K_M を動かし、速度と出力を記録する。yaxen の基準にする。
+1. (済) llama.cpp (Vulkan) で Q4_K_M を動かし、速度と出力を記録した ([docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md))。
 2. 開発は同じ `qwen35` の小さいモデル (Qwen3.5-0.8B / 2B) で行う。27B の HF 参照実装は
    bf16 で約 55 GB あり、この RAM では動かせない。小さいモデルなら HF の logits と突き合わせられる。
 3. 順番: (a) CPU バックエンドで GGUF 読み込み、DeltaNet、attention の変更 → (b) HF との
@@ -76,6 +83,7 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 
 ## 5. 未決
 
+- 量子化型の扱い: IQ4_XS・Q5_K・IQ4_NL・IQ3_S のカーネルを足すか、Q4_K/Q6_K だけの Q4_K_M を用意するか (§2)。
 - 用途 (翻訳の後処理か、汎用チャットか) と、サーバ API の形。
 - yaxus との共通部分 (GGUF、量子化、デバイス層) を共有クレートに切り出すか。形が固まってから決める。
 - GitHub への公開と、リポジトリの名前空間。
