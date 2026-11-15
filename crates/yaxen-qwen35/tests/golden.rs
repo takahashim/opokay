@@ -46,14 +46,15 @@ fn rel(got: f64, want: f64) -> f64 {
 #[test]
 #[ignore]
 fn matches_hf() {
-    let model = Model::open(&model_path()).unwrap();
+    let mut model = Model::open(&model_path()).unwrap();
     let vocab = model.cfg.vocab_size;
     let mut worst_hidden = 0f64;
     for c in &cases() {
         let name = c["name"].as_str().unwrap();
         let ids = u32s(&c["ids"]);
-        let mut st = model.new_state();
-        let f = model.forward(&mut st, &ids, true, true);
+        let mut st = model.new_state().unwrap();
+        let f = model.forward(&mut st, &ids, true, true).unwrap();
+        model.free_state(st);
         assert_eq!(f.rows, ids.len());
         let last = &f.logits[(ids.len() - 1) * vocab..];
 
@@ -100,7 +101,7 @@ fn matches_hf() {
 
         // Greedy continuation (prefill, then one token per call).
         let want = u32s(&c["greedy"]);
-        let got = model.generate(&ids, want.len());
+        let got = model.generate(&ids, want.len()).unwrap();
         let agree = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
         eprintln!("{name}: greedy agrees for {agree}/{} tokens", want.len());
 
@@ -127,20 +128,22 @@ fn matches_hf() {
 #[test]
 #[ignore]
 fn pieces_equal_whole() {
-    let model = Model::open(&model_path()).unwrap();
+    let mut model = Model::open(&model_path()).unwrap();
     let c = cases().into_iter().find(|c| c["name"] == "long_en").unwrap();
     let ids = u32s(&c["ids"]);
     let whole = {
-        let mut st = model.new_state();
-        model.forward(&mut st, &ids, false, false).logits
+        let mut st = model.new_state().unwrap();
+        let f = model.forward(&mut st, &ids, false, false).unwrap();
+        model.free_state(st);
+        f.logits
     };
     // 1 token, 100 tokens (more than a conv window, and not a multiple of anything), the rest.
-    let mut st = model.new_state();
+    let mut st = model.new_state().unwrap();
     let cuts = [1, 101, ids.len()];
     let mut from = 0;
     let mut last = Vec::new();
     for &to in &cuts {
-        last = model.forward(&mut st, &ids[from..to], false, false).logits;
+        last = model.forward(&mut st, &ids[from..to], false, false).unwrap().logits;
         from = to;
     }
     assert_eq!(st.pos, ids.len());
@@ -164,14 +167,15 @@ fn gguf_value_heads_are_tiled() {
     let ids = u32s(&c["ids"]);
     let want = f64s(&c["top_logits"]);
     let top = u32s(&c["top_ids"]);
-    let err = |model: &Model| {
-        let mut st = model.new_state();
-        let f = model.forward(&mut st, &ids, false, false);
+    let err = |model: &mut Model<_>| {
+        let mut st = model.new_state().unwrap();
+        let f = model.forward(&mut st, &ids, false, false).unwrap();
+        model.free_state(st);
         top.iter().zip(&want).map(|(&i, &v)| (f.logits[i as usize] as f64 - v).abs()).fold(0.0, f64::max)
     };
-    let tiled = err(&model);
-    model.cfg.v_order = VOrder::Grouped;
-    let grouped = err(&model);
+    let tiled = err(&mut model);
+    model.set_v_order(VOrder::Grouped).unwrap();
+    let grouped = err(&mut model);
     eprintln!("top-20 max abs err: tiled {tiled:.2e}, grouped {grouped:.2e}");
     assert!(grouped > 10.0 * tiled, "the order should matter a lot");
 }

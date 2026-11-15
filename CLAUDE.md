@@ -16,7 +16,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 
 - 済: フォーク、llama.cpp の基準取り、`crates/yaxen-qwen35` (f32 の CPU 参照、HF と一致)、
   Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)、PLaMo の経路の削除 (§8.10)。
-- 次: §8 の P1 (`QwenOps` トレイト、GPU の新規カーネル、0.8B/4B を GPU で CPU 参照と一致させる)。
+- P1 の途中: `QwenOps` と `Model<B>` は済 (CPU 参照は `Cpu` として実装、組み替え前とビット一致)。
+  次は GPU の `QwenOps` 実装 (DeltaNet の 4 カーネル、attention の前処理と head_dim 256)。
   DeltaNet の逐次再帰は測って足りると確かめた (§8.1 の 2、`examples/deltanet_recurrence.rs`)。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
@@ -33,6 +34,7 @@ RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets  # CI と同じ
 cargo fmt --all
 cargo run --release -p yaxen-qwen35 --example chat -- MODEL [PROMPT]   # CPU で会話 (小さいモデル)
 cargo run --release -p yaxen-qwen35 --example timing -- MODEL 256
+cargo run --release -p yaxen-qwen35 --example bits -- MODEL   # logits のビットのダイジェスト (組み替えの前後で比べる)
 ```
 
 golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):

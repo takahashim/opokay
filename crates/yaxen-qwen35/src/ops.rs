@@ -33,6 +33,34 @@ impl Mat {
         Ok(Mat { n, k, data })
     }
 
+    /// The rows of `parts` in order, in one matrix (bf16 if they all are, f32 otherwise).
+    pub fn stack(parts: &[Mat]) -> anyhow::Result<Self> {
+        let k = parts.first().map_or(0, |m| m.k);
+        anyhow::ensure!(parts.iter().all(|m| m.k == k), "stacked matrices must have the same width");
+        let n = parts.iter().map(|m| m.n).sum();
+        let bf16 = |m: &Mat| match &m.data {
+            Data::Borrowed(t) => Some(t.as_bf16().unwrap().to_vec()),
+            Data::Bf16(v) => Some(v.clone()),
+            Data::F32(_) => None,
+        };
+        let data = match parts.iter().map(bf16).collect::<Option<Vec<_>>>() {
+            Some(rows) => Data::Bf16(rows.concat()),
+            None => {
+                let mut v = vec![0f32; n * k];
+                for (i, row) in v.chunks_mut(k.max(1)).enumerate().take(n) {
+                    let (mut i, mut m) = (i, 0);
+                    while i >= parts[m].n {
+                        i -= parts[m].n;
+                        m += 1;
+                    }
+                    parts[m].row_into(i, row);
+                }
+                Data::F32(v)
+            }
+        };
+        Ok(Mat { n, k, data })
+    }
+
     pub fn bytes(&self) -> usize {
         match &self.data {
             Data::Borrowed(t) => t.bytes().len(),

@@ -137,6 +137,11 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 - トークナイザ、チャットテンプレート、サンプリングは未着手 (§3 の 4、5)。入力はトークン ID。
 - DeltaNet のプリフィルは 1 トークンずつの再帰。GPU も同じ逐次の形にする (§8.1 の 2)。
 
+**`QwenOps` への組み替え (2026-11-15)。** forward は `Model<B: QwenOps>` (`model.rs`) になり、上の計算は
+`Cpu` (`cpu.rs`) が `QwenOps` として持つ。KV はページ式 (`yaxen_model::KvCache`、GPU と同じ)、DeltaNet の状態は
+スロットに置く。組み替えの前後で、logits (全位置)、各層の隠れ状態、ページ境界をまたぐ分割、greedy のビットが
+0.8B (safetensors) と 4B (GGUF Q8_0) で一致した (`examples/bits.rs` のダイジェスト)。
+
 ## 7. トークナイザ、チャットテンプレート、サンプリング (`yaxen-qwen35`)
 
 文字列からトークン ID、ID から文字列までを、HF に頼らず Rust だけで行う。`examples/chat.rs` が全部をつなぐ

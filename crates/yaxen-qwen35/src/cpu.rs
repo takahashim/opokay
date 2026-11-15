@@ -1,0 +1,425 @@
+//! The f32 CPU reference: [`QwenOps`] in plain loops (the building blocks of `ops`). It
+//! matches HF transformers (`tests/golden.rs`) and is what the GPU is checked against.
+
+use anyhow::{Result, ensure};
+use rayon::prelude::*;
+use yaxen_model::{PAGE, TensorRef, kv};
+
+use crate::backend::{DeltaNetWeights, Pass, QwenOps};
+use crate::config::Config;
+use crate::ops::{Mat, dot, l2norm, matmul, rmsnorm_row, sigmoid, silu, softplus};
+
+/// A `[rows, cols]` activation.
+#[derive(Clone)]
+pub struct Tensor {
+    pub rows: usize,
+    pub cols: usize,
+    pub data: Vec<f32>,
+}
+
+pub enum Weight {
+    Matrix(Mat),
+    Vector(Vec<f32>),
+}
+
+impl Weight {
+    fn mat(&self) -> &Mat {
+        match self {
+            Weight::Matrix(m) => m,
+            Weight::Vector(_) => panic!("expected a matrix"),
+        }
+    }
+    fn vec(&self) -> &[f32] {
+        match self {
+            Weight::Vector(v) => v,
+            Weight::Matrix(_) => panic!("expected a vector"),
+        }
+    }
+}
+
+/// One Gated DeltaNet layer's state for one sequence.
+struct LinState {
+    /// The last `kernel - 1` inputs of each channel, oldest first: `[conv_dim, kernel - 1]`.
+    conv: Vec<f32>,
+    /// `[v_heads, k_dim, v_dim]`
+    rec: Vec<f32>,
+}
+
+pub struct Store {
+    cfg: Config,
+    /// `1 / theta^(2i / rotary_dim)`, as torch computes it in f32.
+    inv_freq: Vec<f32>,
+    /// Per full-attention layer: K and V by arena slot (`kv_dim` floats each), grown as
+    /// slots are written.
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    kv_pages: usize,
+    /// `[slot][DeltaNet layer]`
+    slots: Vec<Vec<LinState>>,
+}
+
+impl Store {
+    fn kv_dim(&self) -> usize {
+        self.cfg.num_kv_heads * self.cfg.head_dim
+    }
+}
+
+#[derive(Default)]
+pub struct Cpu {
+    pass: Pass,
+}
+
+impl Cpu {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn tensor(rows: usize, cols: usize, data: Vec<f32>) -> Tensor {
+    debug_assert_eq!(data.len(), rows * cols);
+    Tensor { rows, cols, data }
+}
+
+impl QwenOps for Cpu {
+    type Tensor = Tensor;
+    type Weight = Weight;
+    type Store = Store;
+
+    fn name(&self) -> String {
+        "CPU (f32)".into()
+    }
+
+    fn load_matrix(&mut self, t: &TensorRef) -> Result<Weight> {
+        Ok(Weight::Matrix(Mat::from_tensor(t)?))
+    }
+
+    fn load_stacked(&mut self, parts: &[&TensorRef]) -> Result<Weight> {
+        let mats = parts.iter().map(|t| Mat::from_tensor(t)).collect::<Result<Vec<_>>>()?;
+        Ok(Weight::Matrix(Mat::stack(&mats)?))
+    }
+
+    fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
+        self.load_matrix(t)
+    }
+
+    fn load_vector(&mut self, v: &[f32]) -> Result<Weight> {
+        Ok(Weight::Vector(v.to_vec()))
+    }
+
+    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<Store> {
+        ensure!(slots > 0, "at least one state slot");
+        let dim = cfg.rotary_dim as f32;
+        let inv_freq =
+            (0..cfg.rotary_dim).step_by(2).map(|i| 1.0 / (cfg.rope_theta as f32).powf(i as f32 / dim)).collect();
+        let full = cfg.layers.iter().filter(|k| **k == crate::LayerKind::Full).count();
+        let lin = cfg.num_layers() - full;
+        let slot = || {
+            (0..lin)
+                .map(|_| LinState {
+                    conv: vec![0.0; cfg.conv_dim() * (cfg.conv_kernel - 1)],
+                    rec: vec![0.0; cfg.lin_v_heads * cfg.lin_k_dim * cfg.lin_v_dim],
+                })
+                .collect()
+        };
+        Ok(Store {
+            cfg: cfg.clone(),
+            inv_freq,
+            k: vec![Vec::new(); full],
+            v: vec![Vec::new(); full],
+            kv_pages,
+            slots: (0..slots).map(|_| slot()).collect(),
+        })
+    }
+
+    fn clear_slot(&mut self, store: &mut Store, slot: u32) {
+        for l in &mut store.slots[slot as usize] {
+            l.conv.fill(0.0);
+            l.rec.fill(0.0);
+        }
+    }
+
+    fn copy_kv_page(&mut self, store: &mut Store, src: u32, dst: u32) {
+        let n = PAGE * store.kv_dim();
+        let (s, d) = (src as usize * n, dst as usize * n);
+        for buf in store.k.iter_mut().chain(store.v.iter_mut()) {
+            if buf.len() < d + n {
+                buf.resize(d + n, 0.0);
+            }
+            if buf.len() >= s + n {
+                buf.copy_within(s..s + n, d);
+            }
+        }
+    }
+
+    fn begin_pass(&mut self, pass: &Pass) {
+        self.pass = pass.clone();
+    }
+
+    fn embed(&mut self, table: &Weight) -> Tensor {
+        let m = table.mat();
+        let mut x = vec![0f32; self.pass.rows() * m.k];
+        for (row, &id) in x.chunks_mut(m.k).zip(&self.pass.meta.ids) {
+            m.row_into(id as usize, row);
+        }
+        tensor(self.pass.rows(), m.k, x)
+    }
+
+    fn rmsnorm(&mut self, x: &Tensor, w: &Weight, eps: f32) -> Tensor {
+        let mut y = vec![0f32; x.data.len()];
+        for (xr, yr) in x.data.chunks(x.cols).zip(y.chunks_mut(x.cols)) {
+            rmsnorm_row(xr, w.vec(), 1.0, eps, yr);
+        }
+        tensor(x.rows, x.cols, y)
+    }
+
+    fn add_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
+        self.add_assign(x, d);
+        self.rmsnorm(x, w, eps)
+    }
+
+    fn add_assign(&mut self, x: &mut Tensor, d: &Tensor) {
+        assert_eq!((x.rows, x.cols), (d.rows, d.cols));
+        x.data.iter_mut().zip(&d.data).for_each(|(a, &b)| *a += b);
+    }
+
+    fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+        let m = w.mat();
+        tensor(x.rows, m.n, matmul(&x.data, x.rows, m))
+    }
+
+    fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+        let gu = self.matmul(x, w);
+        let inter = gu.cols / 2;
+        let mut y = Vec::with_capacity(x.rows * inter);
+        for row in gu.data.chunks(gu.cols) {
+            let (g, u) = row.split_at(inter);
+            y.extend(g.iter().zip(u).map(|(&g, &u)| silu(g) * u));
+        }
+        tensor(x.rows, inter, y)
+    }
+
+    fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
+        let data = rows.iter().flat_map(|&r| x.data[r * x.cols..(r + 1) * x.cols].iter().copied()).collect();
+        tensor(rows.len(), x.cols, data)
+    }
+
+    fn deltanet(
+        &mut self,
+        store: &mut Store,
+        lin: usize,
+        qkv: &Tensor,
+        z: &Tensor,
+        ba: &Tensor,
+        w: &DeltaNetWeights<Weight>,
+    ) -> Tensor {
+        let c = &store.cfg;
+        let (nv, dv) = (c.lin_v_heads, c.lin_v_dim);
+        let mut core = vec![0f32; qkv.rows * nv * dv];
+        for (r0, n) in self.pass.runs() {
+            let st = &mut store.slots[self.pass.slot[r0] as usize][lin];
+            fn rows(t: &Tensor, r0: usize, n: usize) -> &[f32] {
+                &t.data[r0 * t.cols..(r0 + n) * t.cols]
+            }
+            let out = &mut core[r0 * nv * dv..(r0 + n) * nv * dv];
+            linear_run(c, st, rows(qkv, r0, n), rows(z, r0, n), rows(ba, r0, n), n, w, out);
+        }
+        tensor(qkv.rows, nv * dv, core)
+    }
+
+    fn gated_attention(
+        &mut self,
+        store: &mut Store,
+        full: usize,
+        q_all: &Tensor,
+        k_all: &Tensor,
+        v_all: &Tensor,
+        q_norm: &Weight,
+        k_norm: &Weight,
+    ) -> Tensor {
+        let c = &store.cfg;
+        let (nh, nkv, hd, eps) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rms_norm_eps);
+        let (t, kv_dim, meta) = (q_all.rows, nkv * hd, &self.pass.meta);
+        let (q_norm, k_norm) = (q_norm.vec(), k_norm.vec());
+
+        let half = c.rotary_dim / 2;
+        let rope = |row: &mut [f32], cos: &[f32], sin: &[f32]| {
+            for i in 0..half {
+                let (x1, x2) = (row[i], row[i + half]);
+                row[i] = x1 * cos[i] - x2 * sin[i];
+                row[i + half] = x2 * cos[i] + x1 * sin[i];
+            }
+        };
+        let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;
+        ensure_len(&mut store.k[full], need, store.kv_pages * PAGE * kv_dim);
+        ensure_len(&mut store.v[full], need, store.kv_pages * PAGE * kv_dim);
+        let mut q = vec![0f32; t * nh * hd];
+        let mut gate = vec![0f32; t * nh * hd];
+        for ti in 0..t {
+            let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
+            for (i, &f) in store.inv_freq.iter().enumerate() {
+                let ang = meta.pos[ti] as f32 * f;
+                (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
+            }
+            for hh in 0..nh {
+                let src = &q_all.data[(ti * nh + hh) * 2 * hd..(ti * nh + hh + 1) * 2 * hd];
+                let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
+                rmsnorm_row(&src[..hd], q_norm, 1.0, eps, dst);
+                rope(dst, &cos, &sin);
+                gate[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd].copy_from_slice(&src[hd..]);
+            }
+            let at = meta.kv_slot[ti] as usize * kv_dim;
+            for hh in 0..nkv {
+                let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
+                let dst = &mut store.k[full][at + hh * hd..at + (hh + 1) * hd];
+                rmsnorm_row(src, k_norm, 1.0, eps, dst);
+                rope(dst, &cos, &sin);
+            }
+            store.v[full][at..at + kv_dim].copy_from_slice(&v_all.data[ti * kv_dim..(ti + 1) * kv_dim]);
+        }
+
+        let (kc, vc) = (&store.k[full], &store.v[full]);
+        let group = nh / nkv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let heads: Vec<Vec<f32>> = (0..t * nh)
+            .into_par_iter()
+            .map(|idx| {
+                let (ti, hh) = (idx / nh, idx % nh);
+                let kvh = hh / group;
+                let qh = &q[idx * hd..(idx + 1) * hd];
+                let pt = meta.page_table(ti);
+                let len = meta.pos[ti] as usize + 1;
+                let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
+                let mut p: Vec<f32> = (0..len).map(|j| dot(qh, &kc[key(j)..key(j) + hd]) * scale).collect();
+                let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0;
+                for v in p.iter_mut() {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                let mut o = vec![0f32; hd];
+                for (j, &w) in p.iter().enumerate() {
+                    for (ov, &vv) in o.iter_mut().zip(&vc[key(j)..key(j) + hd]) {
+                        *ov += w / sum * vv;
+                    }
+                }
+                let g = &gate[idx * hd..(idx + 1) * hd];
+                o.iter_mut().zip(g).for_each(|(ov, &gv)| *ov *= sigmoid(gv));
+                o
+            })
+            .collect();
+        tensor(t, nh * hd, heads.concat())
+    }
+
+    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
+        x.data.clone()
+    }
+}
+
+/// Grows an arena buffer to hold `need` floats (within the arena's `cap`).
+fn ensure_len(buf: &mut Vec<f32>, need: usize, cap: usize) {
+    assert!(need <= cap, "KV slot beyond the arena");
+    if buf.len() < need {
+        buf.resize(need, 0.0);
+    }
+}
+
+/// Gated DeltaNet over `t` consecutive tokens of one sequence, writing the gated RMSNorm's
+/// output to `core` (`[t, v_heads * v_dim]`).
+#[allow(clippy::too_many_arguments)]
+fn linear_run(
+    c: &Config,
+    st: &mut LinState,
+    qkv: &[f32],
+    z: &[f32],
+    ba: &[f32],
+    t: usize,
+    w: &DeltaNetWeights<Weight>,
+    core: &mut [f32],
+) {
+    let (nv, dk, dv, kern, cd) = (c.lin_v_heads, c.lin_k_dim, c.lin_v_dim, c.conv_kernel, c.conv_dim());
+    let key_dim = c.lin_k_heads * dk;
+    let (conv_w, a_neg, dt_bias, norm) = (w.conv.vec(), w.a_neg.vec(), w.dt_bias.vec(), w.norm.vec());
+    let conv_state = &mut st.conv;
+
+    // Causal depthwise convolution over [previous kernel-1 inputs, the new ones], then SiLU.
+    let hist = kern - 1;
+    let per_channel: Vec<(Vec<f32>, Vec<f32>)> = (0..cd)
+        .into_par_iter()
+        .map(|ch| {
+            let mut ext = vec![0f32; hist + t];
+            ext[..hist].copy_from_slice(&conv_state[ch * hist..(ch + 1) * hist]);
+            for ti in 0..t {
+                ext[hist + ti] = qkv[ti * cd + ch];
+            }
+            let w = &conv_w[ch * kern..(ch + 1) * kern];
+            let out = (0..t).map(|ti| silu((0..kern).map(|j| w[j] * ext[ti + j]).sum::<f32>())).collect();
+            (out, ext[t..].to_vec())
+        })
+        .collect();
+    let mut conv_out = vec![0f32; t * cd];
+    for (ch, (out, new_hist)) in per_channel.iter().enumerate() {
+        for ti in 0..t {
+            conv_out[ti * cd + ch] = out[ti];
+        }
+        conv_state[ch * hist..(ch + 1) * hist].copy_from_slice(new_hist);
+    }
+
+    // The delta rule, one value head at a time (their states are independent):
+    //   S = S * exp(g);  delta = (v - S^T k) * beta;  S += k delta^T;  o = S^T q
+    let scale = 1.0 / (dk as f32).sqrt();
+    let per_head: Vec<Vec<f32>> = st
+        .rec
+        .par_chunks_mut(dk * dv)
+        .enumerate()
+        .map(|(h, s)| {
+            let kh = c.key_head(h);
+            let (mut q, mut k) = (vec![0f32; dk], vec![0f32; dk]);
+            let (mut kv_mem, mut delta) = (vec![0f32; dv], vec![0f32; dv]);
+            let mut out = vec![0f32; t * dv];
+            for ti in 0..t {
+                let row = &conv_out[ti * cd..(ti + 1) * cd];
+                q.copy_from_slice(&row[kh * dk..(kh + 1) * dk]);
+                k.copy_from_slice(&row[key_dim + kh * dk..key_dim + (kh + 1) * dk]);
+                l2norm(&mut q, 1e-6);
+                q.iter_mut().for_each(|v| *v *= scale);
+                l2norm(&mut k, 1e-6);
+                let v = &row[2 * key_dim + h * dv..2 * key_dim + (h + 1) * dv];
+                let g = a_neg[h] * softplus(ba[ti * 2 * nv + nv + h] + dt_bias[h]);
+                let beta = sigmoid(ba[ti * 2 * nv + h]);
+                let decay = g.exp();
+                s.iter_mut().for_each(|x| *x *= decay);
+                kv_mem.fill(0.0);
+                for (i, &ki) in k.iter().enumerate() {
+                    for (km, &sv) in kv_mem.iter_mut().zip(&s[i * dv..(i + 1) * dv]) {
+                        *km += sv * ki;
+                    }
+                }
+                for j in 0..dv {
+                    delta[j] = (v[j] - kv_mem[j]) * beta;
+                }
+                let o = &mut out[ti * dv..(ti + 1) * dv];
+                for (i, (&ki, &qi)) in k.iter().zip(&q).enumerate() {
+                    for (j, sv) in s[i * dv..(i + 1) * dv].iter_mut().enumerate() {
+                        *sv += ki * delta[j];
+                        o[j] += *sv * qi;
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+
+    // Gated RMSNorm per value head: norm(o) * w * silu(z).
+    let eps = c.rms_norm_eps;
+    let val_dim = nv * dv;
+    for ti in 0..t {
+        for (h, out) in per_head.iter().enumerate() {
+            let o = &out[ti * dv..(ti + 1) * dv];
+            let r = 1.0 / (o.iter().map(|v| v * v).sum::<f32>() / dv as f32 + eps).sqrt();
+            let at = ti * val_dim + h * dv;
+            for j in 0..dv {
+                core[at + j] = o[j] * r * norm[j] * silu(z[at + j]);
+            }
+        }
+    }
+}

@@ -47,7 +47,7 @@ fn main() {
         Tokenizer::from_gguf(&yaxen_model::gguf::Gguf::open(&model_path).unwrap()).unwrap()
     };
     let t = Instant::now();
-    let model = Model::open(&model_path).unwrap();
+    let mut model = Model::open(&model_path).unwrap();
     eprintln!("[loaded in {:.1} s]", t.elapsed().as_secs_f64());
     let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
     let opts = ChatOptions { enable_thinking: think, ..Default::default() };
@@ -61,9 +61,9 @@ fn main() {
     for user in turns {
         messages.push(Message::user(user));
         let ids = tok.encode(&render(&messages, &opts).unwrap());
-        let mut st = model.new_state();
+        let mut st = model.new_state().unwrap();
         let start = Instant::now();
-        let mut f = model.forward(&mut st, &ids, false, false);
+        let mut f = model.forward(&mut st, &ids, false, false).unwrap();
         let prefill = start.elapsed().as_secs_f64();
         let (mut out, mut dec) = (Vec::<u32>::new(), StreamDecoder::new());
         let gen_start = Instant::now();
@@ -75,9 +75,10 @@ fn main() {
             out.push(next);
             print!("{}", dec.push(&tok, next, false));
             std::io::stdout().flush().unwrap();
-            f = model.forward(&mut st, &[next], false, false);
+            f = model.forward(&mut st, &[next], false, false).unwrap();
         }
         println!("{}", dec.finish());
+        model.free_state(st);
         let secs = gen_start.elapsed().as_secs_f64();
         eprintln!(
             "[prompt {} tokens in {prefill:.1} s; {} new tokens, {:.1} tok/s]",
