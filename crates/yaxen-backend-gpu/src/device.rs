@@ -226,7 +226,9 @@ impl Tuning {
             attn_split_wgs: 64,
             short_context: 64,
             tile_wgs: 384,
-            gemm: GemmKind::Int16,
+            // (Qwen3.8-27B Q4_K_M, 512 rows: int8 92.0 tok/s, int16 59.6, coop 39.7; PPL on the
+            // corpus 5.5182 against 5.5142, llama.cpp 5.5196. DESIGN §8.12)
+            gemm: GemmKind::Int8,
             gemv: Gemv::INT16,
         }
     }

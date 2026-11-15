@@ -19,8 +19,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - P1 済 (§8.11): `QwenOps`、`Model<B>`、CPU 参照 `Cpu`、GPU の `QwenGpu`。0.8B と 4B が GPU (f32 の経路) で CPU 参照と
   相対誤差 3e-6 以内で一致。
 - P2 (§8.12): 27B の Q4_K_M が GPU で動き、greedy の出力が llama.cpp と同じ、PPL 5.5142 (llama.cpp 5.5196)。
-  デコード 4.7 tok/s、プリフィル 59.6 tok/s (int16) / 92.0 tok/s (`--gemm int8`)。llama.cpp は 4.53 / 86.6。
-- 次: 既定の GEMM (int16 か int8) の決定、長い文脈のデコード用の attention、P3 (状態スロット、スナップショット、CLI)。
+  デコード 4.7 tok/s、プリフィル 92.0 tok/s (既定の GEMM は int8、ユーザーの決定)。llama.cpp は 4.53 / 86.6。
+- 次: 長い文脈のデコード用の attention、P3 (状態スロット、スナップショット、CLI)。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 

@@ -364,8 +364,8 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
 | | PPL |
 |---|---|
 | llama.cpp (Vulkan) | 5.5196 ± 0.155 |
-| yaxen、GEMM int16 (既定) | 5.5142 ± 0.155 |
-| yaxen、GEMM int8 | 5.5182 ± 0.155 |
+| yaxen、GEMM int16 | 5.5142 ± 0.155 |
+| yaxen、GEMM int8 (既定) | 5.5182 ± 0.155 |
 
   チャンクごとの累積値も 31 個すべてで llama.cpp と 0.4% 以内。
 - **既定の経路の精度** (`YAXEN_GPU_TUNED=1` の `qwen_vs_cpu`): 4B Q8_0 で logits の相対誤差 6.9e-4、argmax 40/40、
@@ -375,8 +375,8 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
 | | プリフィル | デコード |
 |---|---|---|
 | llama.cpp (pp512 / tg64) | 86.6 tok/s | 4.53 tok/s |
-| yaxen、int16 (既定) | 59.6 tok/s | 4.7 tok/s |
-| yaxen、int8 (`--gemm int8`) | 92.0 tok/s | 4.7 tok/s |
+| yaxen、int16 (`--gemm int16`) | 59.6 tok/s | 4.7 tok/s |
+| yaxen、int8 (既定) | 92.0 tok/s | 4.7 tok/s |
 
   - プリフィルの GEMM は、780M に整数の内積命令が無いので int16 (2 プレーン) は重い。int8 (1 プレーン) で 1.5 倍。
     行列コアの f16 (`coop`) は 39.7 tok/s で、どちらより遅い。
@@ -384,7 +384,8 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
     だった。(行, KV ヘッド) ごとに 1 ワークグループで、KV ヘッドを共有する 6 つの q ヘッドをまとめて処理し、キーの内積を
     8 レーンで分ける形 (`qwen::shaders::attention`、ヘッドのループは展開) にして 0.36 s。
   - DeltaNet のカーネルは合計 0.33 s (うち再帰 0.25 s)。
-- **残り:** 既定の GEMM を int8 にするか (ユーザーに確認)。長い文脈のデコードでは attention が KV ヘッド数 (4) の
+- **既定の GEMM は int8** (ユーザーの決定、2026-11-15。`Tuning::radeon_780m`)。
+- **残り:** 長い文脈のデコードでは attention が KV ヘッド数 (4) の
   ワークグループしか使わないので、キー方向に分割する版が要る (見積もり: 32k トークンで 1 トークンあたり数十 ms)。
   PLaMo の attention のカーネル (`ops/attention.rs` の `attend`、head_dim 128) は使っていない。
 
