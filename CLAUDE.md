@@ -14,6 +14,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 
 ## 現状 (2026-11-15 時点)
 
+- **開発の中心は Qwen3.5-4B** (ユーザーの決定。手元は lmstudio の Q8_0)。27B は節目の検証用。
+
 - 済: フォーク、llama.cpp の基準取り、`crates/yaxen-qwen35` (f32 の CPU 参照、HF と一致)、
   Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)、PLaMo の経路の削除 (§8.10)。
 - P1 済 (§8.11): `QwenOps`、`Model<B>`、CPU 参照 `Cpu`、GPU の `QwenGpu`。0.8B と 4B が GPU (f32 の経路) で CPU 参照と
