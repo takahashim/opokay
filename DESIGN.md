@@ -45,7 +45,7 @@ GGUF 側のテンソル名と型、llama.cpp の変換器が行う変形 (V ヘ�
 ### 速度の見込み
 
 Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok/s。llama.cpp (Vulkan) の実測は
-デコード 4.72 tok/s、プリフィル (512 トークン) 95 tok/s。これが yaxen の基準。線形 attention 層の状態は系列の長さによらず一定で、KV は 16 層分だけなので、
+デコード 4.53 tok/s、プリフィル (512 トークン) 86.6 tok/s (lmstudio-community の Q4_K_M)。これが yaxen の基準。線形 attention 層の状態は系列の長さによらず一定で、KV は 16 層分だけなので、
 長いコンテキストでも KV は小さい。
 
 ## 3. yaxus から変えるところ
@@ -84,8 +84,8 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 
 ## 5. 未決
 
-- 量子化型の扱い: まず `lmstudio-community` の Q4_K_M (Q4_K + Q6_K) で進める。UD (unsloth) との品質差を
-  `llama-perplexity` で測り、差が大きければ IQ4_XS と Q5_K の読み込みとカーネルを足す (§2)。
+- 量子化型の扱い: `lmstudio-community` の Q4_K_M (Q4_K + Q6_K) で進める。UD (unsloth) との差は PPL で約 2%
+  (docs/llama-cpp-baseline.md)。この差のために IQ4_XS と Q5_K の読み込みとカーネルを足すかは、動いてから判断する (§2)。
 - 用途 (翻訳の後処理か、汎用チャットか) と、サーバ API の形。
 - yaxus との共通部分 (GGUF、量子化、デバイス層) を共有クレートに切り出すか。形が固まってから決める。
 - GitHub への公開と、リポジトリの名前空間。

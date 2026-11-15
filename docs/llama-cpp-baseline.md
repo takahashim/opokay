@@ -69,6 +69,31 @@ Q2_K〜Q6_K だけで、IQ 系 (IQ4_XS、IQ4_NL、IQ3_S) は `GGML tensor type N
 
 lmstudio-community 版は yaxen が持つ型 (Q4_K、Q6_K) だけでできている。
 
+## UD-Q4_K_M と lmstudio-community の Q4_K_M の比較
+
+yaxen は IQ 系を読めないので、lmstudio-community 版 (Q4_K と Q6_K だけ) を使う。UD 版との差を測った。
+
+- **速度** (`llama-bench -ngl 99 -p 512 -n 64 -r 2`、ダウンロードが並行して動いていた):
+
+  | GGUF | 容量 | pp512 | tg64 |
+  |---|---|---|---|
+  | unsloth `UD-Q4_K_M` | 15.42 GiB | 95.14 | 4.72 |
+  | lmstudio-community `Q4_K_M` | 15.65 GiB | 86.55 | 4.53 |
+
+  **yaxen の基準は lmstudio 版の値 (プリフィル 86.6、デコード 4.53 tok/s)。**
+- **perplexity** (`llama-perplexity -c 512 -b 512`、31 チャンク、`tests/golden/corpus` の 7 言語の抜粋 約 65 KB を
+  連結したもの。有名な作品なので、モデルが学習で見ている可能性があり、絶対値は低めに出る):
+
+  | GGUF | PPL |
+  |---|---|
+  | UD-Q4_K_M | 5.6552 ± 0.160 |
+  | lmstudio Q4_K_M | 5.7681 ± 0.163 |
+
+  ± は系列全体のばらつきで、同じチャンクで比べる対応のある差はもっと精密になる。ログのチャンクごとの累積値から
+  1 チャンクあたりの NLL を復元して比べると、lmstudio 版は UD 版より **+0.0198 ± 0.0034 nat/token** 悪い
+  (PPL の比 1.020、95% 信頼区間 1.013〜1.027)。31 チャンク中 24 で悪い。差は確かにあるが、約 2% と小さい。
+  テキストが小さく、日本語が中心なので、ほかの用途で同じとは限らない。
+
 ## llama.cpp の変換器 (`conversion/qwen.py`) が HF の重みに行う変形
 
 yaxen が safetensors を読むなら同じ変形が、GGUF を読むなら「変形済み」の前提が要る。
