@@ -1,0 +1,278 @@
+//! [`QwenGpu`]: `yaxen_qwen35::QwenOps` with the shared kernels (matrix products, norms,
+//! embedding) and those of `shaders` (the Gated DeltaNet and the gated attention).
+
+use anyhow::{Result, ensure};
+use yaxen_model::{PAGE, Quant, TensorRef};
+use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, Pass, QwenOps, VOrder};
+
+use crate::kernels::KernelId;
+use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
+
+/// A GPU context running qwen35 models, with the format its matrices are kept in.
+pub struct QwenGpu {
+    pub gpu: GpuBackend,
+    /// How matrices are stored (`Quant::Bf16` keeps a checkpoint lossless, `Quant::Auto`
+    /// keeps a GGUF file's own blocks).
+    pub quant: Quant,
+    /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
+    runs: usize,
+}
+
+/// A model's sequence state on the GPU.
+pub struct QwenStore {
+    cfg: Config,
+    kv: Kv,
+    /// Per DeltaNet layer: `[slot][conv_dim][kernel - 1]` and `[slot][v_heads][k_dim][v_dim]`.
+    conv: Vec<Buf>,
+    rec: Vec<Buf>,
+    /// `[cos | sin][max_pos][rotary_dim / 2]`
+    rope: Buf,
+    max_pos: usize,
+}
+
+impl QwenGpu {
+    pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
+        QwenGpu { gpu, quant, runs: 0 }
+    }
+}
+
+/// The RoPE table of `cfg` for positions `< max_pos`, computed as the CPU reference does.
+fn rope_table(cfg: &Config, max_pos: usize) -> Vec<f32> {
+    let half = cfg.rotary_dim / 2;
+    let dim = cfg.rotary_dim as f32;
+    let inv_freq: Vec<f32> =
+        (0..cfg.rotary_dim).step_by(2).map(|i| 1.0 / (cfg.rope_theta as f32).powf(i as f32 / dim)).collect();
+    let mut tab = vec![0f32; 2 * max_pos * half];
+    let (cos, sin) = tab.split_at_mut(max_pos * half);
+    for pos in 0..max_pos {
+        for (i, &f) in inv_freq.iter().enumerate() {
+            let ang = pos as f32 * f;
+            cos[pos * half + i] = (ang as f64).cos() as f32;
+            sin[pos * half + i] = (ang as f64).sin() as f32;
+        }
+    }
+    tab
+}
+
+fn vector(w: &Weight) -> &Buf {
+    match w {
+        Weight::Vector(b) => b,
+        _ => panic!("expected a vector weight"),
+    }
+}
+
+impl QwenOps for QwenGpu {
+    type Tensor = Tensor;
+    type Weight = Weight;
+    type Store = QwenStore;
+
+    fn name(&self) -> String {
+        self.gpu.name()
+    }
+
+    fn load_matrix(&mut self, t: &TensorRef) -> Result<Weight> {
+        ensure!(t.shape.len() == 2, "expected a matrix, got shape {:?}", t.shape);
+        self.gpu.load_weight(t, self.quant)
+    }
+
+    fn load_stacked(&mut self, parts: &[&TensorRef]) -> Result<Weight> {
+        self.load_matrix(&TensorRef::stack_rows(parts)?)
+    }
+
+    fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
+        self.gpu.load_embedding(t)
+    }
+
+    fn load_vector(&mut self, v: &[f32]) -> Result<Weight> {
+        self.gpu.load(|g| Ok(Weight::Vector(g.upload_weight("vector", bytemuck::cast_slice(v)))))
+    }
+
+    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<QwenStore> {
+        ensure!(cfg.head_dim <= 256, "head_dim {} > 256", cfg.head_dim);
+        ensure!(cfg.lin_k_dim == 128 && cfg.lin_v_dim == 128, "the recurrence is written for 128x128 states");
+        let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
+        let lin = cfg.num_layers() - full;
+        let kv = self.gpu.new_kv(full, cfg.num_kv_heads * cfg.head_dim, kv_pages)?;
+        let max_pos = kv_pages * PAGE;
+        let conv_bytes = (slots * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4) as u64;
+        let rec_bytes = (slots * cfg.lin_v_heads * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
+        let tab = rope_table(cfg, max_pos);
+        self.gpu.g().checked("allocating the sequence state", |g| {
+            let conv = (0..lin).map(|_| g.rec.dev.storage("conv-state", conv_bytes)).collect();
+            let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
+            let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
+            Ok(QwenStore { cfg: cfg.clone(), kv, conv, rec, rope, max_pos })
+        })
+    }
+
+    fn clear_slot(&mut self, store: &mut QwenStore, slot: u32) {
+        let c = &store.cfg;
+        let conv = c.conv_dim() * (c.conv_kernel - 1) * 4;
+        let rec = c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4;
+        let mut g = self.gpu.g();
+        for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
+            let zeros = vec![0u8; n];
+            for b in bufs {
+                g.rec.dev.write(b, slot as u64 * n as u64, &zeros);
+            }
+        }
+    }
+
+    fn copy_kv_page(&mut self, store: &mut QwenStore, src: u32, dst: u32) {
+        self.gpu.copy_page(&mut store.kv, src, dst);
+    }
+
+    fn begin_pass(&mut self, pass: &Pass) {
+        self.gpu.begin_pass(&pass.meta);
+        let runs = pass.runs();
+        let mut rows = vec![[0u32; 4]; pass.rows()];
+        for &(r0, n) in &runs {
+            for row in &mut rows[r0..r0 + n] {
+                *row = [pass.slot[r0], r0 as u32, 0, 0];
+            }
+        }
+        let runs: Vec<[u32; 4]> = runs.iter().map(|&(r0, n)| [r0 as u32, n as u32, pass.slot[r0], 0]).collect();
+        let mut g = self.gpu.g();
+        g.upload_ordered(MetaBuf::QwRows, bytemuck::cast_slice(&rows));
+        g.upload_ordered(MetaBuf::QwRuns, bytemuck::cast_slice(&runs));
+        self.runs = runs.len();
+    }
+
+    fn embed(&mut self, table: &Weight) -> Tensor {
+        self.gpu.embed(table)
+    }
+
+    fn rmsnorm(&mut self, x: &Tensor, w: &Weight, eps: f32) -> Tensor {
+        self.gpu.rmsnorm(x, w, 1.0, eps)
+    }
+
+    fn add_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
+        self.gpu.add_assign(x, d);
+        self.gpu.rmsnorm(x, w, 1.0, eps)
+    }
+
+    fn add_assign(&mut self, x: &mut Tensor, d: &Tensor) {
+        self.gpu.add_assign(x, d)
+    }
+
+    fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+        self.gpu.matmul(x, w)
+    }
+
+    fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+        self.gpu.matmul_glu(x, w)
+    }
+
+    fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
+        self.gpu.select_rows(x, rows)
+    }
+
+    fn deltanet(
+        &mut self,
+        store: &mut QwenStore,
+        lin: usize,
+        qkv: &Tensor,
+        z: &Tensor,
+        ba: &Tensor,
+        w: &DeltaNetWeights<Weight>,
+    ) -> Tensor {
+        let c = &store.cfg;
+        let (t, cd, kern) = (qkv.rows, c.conv_dim(), c.conv_kernel);
+        let (nk, nv, dk, dv) = (c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim);
+        let runs = self.runs as u32;
+        let mut g = self.gpu.g();
+        let (rows_meta, runs_meta) = (g.meta_buf(MetaBuf::QwRows), g.meta_buf(MetaBuf::QwRuns));
+        let (conv_st, rec_st) = (&store.conv[lin], &store.rec[lin]);
+        let cgroups = cd.div_ceil(256) as u32;
+
+        let x = g.tensor(t, cd);
+        g.dispatch(
+            KernelId::QwConv,
+            &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta],
+            &[cd as u32, kern as u32],
+            (cgroups, t as u32),
+        );
+        g.dispatch(
+            KernelId::QwConvState,
+            &[conv_st, qkv.buf(), &runs_meta],
+            &[cd as u32, kern as u32],
+            (cgroups, runs),
+        );
+        let qk = g.tensor(t, 2 * nk * dk);
+        let scale = 1.0 / (dk as f32).sqrt();
+        g.dispatch(
+            KernelId::QwL2Norm,
+            &[qk.buf(), x.buf()],
+            &[cd as u32, nk as u32, dk as u32, scale.to_bits()],
+            ((2 * nk) as u32, t as u32),
+        );
+        let gb = g.tensor(t, 2 * nv);
+        g.dispatch(
+            KernelId::QwGates,
+            &[gb.buf(), ba.buf(), vector(&w.a_neg), vector(&w.dt_bias)],
+            &[nv as u32],
+            (nv.div_ceil(64) as u32, t as u32),
+        );
+        let o = g.tensor(t, nv * dv);
+        let tiled = (c.v_order == VOrder::Tiled) as u32;
+        g.dispatch(
+            KernelId::QwRecurrence,
+            &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta],
+            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32],
+            (nv as u32, runs),
+        );
+        let core = g.tensor(t, nv * dv);
+        g.dispatch(
+            KernelId::QwGatedNorm,
+            &[core.buf(), o.buf(), z.buf(), vector(&w.norm)],
+            &[nv as u32, dv as u32, c.rms_norm_eps.to_bits()],
+            (nv as u32, t as u32),
+        );
+        core
+    }
+
+    fn gated_attention(
+        &mut self,
+        store: &mut QwenStore,
+        full: usize,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        q_norm: &Weight,
+        k_norm: &Weight,
+    ) -> Tensor {
+        let c = &store.cfg;
+        let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
+        let mut g = self.gpu.g();
+        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
+        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
+        let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
+        let qo = g.tensor(t, nh * hd);
+        g.dispatch(
+            KernelId::QwQkPrep,
+            &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.buf(), vector(q_norm), vector(k_norm), &store.rope, &rows],
+            &[
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                c.rms_norm_eps.to_bits(),
+                (c.rotary_dim / 2) as u32,
+                store.max_pos as u32,
+            ],
+            ((nh + nkv) as u32, t as u32),
+        );
+        let o = g.tensor(t, nh * hd);
+        let scale = 1.0 / (hd as f32).sqrt();
+        g.dispatch(
+            KernelId::QwAttention,
+            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages],
+            &[nh as u32, nkv as u32, hd as u32, scale.to_bits()],
+            (nh as u32, t as u32),
+        );
+        o
+    }
+
+    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
+        self.gpu.to_host(x)
+    }
+}

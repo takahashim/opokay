@@ -63,6 +63,30 @@ impl TensorRef {
         Some(TensorRef { len: rows * self.dtype.bytes_for(k), shape: vec![rows, k], ..self.clone() })
     }
 
+    /// The rows of `parts` in order, as one matrix in their common format (copied into
+    /// memory). The parts must be matrices of the same type and width.
+    pub fn stack_rows(parts: &[&TensorRef]) -> Result<TensorRef> {
+        let first = parts.first().context("nothing to stack")?;
+        let &[_, k] = &first.shape[..] else { bail!("stacking needs matrices") };
+        let mut n = 0;
+        for t in parts {
+            ensure!(t.shape.len() == 2 && t.shape[1] == k, "stacked matrices must have the same width");
+            ensure!(t.dtype == first.dtype, "stacked matrices must share a type ({:?}, {:?})", first.dtype, t.dtype);
+            ensure!(t.minus == 0.0, "stacking a tensor with an offset");
+            n += t.shape[0];
+        }
+        let bytes: Vec<u8> = parts.iter().flat_map(|t| t.bytes().iter().copied()).collect();
+        let len = bytes.len();
+        Ok(TensorRef {
+            backing: Backing::Bytes(Arc::new(bytes)),
+            start: 0,
+            len,
+            shape: vec![n, k],
+            dtype: first.dtype,
+            minus: 0.0,
+        })
+    }
+
     /// Borrows the data as raw bf16 `u16`s when it is bf16 and suitably aligned.
     pub fn as_bf16(&self) -> Option<&[u16]> {
         let b = self.bytes();

@@ -282,9 +282,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
-/// Per-head RMSNorm (offset 1) + half-split RoPE for q and k heads; writes q to `qo`
-/// and k/v to each row's KV slot. One workgroup per (head, row), 128 lanes = head_dim.
-/// `meta[row] = (position, kv slot, page-table offset, 0)`.
+/// Causal (optionally sliding-window) attention with online softmax over each row's own
+/// sequence: key `j` of a row lives in slot `pages[pt + j / 128] * 128 + j % 128`.
+/// One workgroup per (query head, row); 128 lanes = head_dim, 128 keys per step.
 pub const ATTENTION: &str = r#"
 struct P { hq: u32, hkv: u32, window: u32, scale: f32 }
 var<immediate> p: P;

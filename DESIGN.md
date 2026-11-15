@@ -316,3 +316,36 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
   GPU のカーネル単体テスト (`tests/kernels.rs`、ホスト側の参照と比べる)。Metal と WebGPU (wasm) の経路は PLaMo に依存しないので残した
   (wasm32 のビルドは通る)。
 
+### 8.11 P1 の結果 (2026-11-15)
+
+- **形:** `QwenOps` (`yaxen-qwen35/src/backend.rs`) と `Model<B>` (`model.rs`)。CPU 参照は `Cpu` (`cpu.rs`)、GPU は
+  `yaxen_backend_gpu::QwenGpu` (`src/qwen/`)。1 パスは複数の系列を含んでよく (`Model::forward_batch`)、系列の行の並び
+  (run) ごとに DeltaNet の状態スロットを持つ。§8.2 の案と違うところ: `add_rmsnorm` は GPU では `add` と `rmsnorm` の 2 回、
+  `ssm_beta` と `ssm_alpha` は `[b; a]` に、`ffn_gate` と `ffn_up` は `[gate; up]` に連結して 1 本の行列にした
+  (`TensorRef::stack_rows`、ファイルの型のまま)。投機用の更新ログ (`commit_states`) は P4 で足す。
+- **GPU の新しいカーネル** (`qwen/shaders.rs`、すべて f32): conv+SiLU、conv の状態の更新、q/k の L2 正規化、ゲート、
+  再帰 (§8.1 の 2 で測ったもの)、ゲート付き RMSNorm、q/k の norm と部分 RoPE と K/V の書き込み、head_dim 256 の
+  attention (行×ヘッドごとに 1 ワークグループ、256 キーずつの online softmax。タイル版は P2)。
+  qwen の GPU 実装は native のみ (`to_host` が同期のため)。カーネルの文字列は wasm でもビルドし、ループ検査と naga の検証に掛ける。
+- **検証** (`cargo test --release -p yaxen-backend-gpu --test qwen_vs_cpu -- --ignored --nocapture`、GPU は f32 の経路):
+
+| モデル | 隠れ状態 (層ごとの相対誤差) | logits | argmax (40 位置) | greedy 16 |
+|---|---|---|---|---|
+| 0.8B safetensors | 1.3〜1.5e-6 | 1.7e-6 | 40/40 | 一致 |
+| 4B safetensors (K 16 / V 32、grouped) | 2.1〜2.9e-6 | 1.9e-6 | 40/40 | 一致 |
+| 4B GGUF Q8_0 (tiled) | 0.8〜1.5e-3 | 6.7e-4 | 40/40 | 一致 |
+
+  分割 (1、129、170 トークン、ページ境界をまたぐ) とデコード 4 歩も同じ誤差。GGUF の誤差は層 0 から 1.5e-3 あり、GPU が
+  埋め込み表を bf16 に丸めるため。2 系列を 1 パスで流した logits は単独のときとビット単位で同じ。
+- **速さ** (`examples/qwen_timing.rs`、512 トークン、計測 1 回):
+
+| モデル | 経路 | プリフィル | デコード |
+|---|---|---|---|
+| 0.8B | f32 | 926 tok/s | 42 tok/s |
+| 0.8B | 既定 (bf16 → Q8、整数カーネル) | 1,270 tok/s | 71 tok/s |
+| 4B | f32 (bf16) | 173 tok/s | 8.9 tok/s |
+| 4B GGUF Q8_0 | 既定 | 258 tok/s | 15.5 tok/s |
+
+  4B Q8_0 のデコードは 4.47 GB を 64 ms で読む計算で約 70 GB/s (上限 82〜84 GB/s)。**既定の経路 (整数カーネル) の出力は
+  CPU とまだ比べていない** (P2 で行う)。
+

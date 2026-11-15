@@ -1,0 +1,64 @@
+//! Times a qwen35 prefill and decode on the GPU, and prints the greedy continuation of a
+//! short prompt so that the output can be eyeballed.
+//!
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32]`
+//!
+//! By default the matrices keep a GGUF file's format (a checkpoint's bf16 becomes Q8) and
+//! the device's tuned kernels run; `--f32` keeps bf16 and runs the f32 GEMM and GEMV, as
+//! the comparison with the CPU reference does.
+
+use std::time::Instant;
+
+use yaxen_backend_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
+use yaxen_model::Quant;
+use yaxen_qwen35::{Model, Options, QwenOps};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let f32_path = args.iter().any(|a| a == "--f32");
+    let mut pos = args.iter().filter(|a| !a.starts_with("--"));
+    let path = std::path::PathBuf::from(pos.next().expect("model directory or GGUF file"));
+    let n: usize = pos.next().map_or(256, |s| s.parse().unwrap());
+
+    let mut gpu = GpuBackend::new().unwrap();
+    let quant = if f32_path {
+        gpu.set_gemm(GemmKind::F32);
+        gpu.set_gemv(Gemv::F32);
+        Quant::Bf16
+    } else {
+        Quant::Auto
+    };
+    let t = Instant::now();
+    let mut model =
+        Model::load(&path, QwenGpu::new(gpu, quant), Options { kv_tokens: n.max(1024) + 64, slots: 1 }).unwrap();
+    model.backend.gpu.precompile();
+    eprintln!(
+        "{} on {}: {} MB of matrices in the file, loaded in {:.1} s",
+        path.display(),
+        model.backend.name(),
+        model.weight_bytes() / 1_000_000,
+        t.elapsed().as_secs_f64()
+    );
+
+    let ids: Vec<u32> = (0..n as u32).map(|i| 1000 + i * 7 % 5000).collect();
+    // (a first pass warms the kernels and buffers up)
+    model.generate(&ids[..16], 2).unwrap();
+    let mut st = model.new_state().unwrap();
+    let t = Instant::now();
+    let mut logits = model.forward(&mut st, &ids, false, false).unwrap().logits;
+    let pre = t.elapsed().as_secs_f64();
+    let steps = 16;
+    let t = Instant::now();
+    for _ in 0..steps {
+        let next = yaxen_qwen35::argmax(&logits);
+        logits = model.forward(&mut st, &[next], false, false).unwrap().logits;
+    }
+    let dec = t.elapsed().as_secs_f64() / steps as f64;
+    model.free_state(st);
+    println!(
+        "prefill {n} tokens: {pre:.2} s ({:.1} tok/s), decode: {:.1} ms/token ({:.1} tok/s)",
+        n as f64 / pre,
+        dec * 1e3,
+        1.0 / dec
+    );
+}

@@ -226,7 +226,7 @@ impl Gpu {
     /// Uploads a buffer of a weight, counting its bytes. One larger than a storage binding
     /// may be is noted for [`Gpu::load_checked`]: binding it would fail at the first
     /// dispatch, long after loading.
-    fn upload_weight(&mut self, label: &str, bytes: &[u8]) -> Buf {
+    pub(crate) fn upload_weight(&mut self, label: &str, bytes: &[u8]) -> Buf {
         self.loaded.weight_bytes += bytes.len();
         if bytes.len() as u64 > self.rec.dev.max_binding() {
             self.loaded.oversized.get_or_insert((label.to_string(), bytes.len()));

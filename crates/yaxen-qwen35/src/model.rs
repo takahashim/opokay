@@ -282,14 +282,44 @@ impl<B: QwenOps> Model<B> {
     pub fn forward(&mut self, st: &mut State, ids: &[u32], all_logits: bool, trace: bool) -> Result<Forward> {
         ensure!(!ids.is_empty(), "a forward pass needs tokens");
         let t = ids.len();
+        let rows: Vec<usize> = if all_logits { (0..t).collect() } else { vec![t - 1] };
+        let (logits, hidden) = self.pass(&mut [(st, ids)], &rows, trace)?;
+        Ok(Forward { rows: rows.len(), logits, hidden })
+    }
+
+    /// Feeds several sequences in one pass, each its tokens, and returns the logits of each
+    /// one's last token.
+    pub fn forward_batch(&mut self, items: &mut [(&mut State, &[u32])]) -> Result<Vec<Vec<f32>>> {
+        ensure!(items.iter().all(|(_, ids)| !ids.is_empty()), "a forward pass needs tokens");
+        let mut last = Vec::with_capacity(items.len());
+        let mut end = 0;
+        for (_, ids) in items.iter() {
+            end += ids.len();
+            last.push(end - 1);
+        }
+        let (logits, _) = self.pass(items, &last, false)?;
+        Ok(logits.chunks(self.cfg.vocab_size).map(<[f32]>::to_vec).collect())
+    }
+
+    /// One forward pass over `items`; returns the logits of the pass's rows `out` (in order)
+    /// and, with `trace`, every layer's input and the final norm's output.
+    fn pass(
+        &mut self,
+        items: &mut [(&mut State, &[u32])],
+        out: &[usize],
+        trace: bool,
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let eps = self.cfg.rms_norm_eps;
+        let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
         let mut copies = Vec::new();
-        let rows = self.kv.append(&[(st.seq, ids)], &mut copies)?;
+        let rows = self.kv.append(&seqs, &mut copies)?;
+        let slot = items.iter().flat_map(|(st, ids)| std::iter::repeat_n(st.slot, ids.len())).collect();
+        let t = rows.meta.ids.len();
         let b = &mut self.backend;
         for c in copies {
             b.copy_kv_page(&mut self.store, c.src, c.dst);
         }
-        b.begin_pass(&Pass { meta: rows.meta, slot: vec![st.slot; t] });
+        b.begin_pass(&Pass { meta: rows.meta, slot });
 
         let mut x = b.embed(&self.embed);
         let mut hidden = Vec::new();
@@ -321,20 +351,22 @@ impl<B: QwenOps> Model<B> {
                 None => b.add_assign(&mut x, &d),
             }
         }
-        st.pos += t;
-        let xn = if all_logits || trace {
+        for (st, ids) in items.iter_mut() {
+            st.pos += ids.len();
+        }
+        let all: Vec<usize> = (0..t).collect();
+        let xn = if trace {
             let xn = b.rmsnorm(&x, &self.final_norm, eps);
-            if trace {
-                hidden.push(b.to_host(&xn));
-            }
-            if all_logits { xn } else { b.select_rows(&xn, &[t - 1]) }
+            hidden.push(b.to_host(&xn));
+            if out == all { xn } else { b.select_rows(&xn, out) }
+        } else if out == all {
+            b.rmsnorm(&x, &self.final_norm, eps)
         } else {
-            let last = b.select_rows(&x, &[t - 1]);
-            b.rmsnorm(&last, &self.final_norm, eps)
+            let sel = b.select_rows(&x, out);
+            b.rmsnorm(&sel, &self.final_norm, eps)
         };
         let logits = b.matmul(&xn, &self.lm_head);
-        let rows = if all_logits { t } else { 1 };
-        Ok(Forward { rows, logits: b.to_host(&logits), hidden })
+        Ok((b.to_host(&logits), hidden))
     }
 
     /// Greedy continuation of `ids` by `n` tokens (the prompt in one call, then one token at a

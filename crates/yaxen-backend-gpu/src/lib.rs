@@ -37,6 +37,7 @@ mod msl;
 mod ops;
 mod plan;
 mod profile;
+mod qwen;
 mod shaders;
 mod steps;
 #[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
@@ -60,6 +61,8 @@ pub use kinds::{GemmKind, Gemv};
 #[cfg(target_arch = "wasm32")]
 use ops::parse_argmax;
 use ops::{ARGMAX_ROWS, ARGMAX_SLICES};
+#[cfg(not(target_arch = "wasm32"))]
+pub use qwen::{QwenGpu, QwenStore};
 use weights::LoadReport;
 pub(crate) use weights::SCALE_PAD;
 pub use weights::{Format, Matrix, Weight};
@@ -126,7 +129,7 @@ pub struct Gpu {
 #[derive(Default)]
 struct Pass {
     /// Its row metadata (see [`MetaBuf`]); the buffers are reused by later passes.
-    meta: [Option<Buf>; 4],
+    meta: [Option<Buf>; 6],
     rows: usize,
     max_pos: usize,
     /// Attention tiles (see `ATTN_TILE`).
@@ -144,6 +147,12 @@ enum MetaBuf {
     Pages = 2,
     /// `(first row, rows, 0, 0)` per attention tile.
     Tiles = 3,
+    /// qwen35: `(state slot, first row of the row's run, 0, 0)` per row.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    QwRows = 4,
+    /// qwen35: `(first row, rows, state slot, 0)` per run (the rows of one sequence).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    QwRuns = 5,
 }
 
 /// Workgroup memory of `attn_tile`: the `var<workgroup>` arrays of `ATTN_TILE` in

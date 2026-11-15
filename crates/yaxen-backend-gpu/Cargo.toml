@@ -14,6 +14,7 @@ half = "2"
 tracing = "0.1"
 web-time = "1"
 yaxen-model = { path = "../yaxen-model" }
+yaxen-qwen35 = { path = "../yaxen-qwen35" }
 
 # The platform's GPU API (see `device::platform_backends`).
 [target.'cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]

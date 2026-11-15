@@ -1,0 +1,393 @@
+//! The WGSL kernels of the qwen35 layers (f32 throughout). Their arithmetic follows the CPU
+//! reference (`yaxen_qwen35::cpu`) term by term; only the order of the sums differs.
+//!
+//! Row metadata (`MetaBuf::Rows`): `(position, kv slot, page-table offset, 0)` per row.
+//! DeltaNet metadata: `QwRows[row] = (state slot, first row of its run, 0, 0)` and
+//! `QwRuns[run] = (first row, rows, state slot, 0)`, a run being the rows of one sequence.
+
+/// Causal depthwise convolution (kernel `kern`) over the state's last `kern - 1` inputs and
+/// the pass's rows, then SiLU. One lane per (channel, row); reads the state, which
+/// `CONV_STATE` updates afterwards.
+pub const CONV: &str = r#"
+struct P { cd: u32, kern: u32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> st: array<f32>;
+@group(0) @binding(3) var<storage, read> w: array<f32>;
+@group(0) @binding(4) var<storage, read> rows: array<vec4<u32>>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ch = gid.x;
+    let r = gid.y;
+    if (ch >= p.cd) { return; }
+    let info = rows[r];
+    let i = r - info.y;
+    let hist = p.kern - 1u;
+    var s = 0.0;
+    for (var j = 0u; j < p.kern; j++) {
+        let m = i + j;
+        var e: f32;
+        if (m < hist) { e = st[(info.x * p.cd + ch) * hist + m]; } else { e = x[(info.y + m - hist) * p.cd + ch]; }
+        s += w[ch * p.kern + j] * e;
+    }
+    y[r * p.cd + ch] = s / (1.0 + exp(-s));
+}
+"#;
+
+/// The convolution state after a run: the last `kern - 1` inputs of each channel. One lane
+/// per (channel, run).
+pub const CONV_STATE: &str = r#"
+struct P { cd: u32, kern: u32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> st: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> runs: array<vec4<u32>>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ch = gid.x;
+    if (ch >= p.cd) { return; }
+    let run = runs[gid.y];
+    let hist = p.kern - 1u;
+    let base = (run.z * p.cd + ch) * hist;
+    // (in place: entry `m` takes entry `m + rows` of [state, inputs], which is later)
+    for (var m = 0u; m < hist; m++) {
+        let e = m + run.y;
+        var v: f32;
+        if (e < hist) { v = st[base + e]; } else { v = x[(run.x + e - hist) * p.cd + ch]; }
+        st[base + m] = v;
+    }
+}
+"#;
+
+/// L2 normalisation of the q and k heads of the convolution's output (q also scaled by
+/// `1/sqrt(dk)`): `y[row][head]` with the `nk` q heads, then the `nk` k heads. One
+/// workgroup per (head, row).
+pub const L2NORM: &str = r#"
+struct P { cd: u32, nk: u32, dk: u32, scale: f32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+var<workgroup> red: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let hh = wg.x;
+    let r = wg.y;
+    // (q heads at 0, k heads at nk * dk: head hh starts at hh * dk either way)
+    let src = r * p.cd + hh * p.dk;
+    var s = 0.0;
+    for (var i = li; i < p.dk; i += 128u) { let v = x[src + i]; s += v * v; }
+    red[li] = s;
+    workgroupBarrier();
+    for (var st = 64u; st > 0u; st >>= 1u) {
+        if (li < st) { red[li] += red[li + st]; }
+        workgroupBarrier();
+    }
+    let f = 1.0 / sqrt(red[0] + 1e-6);
+    let dst = (r * 2u * p.nk + hh) * p.dk;
+    for (var i = li; i < p.dk; i += 128u) {
+        var v = x[src + i] * f;
+        if (hh < p.nk) { v = v * p.scale; }
+        y[dst + i] = v;
+    }
+}
+"#;
+
+/// The gates of each (row, value head): `exp(g)` with `g = a_neg * softplus(a + dt_bias)`,
+/// and `beta = sigmoid(b)`, from the rows `[b (nv) | a (nv)]`.
+pub const GATES: &str = r#"
+struct P { nv: u32, _a: u32, _b: u32, _c: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> gb: array<f32>;
+@group(0) @binding(1) var<storage, read> ba: array<f32>;
+@group(0) @binding(2) var<storage, read> a_neg: array<f32>;
+@group(0) @binding(3) var<storage, read> dt: array<f32>;
+
+// log(1 + y), accurate for small y.
+fn log1p(y: f32) -> f32 {
+    let u = 1.0 + y;
+    if (u == 1.0) { return y; }
+    return log(u) * y / (u - 1.0);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let h = gid.x;
+    let r = gid.y;
+    if (h >= p.nv) { return; }
+    let b = ba[r * 2u * p.nv + h];
+    let x = ba[r * 2u * p.nv + p.nv + h] + dt[h];
+    var sp = x;
+    if (x <= 20.0) { sp = log1p(exp(x)); }
+    let g = a_neg[h] * sp;
+    let o = (r * p.nv + h) * 2u;
+    gb[o] = exp(g);
+    gb[o + 1u] = 1.0 / (1.0 + exp(-b));
+}
+"#;
+
+/// The gated RMSNorm of each (row, value head): `o * rsqrt(mean(o²) + eps) * w * silu(z)`.
+pub const GATED_NORM: &str = r#"
+struct P { nv: u32, dv: u32, eps: f32, _a: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> o: array<f32>;
+@group(0) @binding(2) var<storage, read> z: array<f32>;
+@group(0) @binding(3) var<storage, read> w: array<f32>;
+var<workgroup> red: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let base = (wg.y * p.nv + wg.x) * p.dv;
+    var s = 0.0;
+    for (var i = li; i < p.dv; i += 128u) { let v = o[base + i]; s += v * v; }
+    red[li] = s;
+    workgroupBarrier();
+    for (var st = 64u; st > 0u; st >>= 1u) {
+        if (li < st) { red[li] += red[li + st]; }
+        workgroupBarrier();
+    }
+    let r = 1.0 / sqrt(red[0] / f32(p.dv) + p.eps);
+    for (var i = li; i < p.dv; i += 128u) {
+        let zv = z[base + i];
+        y[base + i] = o[base + i] * r * w[i] * (zv / (1.0 + exp(-zv)));
+    }
+}
+"#;
+
+/// The delta rule over the rows of each run, one workgroup per (value head, run), the
+/// 128x128 state in registers (lane `li` holds column `li % 128` for key rows
+/// `[r0, r0 + 64)`). `S *= exp(g); delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`.
+/// The loops over a lane's 64 entries are written out (see [`recurrence`]).
+const RECURRENCE: &str = r#"
+struct P { nv: u32, nk: u32, tiled: u32, cd: u32, vofs: u32, _a: u32, _b: u32, _c: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read_write> s: array<f32>;
+@group(0) @binding(2) var<storage, read> qk: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> x: array<f32>;
+@group(0) @binding(4) var<storage, read> gb: array<f32>;
+@group(0) @binding(5) var<storage, read> runs: array<vec4<u32>>;
+
+var<workgroup> sk: array<vec4<f32>, 32>;
+var<workgroup> sq: array<vec4<f32>, 32>;
+var<workgroup> part: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let h = wg.x;
+    let run = runs[wg.y];
+    let kh = select(h / (p.nv / p.nk), h % p.nk, p.tiled != 0u);
+    let j = li % 128u;
+    let r0 = (li / 128u) * 64u;
+    let c0 = r0 / 4u;
+    let base = (run.z * p.nv + h) * 16384u;
+    var st: array<f32, 64>;
+    LOAD
+    let n = run.y;
+    for (var t = 0u; t < n; t++) {
+        let r = run.x + t;
+        let kq = (r * 2u * p.nk + kh) * 32u;
+        let kk = (r * 2u * p.nk + p.nk + kh) * 32u;
+        if (li < 32u) { sk[li] = qk[kk + li]; } else if (li < 64u) { sq[li - 32u] = qk[kq + li - 32u]; }
+        let hv = r * p.nv + h;
+        let decay = gb[hv * 2u];
+        let beta = gb[hv * 2u + 1u];
+        let vj = x[r * p.cd + p.vofs + h * 128u + j];
+        workgroupBarrier();
+        var acc = 0.0;
+        var kc: vec4<f32>;
+        var qc: vec4<f32>;
+        DECAY_DOT
+        part[li] = acc;
+        workgroupBarrier();
+        let delta = (vj - (part[j] + part[j + 128u])) * beta;
+        var oa = 0.0;
+        UPDATE_OUT
+        workgroupBarrier();
+        part[li] = oa;
+        workgroupBarrier();
+        if (li < 128u) {
+            o[hv * 128u + j] = part[j] + part[j + 128u];
+        }
+    }
+    STORE
+}
+"#;
+
+/// [`RECURRENCE`] with the loops over the 64 state entries of a lane written out: indexed by
+/// a loop variable, Mesa turns each access to the register array into a chain of 64
+/// selects (DESIGN §8.1).
+pub fn recurrence() -> String {
+    let lines = |f: &dyn Fn(usize) -> String| (0..64).map(f).collect::<Vec<_>>().join("\n        ");
+    RECURRENCE
+        .replace("LOAD", &lines(&|i| format!("st[{i}] = s[base + (r0 + {i}u) * 128u + j];")))
+        .replace(
+            "DECAY_DOT",
+            &lines(&|i| {
+                let load = if i % 4 == 0 { format!("kc = sk[c0 + {}u]; ", i / 4) } else { String::new() };
+                format!("{load}st[{i}] *= decay; acc += st[{i}] * kc[{}];", i % 4)
+            }),
+        )
+        .replace(
+            "UPDATE_OUT",
+            &lines(&|i| {
+                let load =
+                    if i % 4 == 0 { format!("kc = sk[c0 + {0}u]; qc = sq[c0 + {0}u]; ", i / 4) } else { String::new() };
+                format!("{load}st[{i}] += kc[{0}] * delta; oa += st[{i}] * qc[{0}];", i % 4)
+            }),
+        )
+        .replace("STORE", &lines(&|i| format!("s[base + (r0 + {i}u) * 128u + j] = st[{i}];")))
+}
+
+/// Per-head RMSNorm (`1 + w`) and half-split RoPE on the leading `2 * half` dimensions, for
+/// the q heads (from rows `[q, gate]` per head) and the k heads; writes q to `qo` and the
+/// row's K and V to its KV slot. One workgroup per (head, row), `head_dim <= 256`. The RoPE
+/// table is `[cos | sin][max_pos][half]`.
+pub const QK_PREP: &str = r#"
+struct P { nh: u32, nkv: u32, hd: u32, eps: f32, half: u32, max_pos: u32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> qo: array<f32>;
+@group(0) @binding(1) var<storage, read_write> kc: array<f32>;
+@group(0) @binding(2) var<storage, read_write> vc: array<f32>;
+@group(0) @binding(3) var<storage, read> qa: array<f32>;
+@group(0) @binding(4) var<storage, read> ka: array<f32>;
+@group(0) @binding(5) var<storage, read> va: array<f32>;
+@group(0) @binding(6) var<storage, read> qn: array<f32>;
+@group(0) @binding(7) var<storage, read> kn: array<f32>;
+@group(0) @binding(8) var<storage, read> rope: array<f32>;
+@group(0) @binding(9) var<storage, read> rmeta: array<vec4<u32>>;
+var<workgroup> red: array<f32, 256>;
+var<workgroup> row: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let hh = wg.x;
+    let r = wg.y;
+    let m = rmeta[r];
+    let is_q = hh < p.nh;
+    let kh = hh - select(p.nh, 0u, is_q);
+    var src: u32;
+    if (is_q) { src = (r * p.nh + hh) * 2u * p.hd; } else { src = (r * p.nkv + kh) * p.hd; }
+    var s = 0.0;
+    for (var i = li; i < p.hd; i += 256u) {
+        var v: f32;
+        if (is_q) { v = qa[src + i]; } else { v = ka[src + i]; }
+        row[i] = v;
+        s += v * v;
+    }
+    red[li] = s;
+    workgroupBarrier();
+    for (var st = 128u; st > 0u; st >>= 1u) {
+        if (li < st) { red[li] += red[li + st]; }
+        workgroupBarrier();
+    }
+    let rr = 1.0 / sqrt(red[0] / f32(p.hd) + p.eps);
+    for (var i = li; i < p.hd; i += 256u) {
+        var w: f32;
+        if (is_q) { w = qn[i]; } else { w = kn[i]; }
+        row[i] = row[i] * rr * (1.0 + w);
+    }
+    workgroupBarrier();
+    let tab = m.x * p.half;
+    let sin0 = p.max_pos * p.half;
+    let kvd = p.nkv * p.hd;
+    for (var i = li; i < p.hd; i += 256u) {
+        var out = row[i];
+        if (i < p.half) {
+            out = row[i] * rope[tab + i] - row[i + p.half] * rope[sin0 + tab + i];
+        } else if (i < 2u * p.half) {
+            let k = i - p.half;
+            out = row[i] * rope[tab + k] + row[k] * rope[sin0 + tab + k];
+        }
+        if (is_q) {
+            qo[(r * p.nh + hh) * p.hd + i] = out;
+        } else {
+            let at = m.y * kvd + kh * p.hd + i;
+            kc[at] = out;
+            vc[at] = va[src + i];
+        }
+    }
+}
+"#;
+
+/// Causal GQA attention of each (head, row) over its sequence's keys in the paged arena,
+/// 256 keys per step with an online softmax, then the output gate `sigmoid(gate)` (the
+/// second half of each head's `[q, gate]` rows). Lane `li` scores key `step + li` and
+/// accumulates output dimension `li`; `head_dim <= 256`.
+pub const ATTENTION: &str = r#"
+struct P { nh: u32, nkv: u32, hd: u32, scale: f32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> kc: array<f32>;
+@group(0) @binding(3) var<storage, read> vc: array<f32>;
+@group(0) @binding(4) var<storage, read> qa: array<f32>;
+@group(0) @binding(5) var<storage, read> rmeta: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read> pages: array<u32>;
+var<workgroup> qs: array<f32, 256>;
+var<workgroup> sc: array<f32, 256>;
+var<workgroup> red: array<f32, 256>;
+var<workgroup> ks: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let h = wg.x;
+    let r = wg.y;
+    let m = rmeta[r];
+    let kvh = h / (p.nh / p.nkv);
+    let kvd = p.nkv * p.hd;
+    let koff = kvh * p.hd;
+    for (var i = li; i < p.hd; i += 256u) { qs[i] = q[(r * p.nh + h) * p.hd + i]; }
+    workgroupBarrier();
+    let len = m.x + 1u;
+    var mx = -3.0e38;
+    var l = 0.0;
+    var acc = 0.0;
+    for (var c0 = 0u; c0 < len; c0 += 256u) {
+        let j = c0 + li;
+        var sv = -3.0e38;
+        if (j < len) {
+            let slot = pages[m.z + j / 128u] * 128u + j % 128u;
+            ks[li] = slot;
+            let at = slot * kvd + koff;
+            var d = 0.0;
+            for (var i = 0u; i < p.hd; i++) { d += qs[i] * kc[at + i]; }
+            sv = d * p.scale;
+        }
+        red[li] = sv;
+        workgroupBarrier();
+        for (var st = 128u; st > 0u; st >>= 1u) {
+            if (li < st) { red[li] = max(red[li], red[li + st]); }
+            workgroupBarrier();
+        }
+        let nm = max(mx, red[0]);
+        workgroupBarrier();
+        var e = 0.0;
+        if (j < len) { e = exp(sv - nm); }
+        sc[li] = e;
+        red[li] = e;
+        workgroupBarrier();
+        for (var st = 128u; st > 0u; st >>= 1u) {
+            if (li < st) { red[li] += red[li + st]; }
+            workgroupBarrier();
+        }
+        let corr = exp(mx - nm);
+        l = l * corr + red[0];
+        acc = acc * corr;
+        let cnt = min(256u, len - c0);
+        if (li < p.hd) {
+            for (var t = 0u; t < cnt; t++) { acc += sc[t] * vc[ks[t] * kvd + koff + li]; }
+        }
+        mx = nm;
+        workgroupBarrier();
+    }
+    if (li < p.hd) {
+        let g = qa[(r * p.nh + h) * 2u * p.hd + p.hd + li];
+        o[(r * p.nh + h) * p.hd + li] = acc / l * (1.0 / (1.0 + exp(-g)));
+    }
+}
+"#;

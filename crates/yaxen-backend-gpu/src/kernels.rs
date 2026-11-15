@@ -102,6 +102,17 @@ pub(crate) enum KernelId {
     Argmax2,
     Swiglu,
     Add,
+    /// qwen35 (`qwen::shaders`): the DeltaNet's convolution, its state, the q/k
+    /// normalisation, the gates, the recurrence and the gated norm.
+    QwConv,
+    QwConvState,
+    QwL2Norm,
+    QwGates,
+    QwRecurrence,
+    QwGatedNorm,
+    /// qwen35: q/k norm, RoPE and the KV write; the gated attention.
+    QwQkPrep,
+    QwAttention,
 }
 
 impl KernelId {
@@ -143,6 +154,14 @@ impl KernelId {
             Argmax2 => "argmax2".into(),
             Swiglu => "swiglu".into(),
             Add => "add".into(),
+            QwConv => "qw_conv".into(),
+            QwConvState => "qw_conv_state".into(),
+            QwL2Norm => "qw_l2norm".into(),
+            QwGates => "qw_gates".into(),
+            QwRecurrence => "qw_recurrence".into(),
+            QwGatedNorm => "qw_gated_norm".into(),
+            QwQkPrep => "qw_qk_prep".into(),
+            QwAttention => "qw_attention".into(),
         }
     }
 
@@ -165,6 +184,13 @@ impl KernelId {
             AttnTile => &[false, false, false, true, true, true, true, true, true],
             EmbedQ4k => &[false, true, true, true],
             Argmax1 | Argmax2 | Swiglu | Add => &[false, true],
+            QwConv => &[false, true, true, true, true],
+            QwConvState => &[false, true, true],
+            QwL2Norm => &[false, true],
+            QwGates | QwGatedNorm => &[false, true, true, true],
+            QwRecurrence => &[false, false, true, true, true, true],
+            QwQkPrep => &[false, false, false, true, true, true, true, true, true, true],
+            QwAttention => &[false, true, true, true, true, true, true],
         }
     }
 
@@ -229,6 +255,14 @@ impl KernelId {
             Argmax2 => ARGMAX2.into(),
             Swiglu => SWIGLU.into(),
             Add => ADD.into(),
+            QwConv => crate::qwen::shaders::CONV.into(),
+            QwConvState => crate::qwen::shaders::CONV_STATE.into(),
+            QwL2Norm => crate::qwen::shaders::L2NORM.into(),
+            QwGates => crate::qwen::shaders::GATES.into(),
+            QwRecurrence => crate::qwen::shaders::recurrence(),
+            QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
+            QwQkPrep => crate::qwen::shaders::QK_PREP.into(),
+            QwAttention => crate::qwen::shaders::ATTENTION.into(),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -311,6 +345,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
     }
     out.extend([Swiglu, Add]);
+    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep, QwAttention]);
     out
 }
 
