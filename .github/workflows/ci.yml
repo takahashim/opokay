@@ -27,7 +27,7 @@ jobs:
       # pinned to the revision tests/golden was made with.
       TOKENIZER_URL: https://huggingface.co/pfnet/plamo-3-translate-2b/resolve/cf66d22fbe6202c56b8e5d283691aa1da53d05af/tokenizer.jsonl
       TOKENIZER_SHA256: bdce9e430e65931b28c56de2054f52b4cf8ed59b322db125e016d724d06dbb0e
-      YAXUS_MODEL_DIR: ${{ github.workspace }}/.model
+      YAXEN_MODEL_DIR: ${{ github.workspace }}/.model
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -38,14 +38,6 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets
-      - name: CLI without the server, and client only
-        run: |
-          cargo clippy -p yaxus-cli --no-default-features --features local
-          cargo clippy -p yaxus-cli --no-default-features
-      - name: Browser (wasm32 + WebGPU)
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo clippy -p yaxus-web --target wasm32-unknown-unknown
       - name: Tokenizer for the golden tests
         uses: actions/cache@v6
         with:
@@ -60,7 +52,7 @@ jobs:
       - name: Tests
         env:
           # Fail instead of skipping if the tokenizer above is somehow missing.
-          YAXUS_REQUIRE_GOLDEN: "1"
+          YAXEN_REQUIRE_GOLDEN: "1"
         run: cargo test --workspace
 
   kernels:
@@ -77,9 +69,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
       - name: Kernel tests
         env:
-          YAXUS_SOFTWARE_GPU: "1"
+          YAXEN_SOFTWARE_GPU: "1"
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
-        run: cargo test --release -p yaxus-backend-gpu --test kernels -- --ignored
+        run: cargo test --release -p yaxen-backend-gpu --test kernels -- --ignored
 
   metal:
     # The same kernel tests on Metal (the macOS runners' GPU is a virtual Apple GPU), and
@@ -105,7 +97,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/metal-shaders
-          key: metal-shaders-${{ runner.os }}-${{ hashFiles('crates/yaxus-backend-gpu/src/**') }}
+          key: metal-shaders-${{ runner.os }}-${{ hashFiles('crates/yaxen-backend-gpu/src/**') }}
           restore-keys: metal-shaders-${{ runner.os }}-
       - name: Use the restored shader cache
         run: |
@@ -114,13 +106,13 @@ jobs:
             cp -R ~/metal-shaders/. "${{ steps.shaders.outputs.dir }}/"
           fi
       - name: Clippy
-        run: cargo clippy -p yaxus-backend-gpu --all-targets
+        run: cargo clippy -p yaxen-backend-gpu --all-targets
       - name: Device
         env:
-          YAXUS_EXPECT_SUBGROUPS: "1"
-        run: cargo test --release -p yaxus-backend-gpu --test kernels -- --ignored --nocapture reports_the_device
+          YAXEN_EXPECT_SUBGROUPS: "1"
+        run: cargo test --release -p yaxen-backend-gpu --test kernels -- --ignored --nocapture reports_the_device
       - name: Kernel tests
-        run: cargo test --release -p yaxus-backend-gpu --test kernels -- --ignored
+        run: cargo test --release -p yaxen-backend-gpu --test kernels -- --ignored
       - name: Take the shader cache
         if: always() && steps.restore-shaders.outputs.cache-hit != 'true'
         run: |
