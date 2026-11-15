@@ -117,6 +117,7 @@ pub(crate) enum KernelId {
         g: usize,
         hd: usize,
     },
+    QwAttnCombine,
 }
 
 impl KernelId {
@@ -166,6 +167,7 @@ impl KernelId {
             QwGatedNorm => "qw_gated_norm".into(),
             QwQkPrep => "qw_qk_prep".into(),
             QwAttention { g, hd } => format!("qw_attention_g{g}_d{hd}"),
+            QwAttnCombine => "qw_attn_combine".into(),
         }
     }
 
@@ -194,7 +196,8 @@ impl KernelId {
             QwGates | QwGatedNorm => &[false, true, true, true],
             QwRecurrence => &[false, false, true, true, true, true],
             QwQkPrep => &[false, false, false, true, true, true, true, true, true, true],
-            QwAttention { .. } => &[false, true, true, true, true, true, true],
+            QwAttention { .. } => &[false, true, true, true, true, true, true, false, false],
+            QwAttnCombine => &[false, true, true, true],
         }
     }
 
@@ -267,6 +270,7 @@ impl KernelId {
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep => crate::qwen::shaders::QK_PREP.into(),
             QwAttention { g, hd } => crate::qwen::shaders::attention(g, hd),
+            QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -349,7 +353,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
     }
     out.extend([Swiglu, Add]);
-    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep]);
+    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep, QwAttnCombine]);
     // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
     out.extend([4, 6].map(|g| QwAttention { g, hd: 256 }));
     out

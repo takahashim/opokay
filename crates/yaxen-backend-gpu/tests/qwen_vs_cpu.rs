@@ -47,7 +47,7 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
         // (a checkpoint stays bf16; a GGUF file keeps its blocks)
         if gguf { Quant::Auto } else { Quant::Bf16 }
     };
-    let opts = Options { kv_tokens: 1024, slots: 2 };
+    let opts = Options { kv_tokens: 2048, slots: 2 };
     let g = Model::load(&path, QwenGpu::new(gpu, quant), opts).unwrap();
     let c = Model::load(&path, Cpu::new(), opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
@@ -153,4 +153,52 @@ fn two_sequences_in_one_pass_match_alone() {
     let (ea, eb) = (rel(&both[0], &la), rel(&both[1], &lb));
     eprintln!("together vs alone: {ea:.2e}, {eb:.2e}");
     assert!(ea < 1e-5 && eb < 1e-5);
+}
+
+/// A prompt longer than `Model::chunk` is fed in pieces, with the result of one pass.
+#[test]
+#[ignore]
+fn chunked_prefill_matches_one_pass() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let ids = prompt(300);
+    let run = |g: &mut Model<QwenGpu>, chunk: usize| {
+        g.chunk = chunk;
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, &ids, false, false).unwrap();
+        g.free_state(st);
+        f.logits
+    };
+    let (one, pieces) = (run(&mut g, 512), run(&mut g, 100));
+    let e = rel(&pieces, &one);
+    eprintln!("chunks of 100 vs one pass: logits rel err {e:.2e}");
+    assert!(e < 1e-4, "{e:.2e}");
+}
+
+/// Decoding after a long prompt (the attention's keys split over several workgroups, the
+/// prompt in several passes) gives what the CPU gives.
+#[test]
+#[ignore]
+fn long_context_decode_matches_cpu() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let ids = prompt(1500);
+    let (mut sg, mut sc) = (g.new_state().unwrap(), c.new_state().unwrap());
+    let a = g.forward(&mut sg, &ids, false, false).unwrap().logits;
+    let b = c.forward(&mut sc, &ids, false, false).unwrap().logits;
+    eprintln!("prompt of {}: logits rel err {:.2e}", ids.len(), rel(&a, &b));
+    let mut tok = argmax(&b);
+    for step in 0..3 {
+        let a = g.forward(&mut sg, &[tok], false, false).unwrap().logits;
+        let b = c.forward(&mut sc, &[tok], false, false).unwrap().logits;
+        let e = rel(&a, &b);
+        eprintln!("decode {step} at {}: logits rel err {e:.2e}", sg.pos);
+        assert!(e < tol, "decode {step}: {e:.2e}");
+        tok = argmax(&b);
+    }
 }

@@ -267,12 +267,33 @@ impl QwenOps for QwenGpu {
         );
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
+        // Split the keys when the rows alone give few workgroups (decode), into spans of at
+        // least `MIN_SPAN` keys.
+        const TARGET_WGS: usize = 256;
+        const MIN_SPAN: usize = 256;
+        let keys = g.pass.max_pos + 1;
+        let nsplit = TARGET_WGS.div_ceil(nkv * t).min(keys.div_ceil(MIN_SPAN)).max(1);
+        let span = keys.div_ceil(nsplit).next_multiple_of(32);
+        let nsplit = keys.div_ceil(span);
+        let (po, pml) = if nsplit > 1 {
+            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
+        } else {
+            (g.tensor(1, 1), g.tensor(1, 1))
+        };
         g.dispatch(
             KernelId::QwAttention { g: nh / nkv, hd },
-            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages],
-            &[nh as u32, nkv as u32, 0, scale.to_bits()],
-            (nkv as u32, t as u32),
+            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf()],
+            &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32],
+            ((nkv * nsplit) as u32, t as u32),
         );
+        if nsplit > 1 {
+            g.dispatch(
+                KernelId::QwAttnCombine,
+                &[o.buf(), po.buf(), pml.buf(), q.buf()],
+                &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
+                (nh as u32, t as u32),
+            );
+        }
         o
     }
 

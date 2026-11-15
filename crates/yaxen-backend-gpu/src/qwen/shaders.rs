@@ -320,8 +320,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// rows). Lane `li` scores dimensions `[sl * SL, sl * SL + SL)` of key `li / 8` (`sl = li % 8`)
 /// and accumulates output dimension `li`; `head_dim = HD <= 256`. The loops over the `G`
 /// heads are written out (see [`attention`]).
+///
+/// The keys may be split over `nsplit` workgroups (`wg.x = kvh * nsplit + split`), `span` keys each: each one then
+/// writes its unnormalised output and its (max, sum) per head, and [`ATTN_COMBINE`] merges
+/// them. A decode step has a single row, and without the split only `nkv` workgroups run.
 const ATTENTION: &str = r#"
-struct P { nh: u32, nkv: u32, _a: u32, scale: f32 }
+struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, _a: u32, _b: u32, _c: u32 }
 var<immediate> p: P;
 const G: u32 = {G}u;
 const HD: u32 = {HD}u;
@@ -334,6 +338,8 @@ const KC: u32 = 32u;
 @group(0) @binding(4) var<storage, read> qa: array<f32>;
 @group(0) @binding(5) var<storage, read> rmeta: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read> pages: array<u32>;
+@group(0) @binding(7) var<storage, read_write> po: array<f32>;
+@group(0) @binding(8) var<storage, read_write> pml: array<f32>;
 var<workgroup> qs: array<f32, {GHD}>;
 var<workgroup> part: array<f32, {G256}>;
 var<workgroup> pw: array<f32, {GKC}>;
@@ -344,7 +350,8 @@ var<workgroup> slots: array<u32, 32>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let kvh = wg.x;
+    let kvh = wg.x / p.nsplit;
+    let sp = wg.x % p.nsplit;
     let r = wg.y;
     let m = rmeta[r];
     let kvd = p.nkv * HD;
@@ -353,17 +360,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
     if (li < G) { mst[li] = -3.0e38; lst[li] = 0.0; }
     let len = m.x + 1u;
+    let k0 = sp * p.span;
+    let k1 = min(len, k0 + p.span);
     let key = li / 8u;
     let sl = li % 8u;
     ACC_DECL
     workgroupBarrier();
-    for (var c0 = 0u; c0 < len; c0 += KC) {
-        if (li < KC && c0 + li < len) {
+    for (var c0 = k0; c0 < k1; c0 += KC) {
+        if (li < KC && c0 + li < k1) {
             let j = c0 + li;
             slots[li] = pages[m.z + j / 128u] * 128u + j % 128u;
         }
         workgroupBarrier();
-        if (c0 + key < len) {
+        if (c0 + key < k1) {
             let at = slots[key] * kvd + koff + sl * SL;
             DOT_DECL
             for (var i = 0u; i < SL; i++) {
@@ -377,7 +386,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             let k = li / G;
             let h = li % G;
             var sv = -3.0e38;
-            if (c0 + k < len) {
+            if (c0 + k < k1) {
                 var d = 0.0;
                 for (var t = 0u; t < 8u; t++) { d += part[(k * 8u + t) * G + h]; }
                 sv = d * p.scale;
@@ -391,7 +400,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             var sum = 0.0;
             for (var k = 0u; k < KC; k++) {
                 var e = 0.0;
-                if (c0 + k < len) { e = exp(pw[li * KC + k] - mx); }
+                if (c0 + k < k1) { e = exp(pw[li * KC + k] - mx); }
                 pw[li * KC + k] = e;
                 sum += e;
             }
@@ -403,7 +412,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         workgroupBarrier();
         if (li < HD) {
             ACC_SCALE
-            let cnt = min(KC, len - c0);
+            let cnt = min(KC, k1 - c0);
             for (var k = 0u; k < cnt; k++) {
                 let vv = vc[slots[k] * kvd + koff + li];
                 ACC_ADD
@@ -411,9 +420,54 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
         workgroupBarrier();
     }
-    if (li < HD) {
-        OUT
+    if (p.nsplit == 1u) {
+        if (li < HD) {
+            OUT
+        }
+    } else {
+        // (partials of row r, KV head kvh, split sp: [rows][nkv][nsplit][G] heads)
+        let at = ((r * p.nkv + kvh) * p.nsplit + sp) * G;
+        if (li < HD) {
+            PARTIAL
+        }
+        if (li < G) {
+            pml[(at + li) * 2u] = mst[li];
+            pml[(at + li) * 2u + 1u] = lst[li];
+        }
     }
+}
+"#;
+
+/// Merges the `nsplit` partial attentions of each (head, row) of [`ATTENTION`], then the
+/// output gate. One workgroup per (head, row), lane `li` = output dimension.
+pub const ATTN_COMBINE: &str = r#"
+struct P { nh: u32, nkv: u32, nsplit: u32, hd: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read> po: array<f32>;
+@group(0) @binding(2) var<storage, read> pml: array<f32>;
+@group(0) @binding(3) var<storage, read> qa: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let h = wg.x;
+    let r = wg.y;
+    if (li >= p.hd) { return; }
+    let g = p.nh / p.nkv;
+    let kvh = h / g;
+    let base = (r * p.nkv + kvh) * p.nsplit;
+    var mx = -3.0e38;
+    for (var s = 0u; s < p.nsplit; s++) { mx = max(mx, pml[((base + s) * g + h % g) * 2u]); }
+    var l = 0.0;
+    var acc = 0.0;
+    for (var s = 0u; s < p.nsplit; s++) {
+        let at = (base + s) * g + h % g;
+        let c = exp(pml[at * 2u] - mx);
+        l += pml[at * 2u + 1u] * c;
+        acc += po[at * p.hd + li] * c;
+    }
+    let gt = qa[(r * p.nh + h) * 2u * p.hd + p.hd + li];
+    o[(r * p.nh + h) * p.hd + li] = acc / l * (1.0 / (1.0 + exp(-gt)));
 }
 "#;
 
@@ -435,6 +489,7 @@ pub fn attention(g: usize, hd: usize) -> String {
         .replace("DOT_STORE", &each(&|h| format!("part[li * G + {h}u] = d{h};"), "\n            "))
         .replace("ACC_SCALE", &each(&|h| format!("acc{h} = acc{h} * corr[{h}u];"), "\n            "))
         .replace("ACC_ADD", &each(&|h| format!("acc{h} += pw[{h}u * KC + k] * vv;"), "\n                "))
+        .replace("PARTIAL", &each(&|h| format!("po[(at + {h}u) * HD + li] = acc{h};"), "\n            "))
         .replace(
             "OUT",
             &each(

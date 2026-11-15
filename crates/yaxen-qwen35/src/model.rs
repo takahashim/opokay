@@ -64,6 +64,9 @@ impl Default for Options {
 pub struct Model<B: QwenOps> {
     pub cfg: Config,
     pub backend: B,
+    /// The most rows of one pass: longer inputs are fed in pieces of this many tokens
+    /// (which gives the same result, and keeps the activations within a buffer).
+    pub chunk: usize,
     embed: B::Weight,
     lm_head: B::Weight,
     final_norm: B::Weight,
@@ -238,6 +241,7 @@ impl<B: QwenOps> Model<B> {
         Ok(Model {
             cfg,
             backend: b,
+            chunk: 512,
             embed,
             lm_head,
             final_norm,
@@ -283,15 +287,26 @@ impl<B: QwenOps> Model<B> {
         ensure!(!ids.is_empty(), "a forward pass needs tokens");
         let t = ids.len();
         let rows: Vec<usize> = if all_logits { (0..t).collect() } else { vec![t - 1] };
-        let (logits, hidden) = self.pass(&mut [(st, ids)], &rows, trace)?;
-        Ok(Forward { rows: rows.len(), logits, hidden })
+        if trace {
+            // (the traced activations are of one pass)
+            let (logits, hidden) = self.pass(&mut [(st, ids)], &rows, true)?;
+            return Ok(Forward { rows: rows.len(), logits, hidden });
+        }
+        let logits = self.forward_rows(st, ids, &rows)?;
+        Ok(Forward { rows: rows.len(), logits, hidden: Vec::new() })
     }
 
     /// Feeds `ids` and returns the logits of the given rows of the pass (`[rows.len(), vocab]`).
     pub fn forward_rows(&mut self, st: &mut State, ids: &[u32], rows: &[usize]) -> Result<Vec<f32>> {
         ensure!(!ids.is_empty(), "a forward pass needs tokens");
         ensure!(rows.iter().all(|&r| r < ids.len()), "a row beyond the pass");
-        Ok(self.pass(&mut [(st, ids)], rows, false)?.0)
+        let mut logits = Vec::with_capacity(rows.len() * self.cfg.vocab_size);
+        for start in (0..ids.len()).step_by(self.chunk.max(1)) {
+            let end = (start + self.chunk).min(ids.len());
+            let out: Vec<usize> = rows.iter().filter(|&&r| (start..end).contains(&r)).map(|&r| r - start).collect();
+            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, false)?.0);
+        }
+        Ok(logits)
     }
 
     /// Feeds several sequences in one pass, each its tokens, and returns the logits of each
@@ -360,6 +375,9 @@ impl<B: QwenOps> Model<B> {
         }
         for (st, ids) in items.iter_mut() {
             st.pos += ids.len();
+        }
+        if out.is_empty() && !trace {
+            return Ok((Vec::new(), hidden));
         }
         let all: Vec<usize> = (0..t).collect();
         let xn = if trace {
