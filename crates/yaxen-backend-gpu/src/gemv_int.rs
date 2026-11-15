@@ -52,7 +52,7 @@ const META_SCALE: &str = "fn mscale(row: u32, blk: u32) -> f32 {
 }
 ";
 
-pub const FORMATS: [IntFmt; 6] = [
+pub const FORMATS: [IntFmt; 7] = [
     IntFmt {
         format: Format::Q4K,
         decl: "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
@@ -77,6 +77,42 @@ fn q4k_sm(row: u32, sub: u32) -> vec2<f32> {
         let eb = cen4((v >> vec4<u32>(4u)) & vec4<u32>(0x0f0f0f0fu), 0x08080808u);",
         interleave: true,
         scale: "center(q4k_sm(r, kb), 8.0)",
+        ks: 1,
+        has_min: true,
+        xmode: 1,
+    },
+    // 11 vec4 per block: the Q4_K header, 8 of nibbles, 2 of fifth bits (see `W_Q5K`).
+    IntFmt {
+        format: Format::Q5K,
+        decl: "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+fn hbyte(m: u32, i: u32) -> u32 { return (wsc[m + 1u + i / 4u] >> (8u * (i % 4u))) & 255u; }
+fn q5k_sm(row: u32, sub: u32) -> vec2<f32> {
+    let m = (row * (p.k / 256u) + sub / 8u) * 44u;
+    let dd = unpack2x16float(wsc[m]);
+    let j = sub % 8u;
+    let lo = j < 4u;
+    let a = hbyte(m, select(j - 4u, j, lo));
+    let b = hbyte(m, j + 4u);
+    let c = hbyte(m, j);
+    let sc = select((b & 15u) | ((a >> 6u) << 4u), a & 63u, lo);
+    let mn = select((b >> 4u) | ((c >> 6u) << 4u), b & 63u, lo);
+    return vec2<f32>(dd.x * f32(sc), dd.y * f32(mn));
+}
+// Bits 0, 2, 4 and 6 of `v` to bit 0 of its four bytes.
+fn spreadb(v: vec4<u32>) -> vec4<u32> {
+    return (v & vec4<u32>(1u)) | ((v & vec4<u32>(4u)) << vec4<u32>(6u))
+        | ((v & vec4<u32>(16u)) << vec4<u32>(12u)) | ((v & vec4<u32>(64u)) << vec4<u32>(18u));
+}
+",
+        load: "let blk = r * (p.k / 256u) + kb / 8u;
+        let v = wq[blk * 11u + 1u + kb % 8u];
+        let hb = wsc[blk * 44u + 36u + kb % 8u];
+        let hv = vec4<u32>(hb, hb >> 8u, hb >> 16u, hb >> 24u);
+        let ea = cen4((v & vec4<u32>(0x0f0f0f0fu)) | (spreadb(hv) << vec4<u32>(4u)), 0x10101010u);
+        let eb = cen4(((v >> vec4<u32>(4u)) & vec4<u32>(0x0f0f0f0fu)) | (spreadb(hv >> vec4<u32>(1u)) << vec4<u32>(4u)), 0x10101010u);",
+        interleave: true,
+        scale: "center(q5k_sm(r, kb), 16.0)",
         ks: 1,
         has_min: true,
         xmode: 1,

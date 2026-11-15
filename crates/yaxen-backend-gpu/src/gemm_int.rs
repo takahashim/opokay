@@ -14,7 +14,7 @@ use std::fmt::Write;
 
 use crate::Format;
 
-use crate::shaders::{W_Q2, W_Q3, W_Q4, W_Q4K, W_Q6, W_Q8};
+use crate::shaders::{W_Q2, W_Q3, W_Q4, W_Q4K, W_Q5K, W_Q6, W_Q8};
 
 /// A weight format the integer GEMM reads.
 pub struct IntFmt {
@@ -40,7 +40,7 @@ const SPREAD2: &str = "fn spread2(v: u32) -> u32 {
 }
 ";
 
-pub const FORMATS: [IntFmt; 6] = [
+pub const FORMATS: [IntFmt; 7] = [
     // 6-bit values as signed bytes: `((q | 0x80) - 32) ^ 0x80` per byte is `q - 32`. The
     // unsigned formats (`q * scale - min`) are centered the same way, with `min` reduced
     // to match: the rounding error of the activations then multiplies values around zero
@@ -52,6 +52,22 @@ pub const FORMATS: [IntFmt; 6] = [
         let e0 = (((v & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
         let e1 = ((((v >> 4u) & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;",
         scale: "center(q4k_sm(wr, kb), 8.0)",
+        ks: 1,
+        has_min: true,
+        xmode: 1,
+    },
+    // (the fifth bits of weights 8 c .. 8 c + 8: bits 8 c .. of the block's u32 `kb % 8`)
+    IntFmt {
+        format: Format::Q5K,
+        loader: W_Q5K,
+        stage: "let m = (wrow * (p.k / 256u) + kb / 8u) * 44u;
+        let v = wq[m + 4u + (kb % 8u) * 4u + c];
+        let h = wq[m + 36u + kb % 8u] >> (8u * c);
+        let he = (h & 1u) | ((h & 4u) << 6u) | ((h & 16u) << 12u) | ((h & 64u) << 18u);
+        let ho = ((h >> 1u) & 1u) | (((h >> 1u) & 4u) << 6u) | (((h >> 1u) & 16u) << 12u) | (((h >> 1u) & 64u) << 18u);
+        let e0 = (((v & 0x0f0f0f0fu) | (he << 4u) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+        let e1 = ((((v >> 4u) & 0x0f0f0f0fu) | (ho << 4u) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;",
+        scale: "center(q5k_sm(wr, kb), 16.0)",
         ks: 1,
         has_min: true,
         xmode: 1,

@@ -435,8 +435,8 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
 ### 8.14 Qwen3.5-9B (2026-11-15)
 
 - 構成は 4B と同じ形 (32 層、hidden 4096、full attention 16 / 4 ヘッド、head_dim 256、DeltaNet K 16 / V 32、ヘッド次元 128)。
-  lmstudio の Q4_K_M は Q4_K 204、Q6_K 22、F32 177、**Q5_K 24** (DeltaNet 層の `attn_qkv`)。Q5_K は GPU のカーネルが
-  無いので Q8 に変換して持つ。MTP 層は GGUF に入っていない (HF の safetensors には `mtp.*` が 15 テンソルある)。
+  lmstudio の Q4_K_M は Q4_K 204、Q6_K 22、F32 177、**Q5_K 24** (DeltaNet 層の `attn_qkv`)。Q5_K は当初 GPU のカーネルが
+  無く Q8 に変換して持った (§8.17 で Q5_K のまま読むようにした)。MTP 層は GGUF に入っていない (HF の safetensors には `mtp.*` が 15 テンソルある)。
 - 速さ (`qwen_timing`、512 トークン): プリフィル 291.5 tok/s、デコード 13.6 tok/s (読み込み 6.1 s)。
 - perplexity (コーパス、§8.12 と同じファイル): yaxen 6.9470 ± 0.208、llama.cpp 6.9505 ± 0.208。チャンクごとの累積値の差は
   最大 0.13%。27B (5.51) との差は大きい。
@@ -565,4 +565,24 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
   **既定はファイルのまま**にし、オプションとして残す。読み込みの遅さは、量子化した結果をファイルに置けば無くせる。
 - テスト: Q4_K の量子化の往復 (`quant::q4k_tests`)、bf16 から Q4_K にした行列の GPU の行列積がホスト側と合う
   (`kernels::matmul_kernels_match_host`)。
+
+### 8.17 Q5_K の GPU カーネル (2026-11-15)
+
+9B の lmstudio Q4_K_M は DeltaNet 層の `attn_qkv` 24 本が Q5_K で、これまでは Q8 に変換して持っていた。GPU に `Format::Q5K` を
+足した: 1 ブロック (256 値) を 44 u32 で持つ (Q4_K と同じヘッダ 4、要素の順の nibble 32、5 ビット目を要素の順に 8。
+`ggml::q5k_from_q5_k`)。f32 の読み方 (`W_Q5K`、`W_Q5K_16`) と整数 GEMV・GEMM の形式 (値は 0..31 を 16 引いて int8) は
+Q4_K のものに 5 ビット目を足した形。MSL (Metal) には無い (`msl::access` が `None` を返すので Metal では使われない)。
+
+| 9B | Q8 に変換 (前) | Q5_K のまま |
+|---|---|---|
+| デコード | 73.6 ms/token (13.6 tok/s) | 69.7 ms (14.4 tok/s) |
+| プリフィル (512) | 288.6 tok/s | 297.7 tok/s |
+| 読み込み | 6.1 s | 4.8 s |
+| PPL (コーパス) | 6.9470 | 6.9477 (llama.cpp 6.9505) |
+
+- 「東京の特徴を三つ」の greedy が llama.cpp と一字一句同じになった (§8.14 で分かれていたのは Q8 への変換のため)。
+- MTP つき (`yaxen chat --mtp`、200 トークン、計測 1 回): 日本語 greedy 21.5 tok/s (前 19.9)、温度 1.0 17.2、コード greedy 29.2
+  (前 28.5)、温度 1.0 29.3。
+- テスト: GPU の並びが GGUF の逆量子化と一致 (`ggml::tests::q5k_layout_matches_dequant`)、Q5_K のブロックで全種類の行列積の
+  カーネルがホスト側と合う (`kernels::ggml_matmul_kernels_match_host`)。
 

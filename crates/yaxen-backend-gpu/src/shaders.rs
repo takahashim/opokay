@@ -1236,6 +1236,76 @@ fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec
 }
 "#;
 
+/// Weight access for `[N, K]` Q5K matrices (`ggml::q5k_from_q5_k`): 44 u32 per 256 values,
+/// the Q4_K header (4), the nibbles in element order (32), then the fifth bits (8).
+pub const W_Q5K: &str = r#"
+@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+fn hbyte(m: u32, i: u32) -> u32 { return (wsc[m + 1u + i / 4u] >> (8u * (i % 4u))) & 255u; }
+fn q5k_sm(row: u32, sub: u32) -> vec2<f32> {
+    let m = (row * (p.k / 256u) + sub / 8u) * 44u;
+    let dd = unpack2x16float(wsc[m]);
+    let j = sub % 8u;
+    let lo = j < 4u;
+    let a = hbyte(m, select(j - 4u, j, lo));
+    let b = hbyte(m, j + 4u);
+    let c = hbyte(m, j);
+    let sc = select((b & 15u) | ((a >> 6u) << 4u), a & 63u, lo);
+    let mn = select((b >> 4u) | ((c >> 6u) << 4u), b & 63u, lo);
+    return vec2<f32>(dd.x * f32(sc), dd.y * f32(mn));
+}
+fn load4(row: u32, i: u32) -> vec4<f32> {
+    let m = (row * (p.k / 256u) + i / 64u) * 44u;
+    let g = i % 64u;
+    let u = wq[m + 4u + g / 2u] >> (16u * (g & 1u));
+    let h = wq[m + 36u + g / 8u] >> (4u * (g % 8u));
+    let q = vec4<u32>(u & 15u, (u >> 4u) & 15u, (u >> 8u) & 15u, (u >> 12u) & 15u)
+        | ((vec4<u32>(h, h >> 1u, h >> 2u, h >> 3u) & vec4<u32>(1u)) << vec4<u32>(4u));
+    let sm = q5k_sm(row, i / 8u);
+    return vec4<f32>(q) * sm.x - sm.y;
+}
+"#;
+
+pub const W_Q5K_16: &str = r#"
+@group(0) @binding(2) var<storage, read> wq: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+fn hbyte(m: u32, i: u32) -> u32 { return (wsc[m + 1u + i / 4u] >> (8u * (i % 4u))) & 255u; }
+fn q5k_sm(row: u32, sub: u32) -> vec2<f32> {
+    let m = (row * (p.k / 256u) + sub / 8u) * 44u;
+    let dd = unpack2x16float(wsc[m]);
+    let j = sub % 8u;
+    let lo = j < 4u;
+    let a = hbyte(m, select(j - 4u, j, lo));
+    let b = hbyte(m, j + 4u);
+    let c = hbyte(m, j);
+    let sc = select((b & 15u) | ((a >> 6u) << 4u), a & 63u, lo);
+    let mn = select((b >> 4u) | ((c >> 6u) << 4u), b & 63u, lo);
+    return vec2<f32>(dd.x * f32(sc), dd.y * f32(mn));
+}
+// 8 values from 8 nibbles of `u` and their fifth bits, the low 8 bits of `h`.
+fn unpack_q5k(u: u32, h: u32, sm: vec2<f32>) -> array<vec4<f32>, 2> {
+    let one = vec4<u32>(1u);
+    let lo = vec4<u32>(u & 15u, (u >> 4u) & 15u, (u >> 8u) & 15u, (u >> 12u) & 15u)
+        | ((vec4<u32>(h, h >> 1u, h >> 2u, h >> 3u) & one) << vec4<u32>(4u));
+    let hi = vec4<u32>((u >> 16u) & 15u, (u >> 20u) & 15u, (u >> 24u) & 15u, u >> 28u)
+        | ((vec4<u32>(h >> 4u, h >> 5u, h >> 6u, h >> 7u) & one) << vec4<u32>(4u));
+    return array<vec4<f32>, 2>(vec4<f32>(lo) * sm.x - sm.y, vec4<f32>(hi) * sm.x - sm.y);
+}
+fn load16(row: u32, j: u32) -> array<vec4<f32>, 4> {
+    let blk = row * (p.k / 256u) + j / 16u;
+    let u = wq[blk * 22u + 2u + j % 16u];
+    let h = wsc[blk * 44u + 36u + (j % 16u) / 2u] >> (16u * (j & 1u));
+    let sm = q5k_sm(row, j / 2u);
+    let a = unpack_q5k(u.x, h, sm);
+    let c = unpack_q5k(u.y, h >> 8u, sm);
+    return array<vec4<f32>, 4>(a[0], a[1], c[0], c[1]);
+}
+fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> f32 {
+    let w = load16(row, j);
+    return dot(w[0], x0) + dot(w[1], x1) + dot(w[2], x2) + dot(w[3], x3);
+}
+"#;
+
 /// Weight access for `[N, K]` Q6 matrices (GGUF Q6_K): 6 u32 per 32 values (4 of low
 /// nibbles, 2 of high 2-bit fields). The decode kernels (`W_Q6_16`) read the scales as in
 /// Q6_K (int8 per 16 times f16 per 256); the prefill ones (`W_Q6`) an f16 per 16.

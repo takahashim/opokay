@@ -309,6 +309,27 @@ pub fn q4k_from_q4_k(bytes: &[u8]) -> Q4KData {
     Q4KData { data }
 }
 
+/// Q5_K in the GPU's layout: 176 bytes per block of 256 values, the 16 bytes of the header
+/// (`d`, `dmin` and the packed 6-bit scales and mins, as in Q4_K), the low nibbles in element
+/// order as [`q4k_from_q4_k`] puts them, then the fifth bits in element order (bit `e % 32`
+/// of u32 `e / 32`).
+pub fn q5k_from_q5_k(bytes: &[u8]) -> Vec<u8> {
+    let mut data = vec![0u8; bytes.len()];
+    data.par_chunks_mut(176).zip(bytes.par_chunks(176)).for_each(|(o, b)| {
+        o[0..16].copy_from_slice(&b[0..16]);
+        let (qh, ql) = (&b[16..48], &b[48..176]);
+        for e in 0..256 {
+            let (sub, l) = (e / 32, e % 32);
+            let (c, hi) = (sub / 2, sub % 2);
+            let nib = if hi == 1 { ql[32 * c + l] >> 4 } else { ql[32 * c + l] & 0xF };
+            o[16 + e / 2] |= nib << (4 * (e % 2));
+            let bit = (qh[l] >> (2 * c + hi)) & 1;
+            o[144 + e / 8] |= bit << (e % 8);
+        }
+    });
+    data
+}
+
 /// Q6_K as [`Q6Data`] for an `[n, k]` matrix: the same values, scales and `d`.
 pub fn q6_from_q6_k(bytes: &[u8], n: usize, k: usize) -> Q6Data {
     let bpr = k / 256;
@@ -437,6 +458,30 @@ mod tests {
         b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
         b[2..4].copy_from_slice(&f16::from_f32(0.003).to_le_bytes());
         b
+    }
+
+    #[test]
+    fn q5k_layout_matches_dequant() {
+        let b: Vec<u8> = (0..4u32)
+            .flat_map(|blk| {
+                let mut b: Vec<u8> =
+                    (0..176u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(blk * 977) >> 13) as u8).collect();
+                b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                b[2..4].copy_from_slice(&f16::from_f32(0.003).to_le_bytes());
+                b
+            })
+            .collect();
+        let want = dequantize(GgmlType::Q5K, &b, 1024);
+        let p = q5k_from_q5_k(&b);
+        for (e, &w) in want.iter().enumerate() {
+            let blk = &p[(e / 256) * 176..][..176];
+            let i = e % 256;
+            let lo = (blk[16 + i / 2] >> (4 * (i % 2))) & 0xF;
+            let q = (lo | (((blk[144 + i / 8] >> (i % 8)) & 1) << 4)) as f32;
+            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let (sc, mn) = scale_min_k4(i / 32, &blk[4..16]);
+            assert_eq!(q * (d * sc as f32) - dmin * mn as f32, w, "{e}");
+        }
     }
 
     #[test]
