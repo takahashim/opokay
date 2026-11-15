@@ -18,6 +18,8 @@ Inc. They are outputs ("生成物") under the
   Qwen/Qwen3.5-0.8B (Apache-2.0, architecture `qwen35`) on four prompts, made in float32 on CPU by
   `golden/gen_logits_qwen35.py` with transformers 5.23 and torch 2.15. `flash-linear-attention` was not
   installed, so the Gated DeltaNet layers ran transformers' PyTorch reference.
+- `golden/logits_qwen35_4b.jsonl`: the same for Qwen/Qwen3.5-4B, which has 16 key and 32 value heads in
+  its Gated DeltaNet layers (0.8B has 16 and 16), so it checks the order of the value heads.
 
 **Notice:** a model trained using these outputs is subject to the PLaMo Community License
 (section 5).

@@ -77,8 +77,8 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 1. (済) llama.cpp (Vulkan) で Q4_K_M を動かし、速度と出力を記録した ([docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md))。
 2. 開発は同じ `qwen35` の小さいモデル (Qwen3.5-0.8B / 2B) で行う。27B の HF 参照実装は
    bf16 で約 55 GB あり、この RAM では動かせない。小さいモデルなら HF の logits と突き合わせられる。
-3. 順番: (a) CPU バックエンドで GGUF 読み込み、DeltaNet、attention の変更 → (b) HF との
-   logits 一致 → (c) トークナイザ、チャットテンプレート、サンプリング → (d) GPU カーネル
+3. 順番: (a) CPU バックエンドで GGUF 読み込み、DeltaNet、attention の変更 (済、§6) → (b) HF との
+   logits 一致 (済、§6) → (c) トークナイザ、チャットテンプレート、サンプリング → (d) GPU カーネル
    (デコード、次にプリフィルの chunked 版) → (e) 27B、状態のスナップショット (再利用・投機)。
 4. yaxus の PLaMo 3 の経路は、回帰テストとして最後まで通す。
 
@@ -89,3 +89,49 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 - 用途 (翻訳の後処理か、汎用チャットか) と、サーバ API の形。
 - yaxus との共通部分 (GGUF、量子化、デバイス層) を共有クレートに切り出すか。形が固まってから決める。
 - GitHub への公開と、リポジトリの名前空間。
+
+## 6. CPU 参照実装 (`yaxen-qwen35`)
+
+`Backend` トレイトの `attention` が PLaMo 3 の構造とページ式 KV に結びついており、DeltaNet には系列ごとの
+再帰状態が要るがトレイトにはその置き場が無い。そこで、トレイトに演算を足す前に、`Backend` を使わない
+単独の f32 CPU 実装を作った (`crates/yaxen-qwen35`、約 700 行)。GPU の段階でこれを基準にし、
+必要な演算とトレイトの形はそのときに決める。
+
+**検証 (すべて `cargo test --release -p yaxen-qwen35 -- --ignored`)。**
+
+| モデル | 形式 | 結果 |
+|---|---|---|
+| Qwen3.5-0.8B | safetensors (bf16) | 隠れ状態の相対誤差 < 2e-6、上位 20 logits の絶対誤差 < 2e-5、全位置の argmax と greedy 32 トークンが 4 ケースとも一致 |
+| Qwen3.5-0.8B | GGUF BF16 | 同上 (テンソル名、norm の +1、`ssm_a`、conv の配置を含む) |
+| Qwen3.5-4B (K 16 / V 32) | safetensors (bf16) | 同上 (grouped 順) |
+| Qwen3.5-4B | GGUF Q8_0 | 隠れ状態 約 3e-3、最後の位置の argmax は 4 ケースとも一致、全位置では 97〜100% 一致 (Q8_0 の誤差の範囲) |
+
+- 系列を 1 回で流しても、1・100・残りに分けて流しても、logits はビット単位で同じ (`pieces_equal_whole`)。
+  状態 (conv の窓、再帰行列、KV) の引き継ぎとデコード (1 トークンずつ) が正しい。
+- **V ヘッドの順序の証拠** (`gguf_value_heads_are_tiled`): 4B の GGUF を tiled で読むと上位 20 logits の最大誤差は
+  7.9e-2、grouped で読むと 15.5 (約 200 倍)。GGUF は tiled、safetensors は grouped で、実装は
+  `Config::key_head` の対応だけで切り替える (重みの並べ替えはしない)。
+
+**確認できた計算式 (HF の `modeling_qwen3_5.py` と一致)。** GPU 実装の仕様として使う。
+
+- RMSNorm は `x / sqrt(mean(x²) + eps) * (1 + w)`。ただし DeltaNet 内のゲート付き RMSNorm
+  (`linear_attn.norm`、重みは f32) は `w` をそのまま使い、`silu(z)` を掛ける。
+- full attention の `q_proj` の出力は、ヘッドごとに `[q (head_dim), gate (head_dim)]` の並び
+  (前半が全ヘッドの q、ではない)。`q_norm` と `k_norm` はヘッドごと。RoPE は各ヘッドの先頭 `rotary_dim` (=64) 次元に
+  half-split (`i` と `i + 32` の対) で掛ける。出力は `sigmoid(gate)` を掛けてから `o_proj`。
+- DeltaNet: `qkv = in_proj_qkv(x)` を q、k、v の順に分け (`key_dim`、`key_dim`、`value_dim`)、q、k、v を連結した
+  チャネルに kernel 4 の depthwise 因果 conv (バイアスなし) と SiLU。q と k は L2 正規化 (eps 1e-6)、q は
+  さらに `1/sqrt(k_head_dim)`。`beta = sigmoid(b)`、`g = -exp(A_log) * softplus(a + dt_bias)`。
+  状態 `S[k_dim, v_dim]` に対し `S *= exp(g); delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`。
+- 状態の大きさ: DeltaNet 層あたり、conv が `conv_dim × (kernel - 1)`、再帰が `v_heads × k_dim × v_dim` (f32)。
+  27B で 48 層 × (10240×3 + 48×128×128) × 4 B ≒ 160 MB。
+- 隠れ状態の列は HF の `hidden_states` と同じ並び (埋め込みの出力、各層の出力、最後は最終 norm の出力)。
+
+**未実装・制限。**
+
+- 重みは bf16 (mmap から借用)。それ以外 (GGUF の Q8_0 など) は f32 に展開するので、27B の量子化 GGUF は
+  この実装では動かせない (f32 で 100 GB を超える)。27B は GPU 実装の段階で扱う。
+- 速さは考えていない (0.8B の 364 トークンのプリフィル + 32 トークン生成で数秒、4B で約 20 秒)。
+- トークナイザ、チャットテンプレート、サンプリングは未着手 (§3 の 4、5)。入力はトークン ID。
+- DeltaNet のプリフィルは 1 トークンずつの再帰。chunked 版 (WY 表現) は GPU の段階で作る。
+

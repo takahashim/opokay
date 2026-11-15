@@ -137,9 +137,14 @@ impl Weights {
             let (header_len, meta) = SafeTensors::read_metadata(&mmap[..])?;
             let data_start = 8 + header_len;
             for (name, info) in meta.tensors() {
-                if info.dtype != Dtype::BF16 {
-                    bail!("{name}: dtype {:?} is not supported (expected BF16)", info.dtype);
-                }
+                // bf16 weights, plus the f32/f16 tensors some checkpoints keep in full
+                // precision (Qwen3.5's `A_log` and `linear_attn.norm.weight`).
+                let dtype = match info.dtype {
+                    Dtype::BF16 => GgmlType::Bf16,
+                    Dtype::F32 => GgmlType::F32,
+                    Dtype::F16 => GgmlType::F16,
+                    other => bail!("{name}: dtype {other:?} is not supported (expected BF16, F32 or F16)"),
+                };
                 let (s, e) = info.data_offsets;
                 tensors.insert(
                     name.clone(),
@@ -148,7 +153,7 @@ impl Weights {
                         start: data_start + s,
                         len: e - s,
                         shape: info.shape.clone(),
-                        dtype: GgmlType::Bf16,
+                        dtype,
                         minus: 0.0,
                     },
                 );

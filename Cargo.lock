@@ -1246,6 +1246,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yaxen-qwen35"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rayon",
+ "serde_json",
+ "yaxen-model",
+]
+
+[[package]]
 name = "yaxen-tokenizer"
 version = "0.1.0"
 dependencies = [
