@@ -68,7 +68,59 @@ impl Sampler {
 
     /// The next token. `seen` are the tokens the penalties look at (usually the generated ones).
     pub fn sample(&mut self, logits: &[f32], seen: &[u32]) -> u32 {
-        let c = self.cfg.clone();
+        match self.distribution(logits, seen) {
+            Dist::One(t) => t,
+            Dist::Probs { idx, p } => {
+                let norm: f32 = p.iter().sum();
+                let mut r = self.uniform() * norm;
+                for (i, &x) in p.iter().enumerate() {
+                    r -= x;
+                    if r < 0.0 {
+                        return idx[i];
+                    }
+                }
+                idx[p.len() - 1]
+            }
+        }
+    }
+
+    /// The next token when a draft model proposed `draft` (as its most likely token): the
+    /// draft is kept with the probability this sampler gives it, and otherwise a token is
+    /// drawn from the rest of the distribution, so that the tokens are distributed as with
+    /// [`Sampler::sample`] (speculative sampling with a one-hot draft). Returns the token
+    /// and whether it is the draft.
+    pub fn sample_draft(&mut self, logits: &[f32], seen: &[u32], draft: u32) -> (u32, bool) {
+        match self.distribution(logits, seen) {
+            Dist::One(t) => (t, t == draft),
+            Dist::Probs { idx, p } => {
+                let norm: f32 = p.iter().sum();
+                let pd = idx.iter().position(|&t| t == draft).map_or(0.0, |i| p[i] / norm);
+                if self.uniform() < pd {
+                    return (draft, true);
+                }
+                let rest = norm - pd * norm;
+                let mut r = self.uniform() * rest;
+                let mut last = None;
+                for (i, &x) in p.iter().enumerate() {
+                    if idx[i] == draft {
+                        continue;
+                    }
+                    last = Some(idx[i]);
+                    r -= x;
+                    if r < 0.0 {
+                        return (idx[i], false);
+                    }
+                }
+                // (the draft held all of it, and lost: only by rounding)
+                (last.unwrap_or(draft), last.is_none())
+            }
+        }
+    }
+
+    /// What `sample` draws from: one token (greedy), or the kept candidates, most likely
+    /// first, with their unnormalised probabilities.
+    fn distribution(&self, logits: &[f32], seen: &[u32]) -> Dist {
+        let c = &self.cfg;
         let mut l = logits.to_vec();
         if c.repetition_penalty != 1.0 || c.presence_penalty != 0.0 {
             let mut done = std::collections::HashSet::new();
@@ -83,7 +135,7 @@ impl Sampler {
             }
         }
         if c.temperature <= 0.0 {
-            return crate::argmax(&l);
+            return Dist::One(crate::argmax(&l));
         }
         // Candidates, most likely first.
         let mut idx: Vec<u32> = (0..l.len() as u32).collect();
@@ -112,16 +164,15 @@ impl Sampler {
             let floor = p[0] * c.min_p;
             keep = keep.min(p.iter().position(|&x| x < floor).unwrap_or(p.len()));
         }
-        let norm: f32 = p[..keep].iter().sum();
-        let mut r = self.uniform() * norm;
-        for (i, &x) in p[..keep].iter().enumerate() {
-            r -= x;
-            if r < 0.0 {
-                return idx[i];
-            }
-        }
-        idx[keep - 1]
+        idx.truncate(keep);
+        p.truncate(keep);
+        Dist::Probs { idx, p }
     }
+}
+
+enum Dist {
+    One(u32),
+    Probs { idx: Vec<u32>, p: Vec<f32> },
 }
 
 #[cfg(test)]
@@ -189,6 +240,35 @@ mod tests {
             c.min_p = 0.25;
         });
         assert!((0..500).all(|_| s.sample(&l, &[]) != 0));
+    }
+
+    /// With a draft, the tokens come out as often as without: kept with the draft's
+    /// probability, else drawn from the others.
+    #[test]
+    fn drafts_keep_the_distribution() {
+        let l = [0.0f32, 2f32.ln(), 7f32.ln()];
+        for draft in [0u32, 1, 2] {
+            let mut s = cfg(|c| {
+                c.top_k = 0;
+                c.top_p = 1.0;
+            });
+            let (mut n, mut kept) = ([0usize; 3], 0);
+            for _ in 0..30_000 {
+                let (t, k) = s.sample_draft(&l, &[], draft);
+                n[t as usize] += 1;
+                kept += k as usize;
+                assert_eq!(k, t == draft);
+            }
+            for (got, want) in n.iter().zip([0.1, 0.2, 0.7]) {
+                assert!((*got as f64 / 30_000.0 - want).abs() < 0.015, "draft {draft}: {n:?}");
+            }
+            let pd = [0.1, 0.2, 0.7][draft as usize];
+            assert!((kept as f64 / 30_000.0 - pd).abs() < 0.015);
+        }
+        // Greedy: the draft is kept when it is the largest.
+        let mut g = Sampler::new(SamplerConfig::greedy());
+        assert_eq!(g.sample_draft(&l, &[], 2), (2, true));
+        assert_eq!(g.sample_draft(&l, &[], 1), (2, false));
     }
 
     #[test]

@@ -15,10 +15,10 @@ pub mod repl;
 pub mod sampler;
 pub mod tokenizer;
 
-pub use backend::{DeltaNetWeights, Pass, QwenOps};
+pub use backend::{DeltaNetWeights, MAX_CHECKPOINTS, Pass, QwenOps};
 pub use chat::{ChatOptions, Effort, Message, Role};
 pub use config::{Config, LayerKind, VOrder};
 pub use cpu::Cpu;
-pub use model::{Forward, Model, Options, State, argmax};
+pub use model::{Forward, Model, Options, Pending, State, argmax};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::{AddedToken, StreamDecoder, Tokenizer};

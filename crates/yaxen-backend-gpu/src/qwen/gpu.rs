@@ -3,7 +3,7 @@
 
 use anyhow::{Result, ensure};
 use yaxen_model::{PAGE, Quant, TensorRef};
-use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, Pass, QwenOps, VOrder};
+use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, Pass, QwenOps, VOrder};
 
 use crate::kernels::KernelId;
 use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
@@ -16,6 +16,8 @@ pub struct QwenGpu {
     pub quant: Quant,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
     runs: usize,
+    /// Rows of the pass whose state is kept (`Pass::ckpt`).
+    ckrows: usize,
 }
 
 /// A model's sequence state on the GPU.
@@ -30,12 +32,16 @@ pub struct QwenStore {
     /// One slot's recurrent state: slots move through it (wgpu rejects a copy within one
     /// buffer).
     scratch: Buf,
+    /// Per DeltaNet layer: the states after the first `MAX_CHECKPOINTS` rows of the last
+    /// pass with `Pass::ckpt`, `[row][conv_dim][kernel - 1]` and `[row][v_heads][k][v]`.
+    ck_conv: Vec<Buf>,
+    ck_rec: Vec<Buf>,
     max_pos: usize,
 }
 
 impl QwenGpu {
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
-        QwenGpu { gpu, quant, runs: 0 }
+        QwenGpu { gpu, quant, runs: 0, ckrows: 0 }
     }
 }
 
@@ -109,7 +115,12 @@ impl QwenOps for QwenGpu {
             let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
             let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
             let scratch = g.rec.dev.storage("slot-scratch", rec_bytes / slots as u64);
-            Ok(QwenStore { cfg: cfg.clone(), kv, conv, rec, rope, scratch, max_pos })
+            let n = MAX_CHECKPOINTS as u64;
+            let ck_conv =
+                (0..lin).map(|_| g.rec.dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
+            let ck_rec =
+                (0..lin).map(|_| g.rec.dev.storage("deltanet-checkpoints", rec_bytes / slots as u64 * n)).collect();
+            Ok(QwenStore { cfg: cfg.clone(), kv, conv, rec, rope, scratch, ck_conv, ck_rec, max_pos })
         })
     }
 
@@ -139,6 +150,18 @@ impl QwenOps for QwenGpu {
         }
     }
 
+    fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, row: usize) {
+        let c = &store.cfg;
+        let conv = (c.conv_dim() * (c.conv_kernel - 1) * 4) as u64;
+        let rec = (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4) as u64;
+        let mut g = self.gpu.g();
+        for (cks, bufs, n) in [(&store.ck_conv, &store.conv, conv), (&store.ck_rec, &store.rec, rec)] {
+            for (ck, b) in cks.iter().zip(bufs) {
+                g.rec.dev.copy(ck, row as u64 * n, b, slot as u64 * n, n);
+            }
+        }
+    }
+
     fn copy_kv_page(&mut self, store: &mut QwenStore, src: u32, dst: u32) {
         self.gpu.copy_page(&mut store.kv, src, dst);
     }
@@ -156,6 +179,8 @@ impl QwenOps for QwenGpu {
         let mut g = self.gpu.g();
         g.upload_ordered(MetaBuf::QwRows, bytemuck::cast_slice(&rows));
         g.upload_ordered(MetaBuf::QwRuns, bytemuck::cast_slice(&runs));
+        assert!(!pass.ckpt || runs.len() == 1, "checkpoints are of a pass of one sequence");
+        self.ckrows = if pass.ckpt { pass.rows().min(MAX_CHECKPOINTS) } else { 0 };
         self.runs = runs.len();
     }
 
@@ -209,8 +234,8 @@ impl QwenOps for QwenGpu {
         let x = g.tensor(t, cd);
         g.dispatch(
             KernelId::QwConv,
-            &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta],
-            &[cd as u32, kern as u32],
+            &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta, &store.ck_conv[lin]],
+            &[cd as u32, kern as u32, self.ckrows as u32],
             (cgroups, t as u32),
         );
         g.dispatch(
@@ -238,8 +263,8 @@ impl QwenOps for QwenGpu {
         let tiled = (c.v_order == VOrder::Tiled) as u32;
         g.dispatch(
             KernelId::QwRecurrence,
-            &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta],
-            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32],
+            &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
+            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32],
             (nv as u32, runs),
         );
         let core = g.tensor(t, nv * dv);

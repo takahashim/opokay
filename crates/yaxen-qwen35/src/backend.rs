@@ -19,7 +19,13 @@ pub struct Pass {
     pub meta: PassMeta,
     /// The DeltaNet state slot of each row's sequence.
     pub slot: Vec<u32>,
+    /// Keep the DeltaNet state after each of the first [`MAX_CHECKPOINTS`] rows (a pass of
+    /// one sequence that verifies drafts), for [`QwenOps::restore_checkpoint`].
+    pub ckpt: bool,
 }
+
+/// Rows of a pass whose state can be restored: a verification of up to this many drafts.
+pub const MAX_CHECKPOINTS: usize = 3;
 
 impl Pass {
     pub fn rows(&self) -> usize {
@@ -82,6 +88,9 @@ pub trait QwenOps {
     /// Copies the DeltaNet state of slot `src` to `dst` (a snapshot, or a sequence resumed
     /// from one).
     fn copy_slot(&mut self, store: &mut Self::Store, src: u32, dst: u32);
+    /// Sets the DeltaNet state of `slot` to the one after row `row` of the last pass with
+    /// `Pass::ckpt` (which ran that slot's sequence alone).
+    fn restore_checkpoint(&mut self, store: &mut Self::Store, slot: u32, row: usize);
     /// Copies KV page `src` of every layer to `dst` (copy on write).
     fn copy_kv_page(&mut self, store: &mut Self::Store, src: u32, dst: u32);
 

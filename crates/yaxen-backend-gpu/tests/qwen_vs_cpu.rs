@@ -238,3 +238,38 @@ fn resumed_from_a_snapshot_matches_fresh() {
         assert!(e < tol, "{name}: {e:.2e}");
     }
 }
+
+/// After a verification of 4 tokens rolled back to its first 2, the sequence goes on as if
+/// only those 2 had been fed, on the GPU and on the CPU.
+#[test]
+#[ignore]
+fn rollback_matches_feeding_the_kept_tokens() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let ids = prompt(60);
+    let (drafts, next) = ([11u32, 22, 33, 44], [55u32]);
+    fn run<B: QwenOps>(m: &mut Model<B>, ids: &[u32], drafts: &[u32], next: &[u32]) -> (Vec<f32>, Vec<f32>) {
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, ids, false, false).unwrap();
+        m.verify(&mut st, drafts).unwrap();
+        m.rollback(&mut st, drafts.len(), 2);
+        let after = m.forward(&mut st, next, false, false).unwrap().logits;
+        m.free_state(st);
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, ids, false, false).unwrap();
+        m.forward(&mut st, &drafts[..2], false, false).unwrap();
+        let want = m.forward(&mut st, next, false, false).unwrap().logits;
+        m.free_state(st);
+        (after, want)
+    }
+    for (name, (after, want)) in
+        [("gpu", run(&mut g, &ids, &drafts, &next)), ("cpu", run(&mut c, &ids, &drafts, &next))]
+    {
+        let e = rel(&after, &want);
+        eprintln!("{name}: rolled back vs fed {e:.2e}");
+        assert!(e < tol, "{name}: {e:.2e}");
+    }
+}

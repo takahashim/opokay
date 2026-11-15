@@ -485,4 +485,21 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
 - 実装: `Model::load_mtp` (safetensors の `mtp.*`、`fc` は列で 2 つに分けて `fc_e · e + fc_h · h`)、`Model::forward_hidden`
   (最終 norm 後の隠れ状態を返す)、`Model::mtp` (位置 p+1 のページを `KvCache::reserve_ahead` で先に確保)。MTP の KV は
   ストアの full attention 層の後ろに 1 層足す。MTP の attention は位置 0 のキーを飛ばす (`gated_attention` の `first_key`)。
+- **投機** (`Model::prefill_mtp`、`Model::spec_round`): MTP で `k` 個 (最大 `MAX_CHECKPOINTS` = 3) を下書きし (2 つ目からは
+  MTP 自身の隠れ状態で続ける)、直前に選んだトークンと合わせて 1 パスで検証 (`Model::verify`)。採用されなかった行は
+  `Model::rollback` で戻す: 検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`。GPU は conv と再帰のカーネルが
+  控えのバッファに書く)、受理した行の後の状態をスロットに写し、KV は `truncate`。次のラウンドの MTP の入力は検証で得た
+  本物の隠れ状態。受理は `Sampler::sample_draft` (下書きをその確率で残し、外れたら残りから引く。greedy では一致するか)。
+  テスト: 検証 4 トークンを 2 トークンに戻した後の logits が、その 2 トークンだけを流したものと GPU・CPU ともビット単位で同じ
+  (`rollback_matches_feeding_the_kept_tokens`)。
+- **9B の速さ** (`examples/qwen_spec.rs`、greedy、thinking なし、200 トークンまで。出力はすべて普通の greedy と同じ):
+
+| プロンプト | 普通 | 下書き 1 | 下書き 2 | 下書き 3 |
+|---|---|---|---|---|
+| 東京の特徴を三つ | 13.9 tok/s | 19.2 (受理 72%) | 20.3 (59%) | 18.7 (43%) |
+| フィボナッチの Python 関数 | 13.7 | 21.5 (93%) | 26.0 (90%) | 27.9 (81%) |
+| 日本の四季 | 13.8 | 18.3 (66%) | 20.1 (58%) | 18.8 (44%) |
+| TCP と UDP | 13.7 | 20.4 (84%) | 22.0 (68%) | 22.4 (59%) |
+
+  日本語で 1.46 倍、英語 1.6 倍、コード 2.0 倍。下書き 2 が全体に良い。
 

@@ -56,6 +56,8 @@ pub struct Store {
     kv_pages: usize,
     /// `[slot][DeltaNet layer]`
     slots: Vec<Vec<LinState>>,
+    /// `[row][DeltaNet layer]`: the states after the rows of the last pass with `Pass::ckpt`.
+    ckpt: Vec<Vec<LinState>>,
 }
 
 impl Store {
@@ -128,6 +130,7 @@ impl QwenOps for Cpu {
             v: vec![Vec::new(); full],
             kv_pages,
             slots: (0..slots).map(|_| slot()).collect(),
+            ckpt: (0..crate::backend::MAX_CHECKPOINTS).map(|_| slot()).collect(),
         })
     }
 
@@ -142,6 +145,14 @@ impl QwenOps for Cpu {
         let from: Vec<(Vec<f32>, Vec<f32>)> =
             store.slots[src as usize].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
         for (l, (conv, rec)) in store.slots[dst as usize].iter_mut().zip(from) {
+            l.conv = conv;
+            l.rec = rec;
+        }
+    }
+
+    fn restore_checkpoint(&mut self, store: &mut Store, slot: u32, row: usize) {
+        let from: Vec<(Vec<f32>, Vec<f32>)> = store.ckpt[row].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
+        for (l, (conv, rec)) in store.slots[slot as usize].iter_mut().zip(from) {
             l.conv = conv;
             l.rec = rec;
         }
@@ -224,13 +235,19 @@ impl QwenOps for Cpu {
         let c = &store.cfg;
         let (nv, dv) = (c.lin_v_heads, c.lin_v_dim);
         let mut core = vec![0f32; qkv.rows * nv * dv];
-        for (r0, n) in self.pass.runs() {
+        let runs = self.pass.runs();
+        assert!(!self.pass.ckpt || runs.len() == 1, "checkpoints are of a pass of one sequence");
+        for (r0, n) in runs {
             let st = &mut store.slots[self.pass.slot[r0] as usize][lin];
             fn rows(t: &Tensor, r0: usize, n: usize) -> &[f32] {
                 &t.data[r0 * t.cols..(r0 + n) * t.cols]
             }
             let out = &mut core[r0 * nv * dv..(r0 + n) * nv * dv];
-            linear_run(c, st, rows(qkv, r0, n), rows(z, r0, n), rows(ba, r0, n), n, w, out);
+            let keep = if self.pass.ckpt { n.min(crate::backend::MAX_CHECKPOINTS) } else { 0 };
+            let saved = linear_run(c, st, rows(qkv, r0, n), rows(z, r0, n), rows(ba, r0, n), n, w, out, keep);
+            for (row, s) in saved.into_iter().enumerate() {
+                store.ckpt[row][lin] = s;
+            }
         }
         tensor(qkv.rows, nv * dv, core)
     }
@@ -334,7 +351,8 @@ fn ensure_len(buf: &mut Vec<f32>, need: usize, cap: usize) {
 }
 
 /// Gated DeltaNet over `t` consecutive tokens of one sequence, writing the gated RMSNorm's
-/// output to `core` (`[t, v_heads * v_dim]`).
+/// output to `core` (`[t, v_heads * v_dim]`). Returns the states after each of the first
+/// `keep` rows.
 #[allow(clippy::too_many_arguments)]
 fn linear_run(
     c: &Config,
@@ -345,7 +363,8 @@ fn linear_run(
     t: usize,
     w: &DeltaNetWeights<Weight>,
     core: &mut [f32],
-) {
+    keep: usize,
+) -> Vec<LinState> {
     let (nv, dk, dv, kern, cd) = (c.lin_v_heads, c.lin_k_dim, c.lin_v_dim, c.conv_kernel, c.conv_dim());
     let key_dim = c.lin_k_heads * dk;
     let (conv_w, a_neg, dt_bias, norm) = (w.conv.vec(), w.a_neg.vec(), w.dt_bias.vec(), w.norm.vec());
@@ -363,25 +382,34 @@ fn linear_run(
             }
             let w = &conv_w[ch * kern..(ch + 1) * kern];
             let out = (0..t).map(|ti| silu((0..kern).map(|j| w[j] * ext[ti + j]).sum::<f32>())).collect();
-            (out, ext[t..].to_vec())
+            (out, ext)
         })
         .collect();
+    // (the window after row i is ext[i + 1..i + 1 + hist])
+    let mut saved: Vec<LinState> =
+        (0..keep).map(|_| LinState { conv: vec![0.0; cd * hist], rec: Vec::new() }).collect();
+    for (ch, (_, ext)) in per_channel.iter().enumerate() {
+        for (i, s) in saved.iter_mut().enumerate() {
+            s.conv[ch * hist..(ch + 1) * hist].copy_from_slice(&ext[i + 1..i + 1 + hist]);
+        }
+    }
     let mut conv_out = vec![0f32; t * cd];
-    for (ch, (out, new_hist)) in per_channel.iter().enumerate() {
+    for (ch, (out, ext)) in per_channel.iter().enumerate() {
         for ti in 0..t {
             conv_out[ti * cd + ch] = out[ti];
         }
-        conv_state[ch * hist..(ch + 1) * hist].copy_from_slice(new_hist);
+        conv_state[ch * hist..(ch + 1) * hist].copy_from_slice(&ext[t..]);
     }
 
     // The delta rule, one value head at a time (their states are independent):
     //   S = S * exp(g);  delta = (v - S^T k) * beta;  S += k delta^T;  o = S^T q
     let scale = 1.0 / (dk as f32).sqrt();
-    let per_head: Vec<Vec<f32>> = st
+    let per_head: Vec<(Vec<f32>, Vec<Vec<f32>>)> = st
         .rec
         .par_chunks_mut(dk * dv)
         .enumerate()
         .map(|(h, s)| {
+            let mut kept = Vec::with_capacity(keep);
             let kh = c.key_head(h);
             let (mut q, mut k) = (vec![0f32; dk], vec![0f32; dk]);
             let (mut kv_mem, mut delta) = (vec![0f32; dv], vec![0f32; dv]);
@@ -414,16 +442,22 @@ fn linear_run(
                         o[j] += *sv * qi;
                     }
                 }
+                if ti < keep {
+                    kept.push(s.to_vec());
+                }
             }
-            out
+            (out, kept)
         })
         .collect();
+    for (i, s) in saved.iter_mut().enumerate() {
+        s.rec = per_head.iter().flat_map(|(_, kept)| kept[i].iter().copied()).collect();
+    }
 
     // Gated RMSNorm per value head: norm(o) * w * silu(z).
     let eps = c.rms_norm_eps;
     let val_dim = nv * dv;
     for ti in 0..t {
-        for (h, out) in per_head.iter().enumerate() {
+        for (h, (out, _)) in per_head.iter().enumerate() {
             let o = &out[ti * dv..(ti + 1) * dv];
             let r = 1.0 / (o.iter().map(|v| v * v).sum::<f32>() / dv as f32 + eps).sqrt();
             let at = ti * val_dim + h * dv;
@@ -432,4 +466,5 @@ fn linear_run(
             }
         }
     }
+    saved
 }

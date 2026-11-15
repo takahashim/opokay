@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use yaxen_model::{KvCache, PAGE, SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{DeltaNetWeights, Pass, QwenOps};
+use crate::backend::{DeltaNetWeights, MAX_CHECKPOINTS, Pass, QwenOps};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 
@@ -115,6 +115,8 @@ pub struct Model<B: QwenOps> {
     mtp: Option<Mtp<B::Weight>>,
     /// The KV layer of the MTP head (after those of the full-attention layers).
     mtp_full: usize,
+    /// The next pass keeps the DeltaNet state after each row (`Model::verify`).
+    ckpt_next: bool,
     clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
@@ -142,6 +144,26 @@ pub struct Forward {
 /// What a pass returns: the logits of the rows asked for, with `trace` every layer's input
 /// (and the final norm's output), and with `keep_h` the final-normed hidden states.
 type PassOut<T> = (Vec<f32>, Vec<Vec<f32>>, Option<T>);
+
+/// Picks the token of a verified position: `(logits, draft)` to `(token, it is the draft)`.
+pub type Choose<'a> = dyn FnMut(&[f32], Option<u32>) -> (u32, bool) + 'a;
+
+/// What a speculative round continues from: hidden states of the main model (final-normed)
+/// at positions `first_pos - 1..`, each paired with the token after it (`next`, whose last one
+/// is chosen but not yet fed).
+pub struct Pending<T> {
+    pub h: T,
+    pub next: Vec<u32>,
+    pub first_pos: usize,
+}
+
+impl<T> Pending<T> {
+    /// The pending pairs of a prompt with `next`, the token chosen after it.
+    pub fn then(mut self, next: u32) -> Self {
+        self.next.push(next);
+        self
+    }
+}
 
 /// Tensors by name, with the naming of either checkpoint format.
 struct Source {
@@ -300,6 +322,7 @@ impl<B: QwenOps> Model<B> {
             max_snapshots: opts.snapshots,
             mtp: None,
             mtp_full: 0,
+            ckpt_next: false,
             clock: 0,
             weight_bytes: weight_bytes.get(),
         })
@@ -397,7 +420,7 @@ impl<B: QwenOps> Model<B> {
     /// The MTP head over `next.len()` rows: row `i` pairs row `i` of `h` (final-normed hidden
     /// states) with token `next[i]`, at position `first_pos + i` of `st`'s sequence (which
     /// may lie ahead of it). Returns the logits of the last row (the draft of the token after
-    /// it) and the head's hidden states (the input of a chained draft).
+    /// it) and the head's hidden state of that row (the input of a chained draft).
     pub fn mtp(&mut self, st: &State, h: &B::Tensor, next: &[u32], first_pos: usize) -> Result<(Vec<f32>, B::Tensor)> {
         let n = next.len();
         ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
@@ -415,7 +438,7 @@ impl<B: QwenOps> Model<B> {
         let pos: Vec<u32> = (first_pos..end).map(|p| p as u32).collect();
         let kv_slot = pos.iter().map(|&p| yaxen_model::kv::slot(&pages, p as usize) as u32).collect();
         let meta = yaxen_model::PassMeta { ids: next.to_vec(), pos, kv_slot, pt_off: vec![0; n], pages };
-        b.begin_pass(&Pass { meta, slot: vec![st.slot; n] });
+        b.begin_pass(&Pass { meta, slot: vec![st.slot; n], ckpt: false });
         let m = self.mtp.as_ref().context("no MTP head loaded")?;
         let eps = self.cfg.rms_norm_eps;
         let e = b.embed(&self.embed);
@@ -432,9 +455,105 @@ impl<B: QwenOps> Model<B> {
         let act = b.matmul_glu(&n2, &m.gate_up);
         let d = b.matmul(&act, &m.down);
         let hm = b.add_rmsnorm(&mut y, &d, &m.norm, eps);
-        let last = b.select_rows(&hm, &[n - 1]);
+        let last = if n == 1 { hm } else { b.select_rows(&hm, &[n - 1]) };
         let logits = b.matmul(&last, &self.lm_head);
-        Ok((b.to_host(&logits), hm))
+        Ok((b.to_host(&logits), last))
+    }
+
+    /// Feeds `ids` (one pass of at most `MAX_CHECKPOINTS + 1` tokens), keeping the DeltaNet
+    /// state after each row: the verification of drafts. Returns every row's logits and
+    /// final-normed hidden state; [`Model::rollback`] then keeps the accepted ones.
+    pub fn verify(&mut self, st: &mut State, ids: &[u32]) -> Result<(Vec<f32>, B::Tensor)> {
+        ensure!(!ids.is_empty() && ids.len() <= MAX_CHECKPOINTS + 1, "verify 1..={} tokens", MAX_CHECKPOINTS + 1);
+        let rows: Vec<usize> = (0..ids.len()).collect();
+        self.ckpt_next = true;
+        let r = self.pass(&mut [(st, ids)], &rows, false, true);
+        self.ckpt_next = false;
+        let (logits, _, h) = r?;
+        Ok((logits, h.expect("kept")))
+    }
+
+    /// Keeps the first `keep` of the `n` tokens of the last [`Model::verify`] of `st`: the
+    /// sequence and its state return to what they were after them.
+    pub fn rollback(&mut self, st: &mut State, n: usize, keep: usize) {
+        assert!((1..=n).contains(&keep), "keep 1..=n tokens");
+        if keep == n {
+            return;
+        }
+        self.backend.restore_checkpoint(&mut self.store, st.slot, keep - 1);
+        st.pos -= n - keep;
+        self.kv.truncate(st.seq, st.pos);
+    }
+
+    /// Feeds a prompt (in passes of `chunk`) with the MTP head over it, and returns the
+    /// logits of its last token and what a first [`Model::spec_round`] continues from once
+    /// the next token is chosen ([`Pending::then`]).
+    pub fn prefill_mtp(&mut self, st: &mut State, ids: &[u32]) -> Result<(Vec<f32>, Pending<B::Tensor>)> {
+        ensure!(!ids.is_empty(), "a forward pass needs tokens");
+        let mut start = 0;
+        loop {
+            let end = (start + self.chunk).min(ids.len());
+            let p0 = st.pos;
+            let last = end == ids.len();
+            let row = [end - start - 1];
+            let (logits, h) = self.forward_hidden(st, &ids[start..end], if last { &row } else { &[] })?;
+            if last {
+                return Ok((logits, Pending { h, next: ids[start + 1..end].to_vec(), first_pos: p0 + 1 }));
+            }
+            // (each row pairs with the token after it, the last with the next piece's first)
+            self.mtp(st, &h, &ids[start + 1..=end], p0 + 1)?;
+            start = end;
+        }
+    }
+
+    /// One round of speculative decoding with the MTP head: drafts `k` tokens (at most
+    /// `MAX_CHECKPOINTS`), verifies them with the token chosen last in one pass, and keeps
+    /// those `choose` accepts. `choose(logits, draft)` returns the token for a position and
+    /// whether it is the draft (see `Sampler::sample_draft`); with `draft` `None` (after every
+    /// draft was accepted) it just picks one. Returns the new tokens (the accepted drafts and
+    /// one more), which `pend` (updated) has as the next round's input.
+    pub fn spec_round(
+        &mut self,
+        st: &mut State,
+        pend: &mut Pending<B::Tensor>,
+        k: usize,
+        choose: &mut Choose<'_>,
+    ) -> Result<Vec<u32>> {
+        let k = k.clamp(1, MAX_CHECKPOINTS);
+        let vocab = self.cfg.vocab_size;
+        let z = *pend.next.last().context("nothing to continue from")?;
+        // Drafts: the head over the pending pairs, then on its own hidden state.
+        let (mut logits, mut hm) = self.mtp(st, &pend.h, &pend.next, pend.first_pos)?;
+        let mut drafts = Vec::with_capacity(k);
+        let mut pos = pend.first_pos + pend.next.len();
+        loop {
+            let d = crate::argmax(&logits);
+            drafts.push(d);
+            if drafts.len() == k {
+                break;
+            }
+            (logits, hm) = self.mtp(st, &hm, &[d], pos)?;
+            pos += 1;
+        }
+        let z_pos = st.pos;
+        let mut ids = vec![z];
+        ids.extend(&drafts);
+        let (logits, h) = self.verify(st, &ids)?;
+        let mut out = Vec::with_capacity(k + 1);
+        for i in 0..=k {
+            let (tok, kept) = choose(&logits[i * vocab..(i + 1) * vocab], drafts.get(i).copied());
+            out.push(tok);
+            if i == k || !kept {
+                break;
+            }
+        }
+        let keep = out.len();
+        self.rollback(st, k + 1, keep);
+        let rows: Vec<usize> = (0..keep).collect();
+        pend.h = if keep == k + 1 { h } else { self.backend.select_rows(&h, &rows) };
+        pend.next = out.clone();
+        pend.first_pos = z_pos + 1;
+        Ok(out)
     }
 
     /// A new, empty sequence.
@@ -620,7 +739,7 @@ impl<B: QwenOps> Model<B> {
         for c in copies {
             b.copy_kv_page(&mut self.store, c.src, c.dst);
         }
-        b.begin_pass(&Pass { meta: rows.meta, slot });
+        b.begin_pass(&Pass { meta: rows.meta, slot, ckpt: self.ckpt_next });
 
         let mut x = b.embed(&self.embed);
         let mut hidden = Vec::new();
