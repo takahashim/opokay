@@ -12,6 +12,13 @@ Inc. They are outputs ("生成物") under the
   logits and greedy outputs of pfnet/plamo-3-translate-0.8b, -2b and -8b on a few prompts,
   made by `golden/gen_logits.py`.
 
+## Outputs of Qwen models
+
+- `golden/logits_qwen35_0_8b.jsonl`: logits, per-layer hidden-state statistics and greedy outputs of
+  Qwen/Qwen3.5-0.8B (Apache-2.0, architecture `qwen35`) on four prompts, made in float32 on CPU by
+  `golden/gen_logits_qwen35.py` with transformers 5.23 and torch 2.15. `flash-linear-attention` was not
+  installed, so the Gated DeltaNet layers ran transformers' PyTorch reference.
+
 **Notice:** a model trained using these outputs is subject to the PLaMo Community License
 (section 5).
 
