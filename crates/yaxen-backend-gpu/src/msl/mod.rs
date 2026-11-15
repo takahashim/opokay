@@ -15,7 +15,7 @@ mod small;
 
 pub(crate) use gemm::{Gemm, gemm_reads};
 pub(crate) use gemv2::{Gemv2, gemv2_reads};
-pub(crate) use small::{add_norm as add_norm_source, qk_rope as qk_rope_source, rmsnorm as rmsnorm_source};
+pub(crate) use small::{add_norm as add_norm_source, rmsnorm as rmsnorm_source};
 
 /// The marker line of an MSL source and its workgroup size.
 pub(crate) fn header(workgroup_size: u32) -> String {

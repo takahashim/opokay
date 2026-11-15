@@ -1,11 +1,8 @@
-//! Attention over the paged KV cache, and the RoPE tables it reads.
+//! Attention over the paged KV cache.
 
-use yaxen_model::{Config, LayerMeta};
-
-use crate::dev::Buf;
 use crate::kernels::KernelId;
-use crate::plan::{self, AttentionCase, AttentionPlan};
-use crate::{Gpu, HEAD_DIM, Kv, MetaBuf, Tensor, Weight};
+use crate::plan::{AttentionCase, AttentionPlan};
+use crate::{Gpu, HEAD_DIM, Kv, MetaBuf, Tensor};
 
 /// The rows and heads of an attention.
 #[derive(Clone, Copy)]
@@ -16,44 +13,33 @@ struct Heads {
 }
 
 impl Gpu {
-    pub(crate) fn attention(
+    /// Causal GQA attention of the pass's rows over layer `layer` of the KV arena: `q` is
+    /// `[rows, hq * HEAD_DIM]`, normalised and rotated, and the rows' own keys and values
+    /// are already in the arena. A query at `p` sees keys in `(p - window, p]`.
+    // (P1: qwen35's attention writes K/V and calls this.)
+    #[allow(dead_code)]
+    pub(crate) fn attend(
         &mut self,
-        qkv: &Tensor,
-        q_norm: &Weight,
-        k_norm: &Weight,
-        kv: &mut Kv,
-        cfg: &Config,
-        layer: &LayerMeta,
+        q: &Tensor,
+        kv: &Kv,
+        layer: usize,
+        hq: usize,
+        hkv: usize,
+        window: Option<usize>,
     ) -> Tensor {
-        let (Weight::Vector(qn), Weight::Vector(kn)) = (q_norm, k_norm) else { panic!("q/k norm") };
-        let (hq, hkv) = (cfg.num_attention_heads, cfg.num_key_value_heads);
-        let t = qkv.rows;
+        let t = q.rows;
         assert_eq!(t, self.pass.rows, "attention rows differ from the pass");
-        let (kc, vc) = (kv.k[layer.index].clone(), kv.v[layer.index].clone());
-        let rope = if layer.full_attn { kv.rope_full.clone() } else { kv.rope_sliding.clone() };
-        // (cos and sin, HEAD_DIM / 2 f32 each per position)
-        let rope_bytes = (self.pass.max_pos as u64 + 1) * (HEAD_DIM as u64 / 2) * 4 * 2;
-        assert!(rope_bytes <= rope.size(), "position beyond the rope table");
-        let (rows, pages) = (self.meta_buf(MetaBuf::Rows), self.meta_buf(MetaBuf::Pages));
-        let q = self.tensor(t, hq * HEAD_DIM);
-        // (the fourth immediate: the rope table's half length, which only the MSL kernel reads)
-        self.dispatch(
-            KernelId::QkRope { msl: plan::msl_small(&self.caps, &self.tuning) },
-            &[q.buf(), &kc, &vc, qkv.buf(), qn, kn, &rope, &rows],
-            &[hq as u32, hkv as u32, cfg.rms_norm_eps.to_bits(), (rope.size() / 8) as u32],
-            ((hq + hkv) as u32, t as u32),
+        assert_eq!(
+            (q.cols, kv.kv_dim),
+            (hq * HEAD_DIM, hkv * HEAD_DIM),
+            "the attention kernels are written for head_dim {HEAD_DIM}"
         );
+        let (kc, vc) = (kv.k[layer].clone(), kv.v[layer].clone());
+        let (rows, pages) = (self.meta_buf(MetaBuf::Rows), self.meta_buf(MetaBuf::Pages));
         let o = self.tensor(t, hq * HEAD_DIM);
-        let scale = 1.0 / (cfg.head_dim as f32).sqrt();
-        let window = layer.window.unwrap_or(0) as u32;
-        let case = AttentionCase {
-            rows: t,
-            hq,
-            hkv,
-            window: layer.window,
-            max_pos: self.pass.max_pos,
-            tiles: self.pass.tiles,
-        };
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let win = window.unwrap_or(0) as u32;
+        let case = AttentionCase { rows: t, hq, hkv, window, max_pos: self.pass.max_pos, tiles: self.pass.tiles };
         let heads = Heads { t, hq, hkv };
         match case.plan(&self.caps, &self.tuning) {
             AttentionPlan::Split { g, hg, ch, nch } => {
@@ -61,7 +47,7 @@ impl Gpu {
                 self.dispatch(
                     KernelId::AttnSplit { g, ch, hg },
                     &[part.buf(), ml.buf(), q.buf(), &kc, &vc, &rows, &pages],
-                    &[hq as u32, hkv as u32, window, scale.to_bits(), nch as u32],
+                    &[hq as u32, hkv as u32, win, scale.to_bits(), nch as u32],
                     ((hkv * (g / hg) * nch) as u32, t as u32),
                 );
                 self.combine(heads, &o, &part, &ml, nch);
@@ -74,7 +60,7 @@ impl Gpu {
                 self.dispatch(
                     KernelId::AttnTile,
                     &[o.buf(), part.buf(), ml.buf(), q.buf(), &kc, &vc, &rows, &pages, &tiles],
-                    &[hq as u32, hkv as u32, window, scale.to_bits(), nch as u32, ch as u32],
+                    &[hq as u32, hkv as u32, win, scale.to_bits(), nch as u32, ch as u32],
                     ((self.pass.tiles * nch) as u32, hq as u32),
                 );
                 if nch > 1 {
@@ -85,7 +71,7 @@ impl Gpu {
                 self.dispatch(
                     KernelId::Attention,
                     &[o.buf(), q.buf(), &kc, &vc, &rows, &pages],
-                    &[hq as u32, hkv as u32, window, scale.to_bits()],
+                    &[hq as u32, hkv as u32, win, scale.to_bits()],
                     (hq as u32, t as u32),
                 );
             }
@@ -107,15 +93,5 @@ impl Gpu {
             &[h.hq as u32, h.hkv as u32, nch as u32],
             (h.hq as u32, h.t as u32),
         );
-    }
-
-    pub(crate) fn rope_table(&mut self, meta: &LayerMeta, max_len: usize, d: usize) -> Buf {
-        let half = d / 2;
-        let mut tab = vec![0f32; 2 * max_len * half];
-        let (cos, sin) = tab.split_at_mut(max_len * half);
-        for pos in 0..max_len {
-            meta.rope.cos_sin(pos, &mut cos[pos * half..(pos + 1) * half], &mut sin[pos * half..(pos + 1) * half]);
-        }
-        self.rec.dev.upload("rope", bytemuck::cast_slice(&tab))
     }
 }

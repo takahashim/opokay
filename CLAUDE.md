@@ -15,10 +15,10 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 ## 現状 (2026-11-15 時点)
 
 - 済: フォーク、llama.cpp の基準取り、`crates/yaxen-qwen35` (f32 の CPU 参照、HF と一致)、
-  Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)。
+  Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)、PLaMo の経路の削除 (§8.10)。
 - 次: §8 の P1 (`QwenOps` トレイト、GPU の新規カーネル、0.8B/4B を GPU で CPU 参照と一致させる)。
   DeltaNet の逐次再帰は測って足りると確かめた (§8.1 の 2、`examples/deltanet_recurrence.rs`)。
-- 決定 (§8.9): PLaMo の経路は保守しない (テストが壊れても直さない、邪魔なら消す)。投機的デコードでは seed の
+- 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 
 ## コマンド
@@ -27,6 +27,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer
+cargo test --release -p yaxen-backend-gpu -- --ignored     # GPU のカーネル単体テスト (実機、約 15 秒)
+cargo check --target wasm32-unknown-unknown -p yaxen-backend-gpu   # WebGPU の経路が壊れていないか
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets  # CI と同じ
 cargo fmt --all
 cargo run --release -p yaxen-qwen35 --example chat -- MODEL [PROMPT]   # CPU で会話 (小さいモデル)

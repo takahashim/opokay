@@ -84,7 +84,7 @@ pub(crate) fn gemm_int_tiles(t: usize) -> Vec<(usize, usize, usize)> {
     tiles
 }
 
-/// Whether `rmsnorm`, `add_norm` and `qk_rope` run their MSL kernels.
+/// Whether `rmsnorm` and `add_norm` run their MSL kernels.
 pub(crate) fn msl_small(caps: &DeviceCaps, tuning: &Tuning) -> bool {
     tuning.apple.msl_small && caps.msl
 }

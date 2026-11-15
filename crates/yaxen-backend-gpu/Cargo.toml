@@ -38,7 +38,6 @@ test-hooks = []
 
 [dev-dependencies]
 yaxen-backend-gpu = { path = ".", features = ["test-hooks"] }
-yaxen-backend-cpu = { path = "../yaxen-backend-cpu" }
 serde_json.workspace = true
 # Parses the WebGPU (wasm) variant of the kernels without a browser.
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }

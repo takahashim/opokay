@@ -339,28 +339,6 @@ fn argmax_handles_a_whole_pass() {
     assert_eq!(gpu.debug_argmax(&x, 2), [0, 0]);
 }
 
-/// A model whose layers are all full attention (or all sliding) gets a KV cache too.
-#[test]
-#[ignore]
-fn kv_cache_for_a_single_kind_of_layer() {
-    use yaxen_model::{Backend, Config, LayerMeta, Rope};
-    let mut gpu = GpuBackend::new().unwrap();
-    let cfg: Config = serde_json::from_str(
-        r#"{"hidden_size": 256, "num_hidden_layers": 2, "num_attention_heads": 2,
-            "num_key_value_heads": 1, "head_dim": 128, "intermediate_size": 256,
-            "vocab_size": 300, "rms_norm_eps": 1e-6, "window_size": 64,
-            "sliding_window_pattern": 1, "rope_theta": 10000.0, "rope_local_theta": 10000.0}"#,
-    )
-    .unwrap();
-    let rope = Rope { inv_freq: vec![0.5; 64], concentration: 1.0 };
-    for full in [true, false] {
-        let metas: Vec<LayerMeta> = (0..2)
-            .map(|index| LayerMeta { index, full_attn: full, window: (!full).then_some(64), rope: rope.clone() })
-            .collect();
-        assert!(gpu.new_kv(&cfg, &metas, 2, 512).is_ok(), "full_attn = {full}");
-    }
-}
-
 /// A buffer the device cannot create is an error, not a panic in wgpu's handler.
 #[test]
 #[ignore]

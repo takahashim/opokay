@@ -1,14 +1,14 @@
-//! The model's operations on the GPU (the `Backend` trait forwards here).
+//! The model's operations on the GPU (`GpuBackend`'s methods forward here).
 
 mod attention;
 mod matmul;
 
-use anyhow::{Context, Result};
-use yaxen_model::{Config, LayerMeta, PAGE, PassMeta};
+use anyhow::Result;
+use yaxen_model::{PAGE, PassMeta};
 
 use crate::commands::grid;
 use crate::kernels::{AddNormKind, KernelId};
-use crate::{Buf, Format, Gpu, HEAD_DIM, Kv, MetaBuf, Tensor, Weight, plan};
+use crate::{Buf, Format, Gpu, Kv, MetaBuf, Tensor, Weight, plan};
 
 /// Workgroups per row in the first argmax stage (stage 2 is one 64-wide workgroup).
 pub(crate) const ARGMAX_SLICES: usize = 64;
@@ -26,43 +26,13 @@ impl Gpu {
         format!("{}: {}", self.caps.api, self.caps.name)
     }
 
-    /// Pre-creates pooled buffers for the tensors of a `rows`-row pass (see the trait).
-    pub(crate) fn reserve_activations(&mut self, cfg: &Config, rows: usize) {
-        let (h, inter) = (cfg.hidden_size, cfg.intermediate_size);
-        let qkv = cfg.q_dim() + 2 * cfg.kv_dim();
-        let padded = rows.div_ceil(64) * 64;
-        // (elements, simultaneously live tensors) of one forward pass.
-        let shapes =
-            [(rows * h, 4), (rows * qkv, 1), (rows * cfg.q_dim(), 2), (padded * 2 * inter, 1), (rows * inter, 1)];
-        let tensors: Vec<Tensor> =
-            shapes.iter().flat_map(|&(n, count)| (0..count).map(move |_| n)).map(|n| self.tensor(1, n)).collect();
-        drop(tensors); // back to the pool
-    }
-
-    pub(crate) fn new_kv(&mut self, cfg: &Config, metas: &[LayerMeta], pages: usize, max_pos: usize) -> Result<Kv> {
-        anyhow::ensure!(
-            cfg.head_dim == HEAD_DIM,
-            "head_dim is {}; the attention kernels are written for {HEAD_DIM}",
-            cfg.head_dim
-        );
-        let kv_dim = cfg.kv_dim();
+    pub(crate) fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize) -> Result<Kv> {
         let size = (pages * PAGE * kv_dim * 4) as u64;
         anyhow::ensure!(size <= self.rec.dev.max_binding(), "KV arena too large per layer");
-        let k = metas.iter().map(|_| self.rec.dev.storage("k", size)).collect();
-        let v = metas.iter().map(|_| self.rec.dev.storage("v", size)).collect();
-        // A model may have only one kind of layer: the other table is then unused.
-        let any = metas.first().context("a model without layers")?;
-        let sliding = metas.iter().find(|m| !m.full_attn).unwrap_or(any);
-        let full = metas.iter().find(|m| m.full_attn).unwrap_or(any);
+        let k = (0..layers).map(|_| self.rec.dev.storage("k", size)).collect();
+        let v = (0..layers).map(|_| self.rec.dev.storage("v", size)).collect();
         let scratch = self.rec.dev.storage("kv-page-scratch", (PAGE * kv_dim * 4) as u64);
-        Ok(Kv {
-            k,
-            v,
-            kv_dim,
-            scratch,
-            rope_sliding: self.rope_table(sliding, max_pos, cfg.head_dim),
-            rope_full: self.rope_table(full, max_pos, cfg.head_dim),
-        })
+        Ok(Kv { k, v, kv_dim, scratch })
     }
 
     pub(crate) fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {
@@ -132,7 +102,7 @@ impl Gpu {
         y
     }
 
-    #[allow(clippy::too_many_arguments)] // (the `Backend` trait's signature)
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_norm(
         &mut self,
         x: &mut Tensor,

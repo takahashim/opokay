@@ -1,12 +1,11 @@
-//! `rmsnorm`, `add_norm` and `qk_rope` in MSL.
+//! `rmsnorm` and `add_norm` in MSL.
 
 use super::{PRELUDE, header};
 
 /// The small per-row kernels in MSL, after llama.cpp's `kernel_rms_norm` (MIT, the ggml
 /// authors): float4 loads, sums by `simd_sum` and a fixed-order pass over the simdgroups'
 /// partials, two threadgroup barriers per sum instead of the WGSL kernels' tree. Same
-/// bindings and immediates as `RMSNORM`, `ADD_NORM` and `QK_ROPE` (whose fourth immediate,
-/// unused there, gives the rope table's length here: MSL has no `arrayLength`).
+/// bindings and immediates as `RMSNORM` and `ADD_NORM`.
 fn kernel(body: &str, size: u32) -> String {
     let mut s = header(size);
     s.push_str(PRELUDE);
@@ -23,11 +22,6 @@ pub(crate) fn rmsnorm() -> String {
 /// `add_norm` in MSL.
 pub(crate) fn add_norm() -> String {
     kernel(ADD_NORM, 256)
-}
-
-/// `qk_rope` in MSL.
-pub(crate) fn qk_rope() -> String {
-    kernel(QK_ROPE, 128)
 }
 
 const SUM: &str = "
@@ -116,53 +110,5 @@ kernel void k0(constant PA& p [[buffer(0)]],
         if (i < c4) { h4[i] = (p.o2 + b4[i]) * (xv[e] * r2); }
     }
     for (uint i = li + 1024u; i < c4; i += 256u) { h4[i] = (p.o2 + b4[i]) * (x4[i] * r2); }
-}
-";
-
-const QK_ROPE: &str = "
-struct PR { uint hq; uint hkv; float eps; uint ntab; };
-// Per-head RMSNorm (offset 1) and half-split RoPE of q and k, q to `qo`, k and v to the
-// row's KV slot; one threadgroup per (head, row), a lane per dimension.
-kernel void k0(constant PR& p [[buffer(0)]],
-               device float* qo [[buffer(1)]],
-               device float* kc [[buffer(2)]],
-               device float* vc [[buffer(3)]],
-               device const float* qkv [[buffer(4)]],
-               device const float* qn [[buffer(5)]],
-               device const float* kn [[buffer(6)]],
-               device const float* cs [[buffer(7)]],
-               device const uint4* rmeta [[buffer(8)]],
-               uint3 wg [[threadgroup_position_in_grid]],
-               uint li [[thread_index_in_threadgroup]],
-               uint sg [[simdgroup_index_in_threadgroup]],
-               uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float red[32];
-    threadgroup float nv[128];
-    const uint h = wg.x;
-    const uint t = wg.y;
-    const uint qd = p.hq * 128u;
-    const uint kvd = p.hkv * 128u;
-    const uint row = t * (qd + 2u * kvd);
-    const bool is_q = h < p.hq;
-    const uint src = is_q ? row + h * 128u : row + qd + (h - p.hq) * 128u;
-    const float val = qkv[src + li];
-    const float r = 1.0f / sqrt(tg_sum(val * val, red, sg, lane, 4u) / 128.0f + p.eps);
-    const float g = is_q ? qn[li] : kn[li];
-    nv[li] = (1.0f + g) * (val * r);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint4 m = rmeta[t];
-    const uint pos = m.x;
-    const uint j = li % 64u;
-    const float c = cs[pos * 64u + j];
-    const float s = cs[p.ntab + pos * 64u + j];
-    const float o = li < 64u ? nv[li] * c - nv[li + 64u] * s : nv[li] * c + nv[li - 64u] * s;
-    if (is_q) {
-        qo[t * qd + h * 128u + li] = o;
-    } else {
-        const uint kh = h - p.hq;
-        const uint at = m.y * kvd + kh * 128u + li;
-        kc[at] = o;
-        vc[at] = qkv[row + qd + kvd + kh * 128u + li];
-    }
 }
 ";

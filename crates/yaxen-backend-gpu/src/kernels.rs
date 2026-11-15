@@ -85,9 +85,6 @@ pub(crate) enum KernelId {
         msl: bool,
     },
     AddNorm(AddNormKind),
-    QkRope {
-        msl: bool,
-    },
     /// The per-row attention.
     Attention,
     /// The split attention for `g` query heads per KV head, `hg` of them per workgroup and
@@ -136,7 +133,6 @@ impl KernelId {
             AddNorm(AddNormKind::Plain) => "add_norm".into(),
             AddNorm(AddNormKind::Subgroup) => "add_norm_sg".into(),
             AddNorm(AddNormKind::Msl) => "add_norm_msl".into(),
-            QkRope { msl } => if msl { "qk_rope_msl" } else { "qk_rope" }.into(),
             Attention => "attention".into(),
             AttnSplit { g, ch, hg } => format!("attn_split{g}_{ch}_{hg}"),
             AttnCombine => "attn_combine".into(),
@@ -164,7 +160,6 @@ impl KernelId {
             GemvInt { inline: true, .. } => &[false, true, true, true],
             RmsNorm { .. } | Embed | AttnCombine => &[false, true, true],
             AddNorm(_) => &[false, false, true, true, true],
-            QkRope { .. } => &[false, false, false, true, true, true, true, true],
             Attention => &[false, true, true, true, true, true],
             AttnSplit { .. } => &[false, false, true, true, true, true, true],
             AttnTile => &[false, false, false, true, true, true, true, true, true],
@@ -220,8 +215,6 @@ impl KernelId {
             AddNorm(AddNormKind::Plain) => ADD_NORM.into(),
             AddNorm(AddNormKind::Subgroup) => ADD_NORM_SG.into(),
             AddNorm(AddNormKind::Msl) => msl::add_norm_source(),
-            QkRope { msl: false } => QK_ROPE.into(),
-            QkRope { msl: true } => msl::qk_rope_source(),
             Attention => ATTENTION.into(),
             AttnSplit { g, ch, hg } => ATTN_SPLIT
                 .replace("{GF}", &g.to_string())
@@ -294,7 +287,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     if sg {
         out.push(AddNorm(AddNormKind::Subgroup));
     }
-    out.extend([Argmax1, Argmax2, QkRope { msl: false }, Attention, Embed, EmbedQ4k]);
+    out.extend([Argmax1, Argmax2, Attention, Embed, EmbedQ4k]);
     // (the split attention reduces with subgroup shuffles; without them the per-row
     // kernel takes every pass)
     if sg {
@@ -315,7 +308,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     }
     // (the MSL ones beside them, chosen at dispatch: `plan::msl_small`)
     if caps.msl {
-        out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl), QkRope { msl: true }]);
+        out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
     }
     out.extend([Swiglu, Add]);
     out

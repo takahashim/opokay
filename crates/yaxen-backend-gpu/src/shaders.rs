@@ -285,64 +285,6 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// Per-head RMSNorm (offset 1) + half-split RoPE for q and k heads; writes q to `qo`
 /// and k/v to each row's KV slot. One workgroup per (head, row), 128 lanes = head_dim.
 /// `meta[row] = (position, kv slot, page-table offset, 0)`.
-pub const QK_ROPE: &str = r#"
-struct P { hq: u32, hkv: u32, eps: f32, _a: u32 }
-var<immediate> p: P;
-@group(0) @binding(0) var<storage, read_write> qo: array<f32>;
-@group(0) @binding(1) var<storage, read_write> kc: array<f32>;
-@group(0) @binding(2) var<storage, read_write> vc: array<f32>;
-@group(0) @binding(3) var<storage, read> qkv: array<f32>;
-@group(0) @binding(4) var<storage, read> qn: array<f32>;
-@group(0) @binding(5) var<storage, read> kn: array<f32>;
-@group(0) @binding(6) var<storage, read> cs: array<f32>; // [pos][64] cos, then [pos][64] sin
-@group(0) @binding(7) var<storage, read> rmeta: array<vec4<u32>>;
-var<workgroup> red: array<f32, 128>;
-var<workgroup> v: array<f32, 128>;
-
-@compute @workgroup_size(128)
-fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let h = wg.x;
-    let t = wg.y;
-    let qd = p.hq * 128u;
-    let kvd = p.hkv * 128u;
-    let row = t * (qd + 2u * kvd);
-    let is_q = h < p.hq;
-    var src = row + qd + (h - p.hq) * 128u;
-    if (is_q) { src = row + h * 128u; }
-    let val = qkv[src + li];
-    red[li] = val * val;
-    workgroupBarrier();
-    for (var st = 64u; st > 0u; st >>= 1u) {
-        if (li < st) { red[li] += red[li + st]; }
-        workgroupBarrier();
-    }
-    let r = 1.0 / sqrt(red[0] / 128.0 + p.eps);
-    var g = 0.0;
-    if (is_q) { g = qn[li]; } else { g = kn[li]; }
-    v[li] = (1.0 + g) * (val * r);
-    workgroupBarrier();
-    let m = rmeta[t];
-    let pos = m.x;
-    let ntab = arrayLength(&cs) / 2u;
-    let j = li % 64u;
-    let c = cs[pos * 64u + j];
-    let s = cs[ntab + pos * 64u + j];
-    var o = 0.0;
-    if (li < 64u) { o = v[li] * c - v[li + 64u] * s; } else { o = v[li] * c + v[li - 64u] * s; }
-    if (is_q) {
-        qo[t * qd + h * 128u + li] = o;
-    } else {
-        let kh = h - p.hq;
-        let at = m.y * kvd + kh * 128u + li;
-        kc[at] = o;
-        vc[at] = qkv[row + qd + kvd + kh * 128u + li];
-    }
-}
-"#;
-
-/// Causal (optionally sliding-window) attention with online softmax over each row's own
-/// sequence: key `j` of a row lives in slot `pages[pt + j / 128] * 128 + j % 128`.
-/// One workgroup per (query head, row); 128 lanes = head_dim, 128 keys per step.
 pub const ATTENTION: &str = r#"
 struct P { hq: u32, hkv: u32, window: u32, scale: f32 }
 var<immediate> p: P;

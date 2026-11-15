@@ -1265,18 +1265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yaxen-backend-cpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "rayon",
- "serde_json",
- "yaxen-model",
- "yaxen-tokenizer",
-]
-
-[[package]]
 name = "yaxen-backend-gpu"
 version = "0.1.0"
 dependencies = [
@@ -1293,7 +1281,6 @@ dependencies = [
  "tracing",
  "web-time",
  "wgpu",
- "yaxen-backend-cpu",
  "yaxen-backend-gpu",
  "yaxen-model",
 ]
@@ -1307,9 +1294,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "safetensors",
- "serde",
  "serde_json",
- "web-time",
 ]
 
 [[package]]
@@ -1322,15 +1307,6 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "yaxen-model",
-]
-
-[[package]]
-name = "yaxen-tokenizer"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

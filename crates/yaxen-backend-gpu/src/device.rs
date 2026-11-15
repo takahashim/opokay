@@ -170,7 +170,7 @@ pub struct Tuning {
 /// takes MSL (`DeviceCaps::msl`) and the switch is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppleTuning {
-    /// `rmsnorm`, `add_norm` and `qk_rope` in MSL (`msl::small`).
+    /// `rmsnorm` and `add_norm` in MSL (`msl::small`).
     pub msl_small: bool,
     /// Passes of up to 16 rows on `msl::gemv2` (for the formats it reads), in place of
     /// `gemv_f32`.

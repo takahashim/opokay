@@ -2,11 +2,11 @@
 //! them, and what loading them left behind ([`LoadReport`]).
 
 use anyhow::Result;
-use yaxen_model::{Quant, TensorRef, Weights};
+use yaxen_model::{Quant, TensorRef};
 
 use crate::dev::Buf;
 use crate::steps::Layout;
-use crate::{Gpu, GpuBackend, gemm_int, gemv_int};
+use crate::{Gpu, gemm_int, gemv_int};
 
 /// How a weight matrix is stored on the GPU (and which kernels read it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,9 +165,8 @@ pub(crate) fn ggml_largest_buffer(dtype: yaxen_model::ggml::GgmlType, n: usize, 
     })
 }
 
-/// How a matrix is stored, decided from the tensor and the requested `quant` alone, so
-/// that loading it ([`Gpu::load_weight`]) and sizing it before the device is open
-/// ([`GpuBackend::largest_weight_bytes`]) cannot disagree.
+/// How a matrix is stored, decided from the tensor and the requested `quant` alone (so
+/// that it can be sized before the device is open, as WebGPU needs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatrixPlan {
     /// The file's GGUF blocks in their GPU layout (`load_ggml`).
@@ -221,29 +220,6 @@ fn bf16_of(t: &TensorRef) -> std::borrow::Cow<'_, [u16]> {
 /// values, not bf16-rounded), so the CLI and the browser translate alike.
 fn embedding_stays_q4k(t: &TensorRef) -> bool {
     t.dtype == yaxen_model::ggml::GgmlType::Q4K && t.shape.len() == 2 && t.shape[1].is_multiple_of(256)
-}
-
-impl GpuBackend {
-    /// The largest buffer one of the weights of `w` takes on the device with
-    /// `Quant::Auto`, before any device is open (WebGPU asks for its limits up front):
-    /// each matrix's largest buffer, vectors in f32, and the embedding table as
-    /// [`Gpu::load_embedding`] stores it.
-    pub fn largest_weight_bytes(w: &Weights) -> u64 {
-        w.names()
-            .filter_map(|name| w.get(name).ok().map(|t| (name, t)))
-            .map(|(name, t)| {
-                let bytes = if name == yaxen_model::EMBED_TOKENS {
-                    if embedding_stays_q4k(t) { t.bytes().len() } else { t.numel() * 2 }
-                } else if let &[n, k] = &t.shape[..] {
-                    MatrixPlan::of(t, Quant::Auto).largest_buffer(t.dtype, n, k)
-                } else {
-                    t.numel() * 4
-                };
-                bytes as u64
-            })
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 impl Gpu {

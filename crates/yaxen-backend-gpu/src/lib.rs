@@ -47,11 +47,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-#[cfg(target_arch = "wasm32")]
-use yaxen_model::AsyncReadback;
-#[cfg(not(target_arch = "wasm32"))]
-use yaxen_model::SyncReadback;
-use yaxen_model::{Backend, Config, LayerMeta, PassMeta, Quant, TensorRef};
+use yaxen_model::{PassMeta, Quant, TensorRef};
 
 use commands::Recorder;
 pub use dev::Buf;
@@ -68,7 +64,7 @@ use weights::LoadReport;
 pub(crate) use weights::SCALE_PAD;
 pub use weights::{Format, Matrix, Weight};
 
-/// The head size the attention kernels are written for (PLaMo 3's).
+/// The head size the attention kernels are written for (PLaMo 3's; qwen35 needs 256).
 pub(crate) const HEAD_DIM: usize = 128;
 
 type Pool = Arc<Mutex<HashMap<u64, Vec<Buf>>>>;
@@ -103,9 +99,6 @@ pub struct Kv {
     /// One page of scratch: wgpu (native too, not only WebGPU) rejects a copy within one
     /// buffer, so pages move through it. (Metal could copy directly; one path is simpler.)
     scratch: Buf,
-    /// cos/sin tables `[2][max_pos][head_dim/2]` for sliding and full-attention layers.
-    rope_sliding: Buf,
-    rope_full: Buf,
 }
 
 /// The GPU context: the device and what is recorded on it, the kernels, the buffer pool
@@ -348,18 +341,20 @@ impl GpuBackend {
     }
 }
 
-impl Backend for GpuBackend {
-    type Tensor = Tensor;
-    type Weight = Weight;
-    type Kv = Kv;
-
-    fn name(&self) -> String {
+/// The model's operations. Tensors are row-major `[rows, cols]` f32 activations. A
+/// forward pass starts with [`GpuBackend::begin_pass`], whose row metadata `embed` and
+/// the attention then use. Every op is recorded, not run: reading back submits.
+impl GpuBackend {
+    /// The API and the device.
+    pub fn name(&self) -> String {
         self.g().name()
     }
-    fn weight_bytes(&self) -> usize {
+    /// Bytes of weights loaded through this handle.
+    pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
-    fn load_weight(&mut self, t: &TensorRef, quant: Quant) -> Result<Weight> {
+    /// Uploads a tensor: matrices (2-D) in the format `quant` gives, vectors in f32.
+    pub fn load_weight(&mut self, t: &TensorRef, quant: Quant) -> Result<Weight> {
         let w = self.load(|g| g.load_checked("loading a weight", |g| g.load_weight(t, quant)));
         if let Ok(Weight::Matrix(m)) = &w {
             let shape = Shape { fmt: m.fmt, n: m.n, k: m.k };
@@ -369,49 +364,45 @@ impl Backend for GpuBackend {
         }
         w
     }
-    fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
+    /// Uploads the embedding table (rows are looked up by token id).
+    pub fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
         self.load(|g| g.load_checked("loading the embedding table", |g| g.load_embedding(t)))
     }
-    fn reserve_activations(&mut self, cfg: &Config, rows: usize) {
-        self.g().reserve_activations(cfg, rows)
+    /// The KV arena: `layers` layers of `pages` pages, `kv_dim` floats per slot.
+    pub fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize) -> Result<Kv> {
+        self.g().checked("allocating the KV cache", |g| g.new_kv(layers, kv_dim, pages))
     }
-    fn new_kv(&mut self, cfg: &Config, metas: &[LayerMeta], pages: usize, max_pos: usize) -> Result<Kv> {
-        self.g().checked("allocating the KV cache", |g| g.new_kv(cfg, metas, pages, max_pos))
-    }
-    fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {
+    /// Copies page `src` of every layer to page `dst` (copy on write of a shared page).
+    pub fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {
         self.g().copy_page(kv, src, dst)
     }
-    fn begin_pass(&mut self, pass: &PassMeta) {
+    pub fn begin_pass(&mut self, pass: &PassMeta) {
         self.g().begin_pass(pass)
     }
-    fn embed(&mut self, table: &Weight) -> Tensor {
+    /// The embedding rows of the pass's token ids.
+    pub fn embed(&mut self, table: &Weight) -> Tensor {
         self.g().embed(table)
     }
-    fn rmsnorm(&mut self, x: &Tensor, w: &Weight, offset: f32, eps: f32) -> Tensor {
+    /// `x / sqrt(mean(x²) + eps) * (offset + w)` per row.
+    pub fn rmsnorm(&mut self, x: &Tensor, w: &Weight, offset: f32, eps: f32) -> Tensor {
         self.g().rmsnorm(x, w, offset, eps)
     }
-    fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+    /// `x · wᵀ`.
+    pub fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let gemv = self.gemv;
         self.g().matmul(x, w, gemv)
     }
-    fn attention(
-        &mut self,
-        qkv: &Tensor,
-        q_norm: &Weight,
-        k_norm: &Weight,
-        kv: &mut Kv,
-        cfg: &Config,
-        layer: &LayerMeta,
-    ) -> Tensor {
-        self.g().attention(qkv, q_norm, k_norm, kv, cfg, layer)
-    }
-    fn swiglu(&mut self, x: &Tensor) -> Tensor {
+    /// `silu(gate) * up` of rows `[gate | up]`.
+    pub fn swiglu(&mut self, x: &Tensor) -> Tensor {
         self.g().swiglu(x)
     }
-    fn add_assign(&mut self, a: &mut Tensor, b: &Tensor) {
+    /// `a += b`.
+    pub fn add_assign(&mut self, a: &mut Tensor, b: &Tensor) {
         self.g().add_assign(a, b)
     }
-    fn add_norm(
+    /// `x += rmsnorm(delta, post_w)`, then returns `rmsnorm(x, pre_w)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_norm(
         &mut self,
         x: &mut Tensor,
         delta: &Tensor,
@@ -423,11 +414,13 @@ impl Backend for GpuBackend {
     ) -> Tensor {
         self.g().add_norm(x, delta, post_w, post_offset, pre_w, pre_offset, eps)
     }
-    fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+    /// `swiglu(x · wᵀ)` for a matrix of rows `[gate | up]`, in one kernel where it can.
+    pub fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let gemv = self.gemv;
         self.g().matmul_glu(x, w, gemv)
     }
-    fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
+    /// The given rows of `x`.
+    pub fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.g().select_rows(x, rows)
     }
 }
@@ -437,9 +430,10 @@ impl Backend for GpuBackend {
 /// purpose: wasm is single-threaded, and the recorded pass and its read-back must not
 /// interleave with another's.
 #[cfg(target_arch = "wasm32")]
-impl AsyncReadback for GpuBackend {
+impl GpuBackend {
+    /// The greedy token of each row.
     #[allow(clippy::await_holding_lock)]
-    async fn argmax_rows_async(&mut self, logits: &Tensor) -> Result<Vec<u32>> {
+    pub async fn argmax_rows_async(&mut self, logits: &Tensor) -> Result<Vec<u32>> {
         let gpu = self.gpu.clone();
         let mut g = gpu.lock().unwrap();
         let mut out = Vec::with_capacity(logits.rows);
@@ -460,13 +454,20 @@ impl AsyncReadback for GpuBackend {
     }
 }
 
-/// Native only: the browser reads back asynchronously (`AsyncReadback`).
+/// Native only: the browser reads back asynchronously (`argmax_rows_async`).
 #[cfg(not(target_arch = "wasm32"))]
-impl SyncReadback for GpuBackend {
-    fn argmax_rows(&mut self, logits: &Tensor) -> Vec<u32> {
+impl GpuBackend {
+    /// The greedy token of each row.
+    pub fn argmax_rows(&mut self, logits: &Tensor) -> Vec<u32> {
         self.g().argmax_rows(logits)
     }
-    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
+    /// The greedy token of the last row.
+    pub fn argmax(&mut self, logits: &Tensor) -> u32 {
+        *self.argmax_rows(logits).last().expect("logits without rows")
+    }
+    /// Submits what is recorded and reads `x` back.
+    #[allow(clippy::wrong_self_convention)]
+    pub fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
         self.g().to_host(x)
     }
 }

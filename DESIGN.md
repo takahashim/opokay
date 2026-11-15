@@ -169,9 +169,9 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 
 ### 8.1 要点
 
-1. **トレイトは PLaMo 用と分ける。** `yaxen_model::Backend` は PLaMo 3 の層 (qkv 融合、サンドイッチ norm、SWA) の形をしている。
-   これを両対応に作り直すのはやめ、`yaxen-qwen35` に qwen35 用のトレイト `QwenOps` を新しく定義して、
-   `yaxen-backend-gpu` がそれも実装する。行列積、RMSNorm、埋め込み、argmax などのカーネルと `Gpu` の中身は共有する。
+1. **トレイトは qwen35 用に新しく作る。** yaxus の `yaxen_model::Backend` は PLaMo 3 の層 (qkv 融合、サンドイッチ norm、SWA)
+   の形をしていた。PLaMo の経路は消した (§8.10) ので、`yaxen-qwen35` に qwen35 用のトレイト `QwenOps` を定義し、
+   `yaxen-backend-gpu` がそれを実装する。行列積、RMSNorm、埋め込み、argmax などのカーネルは `GpuBackend` の固有メソッドとして残っている。
 2. **DeltaNet のプリフィルは逐次の再帰カーネルで足りる (実測、2026-11-15)。** chunked 版 (WY 表現) は作らない。
    `crates/yaxen-backend-gpu/examples/deltanet_recurrence.rs` で、27B の形 (V 48 / K 16) の再帰だけを測った
    (V ヘッドごとに 1 ワークグループ、256 スレッド、状態はレジスタ)。CPU の式との相対誤差は 5e-7。
@@ -199,11 +199,11 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 ### 8.2 クレートとトレイト
 
 ```
-yaxen-model        GGUF・safetensors・量子化・KV のページ管理 (共有)。PLaMo の Model/Engine/Backend
+yaxen-model        GGUF・safetensors・量子化・KV のページ管理
 yaxen-qwen35       Config、CPU 参照、トークナイザ、テンプレート、サンプラー
                    + QwenOps トレイト、Model<B: QwenOps> (CPU 参照とは別の、バックエンド汎用の forward)
                    + 状態スロット、スケジューラ
-yaxen-backend-gpu  Backend (PLaMo) と QwenOps の両方を実装。yaxen-qwen35 に依存する
+yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを使う QwenOps の実装。yaxen-qwen35 に依存する
 ```
 
 `QwenOps` の演算 (行優先 `[rows, cols]` の f32 活性、1 パスは複数系列の行を含んでよい):
@@ -294,3 +294,20 @@ yaxen-backend-gpu  Backend (PLaMo) と QwenOps の両方を実装。yaxen-qwen35
 - **投機的デコードでは、seed による再現性は要らない。** 温度つきのサンプリングで投機をするとき、同じ seed でも
   出力が投機なしと変わってよい (受理の規則は speculative sampling で確率的に正しくする)。
 - **用途は汎用チャット。** サーバ API の形は指定なし。
+
+### 8.10 PLaMo の経路を消した (2026-11-15)
+
+§8.9 の決定を受けて、P1 の前に消した。git の履歴と yaxus には残っている。
+
+- 消したもの: `yaxen-tokenizer` (PLaMo のトークナイザ)、`yaxen-backend-cpu` (PLaMo の CPU バックエンド)、`yaxen-model` の
+  `Config`、`Model`、`Engine` (スケジューラ、ヒント、応答キャッシュ)、`Backend`/`SyncReadback`/`AsyncReadback`、GGUF の
+  PLaMo 用の読み替え (`Gguf::config`、`vocab`、`weights`)、PLaMo の golden とその生成スクリプト、GPU の `vs_cpu` テスト
+  (PLaMo のモデルで GPU と CPU を比べていた)。
+- GPU 側: `Backend` の実装は `GpuBackend` の固有メソッドになった。attention は前処理 (`qk_rope`: 融合 qkv の分割、q/k の
+  norm、全次元の RoPE、K/V の書き込み) と sliding/full の RoPE 表を消し、ページ式 KV を読む核 (`Gpu::attend`、per-row・split・
+  tile のカーネル) だけを残した。qwen35 の前処理 (q とゲートの分離、部分 RoPE、head_dim 256) は P1 で作る。
+  `new_kv` は `(層数, kv_dim, ページ数)` を取る。`reserve_activations` は PLaMo の形だったので消した。
+- 残したもの: `yaxen-model` の GGUF・safetensors・量子化・`KvCache` (`append` と `PassRows` は qwen35 のスケジューラ用に公開した)、
+  GPU のカーネル単体テスト (`tests/kernels.rs`、ホスト側の参照と比べる)。Metal と WebGPU (wasm) の経路は PLaMo に依存しないので残した
+  (wasm32 のビルドは通る)。
+

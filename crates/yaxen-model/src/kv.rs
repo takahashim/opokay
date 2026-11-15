@@ -118,7 +118,7 @@ pub struct KvCache {
 }
 
 /// The rows of a pass: its metadata, and the row of each item's last token.
-pub(crate) struct PassRows {
+pub struct PassRows {
     pub meta: PassMeta,
     pub last: Vec<usize>,
 }
@@ -327,7 +327,7 @@ impl KvCache {
 
     /// Appends `items[i] = (seq, tokens)` to their sequences, making room for them, and
     /// returns the rows of the pass that computes them.
-    pub(crate) fn append(&mut self, items: &[(SeqId, &[u32])], copies: &mut Vec<PageCopy>) -> Result<PassRows> {
+    pub fn append(&mut self, items: &[(SeqId, &[u32])], copies: &mut Vec<PageCopy>) -> Result<PassRows> {
         for (id, t) in items {
             self.reserve(*id, t.len(), copies)?;
         }
