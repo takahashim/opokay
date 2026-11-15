@@ -120,6 +120,9 @@ pub struct Model<B: QwenOps> {
     clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
+    /// Bytes of the output matrix and of the MTP head's matrices (for `draft_cost`).
+    lm_head_bytes: usize,
+    mtp_bytes: usize,
 }
 
 /// A sequence: its KV pages and its DeltaNet state slot. Give it back with
@@ -225,11 +228,9 @@ impl<B: QwenOps> Model<B> {
         let embed_t = s.get(&format!("{hf}embed_tokens.weight"), "token_embd.weight")?;
         ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
         let embed = b.load_embedding(embed_t)?;
-        let lm_head = if cfg.tie_embeddings {
-            mat(&mut b, embed_t)?
-        } else {
-            mat(&mut b, s.get("lm_head.weight", "output.weight")?)?
-        };
+        let head_t = if cfg.tie_embeddings { embed_t } else { s.get("lm_head.weight", "output.weight")? };
+        let lm_head_bytes = head_t.bytes().len();
+        let lm_head = mat(&mut b, head_t)?;
         let final_norm = b.load_vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
         let mut layers = Vec::new();
         for (i, kind) in cfg.layers.iter().enumerate() {
@@ -325,6 +326,8 @@ impl<B: QwenOps> Model<B> {
             ckpt_next: false,
             clock: 0,
             weight_bytes: weight_bytes.get(),
+            lm_head_bytes,
+            mtp_bytes: 0,
         })
     }
 
@@ -399,10 +402,19 @@ impl<B: QwenOps> Model<B> {
             norm: vector(b, "mtp.norm.weight")?,
         };
         self.mtp = Some(mtp);
+        self.mtp_bytes =
+            w.names().filter_map(|n| w.get(n).ok()).filter(|t| t.shape.len() == 2).map(|t| t.bytes().len()).sum();
         self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let slots = self.free_slots.len();
         self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;
         Ok(())
+    }
+
+    /// What one more draft costs, as a share of a decode step (estimated: decoding reads the
+    /// weights, so it goes by their bytes): the MTP head reads its matrices and the output
+    /// matrix, and the verification has one more row (about 4% of a step, measured on the 9B).
+    pub fn draft_cost(&self) -> f64 {
+        (self.mtp_bytes + self.lm_head_bytes) as f64 / self.weight_bytes.max(1) as f64 + 0.04
     }
 
     /// Whether the MTP head is loaded.

@@ -61,9 +61,13 @@ pub struct LoadArgs {
     /// speculative decoding.
     #[arg(long)]
     pub mtp: Option<std::path::PathBuf>,
-    /// Tokens the MTP head drafts per step (0: no speculation).
-    #[arg(long, default_value_t = 2)]
+    /// The most tokens the MTP head drafts per step (0: no speculation; at most 3). How many
+    /// is chosen each step from how often drafts were kept.
+    #[arg(long, default_value_t = 3)]
     pub drafts: usize,
+    /// Always draft `--drafts` tokens.
+    #[arg(long)]
+    pub fixed_drafts: bool,
 }
 
 fn main() -> anyhow::Result<()> {

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 
 use anyhow::Result;
 
-use crate::backend::QwenOps;
+use crate::backend::{MAX_CHECKPOINTS, QwenOps};
 use crate::model::{Model, Pending, State};
 use crate::sampler::{Sampler, SamplerConfig};
 
@@ -75,6 +75,17 @@ struct Active<T> {
     /// What a speculative round continues from (`None` once the sequence has been decoded
     /// with others, without the head).
     pend: Option<Pending<T>>,
+    /// The drafts kept and tried, decayed by round (an estimate of a draft's chance).
+    kept: f64,
+    tried: f64,
+}
+
+/// The number of drafts in `1..=max` that gives the most tokens per unit of time when each
+/// draft is kept with chance `a` (until the first one that is not) and costs `cost` of a
+/// step: `(1 + a + ... + a^k) / (1 + cost * k)`.
+pub fn best_drafts(a: f64, cost: f64, max: usize) -> usize {
+    let rate = |k: usize| (0..=k).map(|i| a.powi(i as i32)).sum::<f64>() / (1.0 + cost * k as f64);
+    (1..=max.max(1)).max_by(|&x, &y| rate(x).total_cmp(&rate(y))).unwrap_or(1)
 }
 
 pub struct Engine<B: QwenOps> {
@@ -86,9 +97,12 @@ pub struct Engine<B: QwenOps> {
     active: Vec<Active<B::Tensor>>,
     /// The most sequences generating at once.
     pub max_active: usize,
-    /// Tokens the MTP head drafts per round (0: no speculation). Used when the model has the
-    /// head.
+    /// The most tokens the MTP head drafts per round (0: no speculation). Used when the model
+    /// has the head.
     pub drafts: usize,
+    /// Choose the drafts of each round by the sequence's recent acceptance ([`best_drafts`]);
+    /// otherwise always `drafts`.
+    pub adaptive: bool,
 }
 
 impl<B: QwenOps> Engine<B> {
@@ -99,7 +113,8 @@ impl<B: QwenOps> Engine<B> {
             prefill: None,
             active: Vec::new(),
             max_active: max_active.max(1),
-            drafts: 2,
+            drafts: 3,
+            adaptive: true,
         }
     }
 
@@ -210,6 +225,9 @@ impl<B: QwenOps> Engine<B> {
             out: Vec::new(),
             next: 0,
             pend: None,
+            // (a prior of 0.7 over a few drafts)
+            kept: 2.1,
+            tried: 3.0,
         };
         if let Some(finish) = Self::take(&mut a, &logits) {
             self.finish(a, finish, true)?;
@@ -257,7 +275,9 @@ impl<B: QwenOps> Engine<B> {
     fn spec_decode(&mut self) -> Result<()> {
         let mut a = self.active.pop().expect("one sequence");
         let mut pend = a.pend.take().expect("a pending round");
-        let k = self.drafts.min(a.req.max_new.saturating_sub(a.out.len())).max(1);
+        let max = self.drafts.min(MAX_CHECKPOINTS);
+        let k = if self.adaptive { best_drafts(a.kept / a.tried, self.model.draft_cost(), max) } else { max };
+        let k = k.min(a.req.max_new.saturating_sub(a.out.len())).max(1);
         let new = {
             let (sampler, mut seen) = (&mut a.sampler, a.out.clone());
             let mut choose = |l: &[f32], d: Option<u32>| {
@@ -270,6 +290,11 @@ impl<B: QwenOps> Engine<B> {
             };
             self.model.spec_round(&mut a.st, &mut pend, k, &mut choose)?
         };
+        // (drafts kept: all but the last token; tried: up to the first not kept)
+        let kept = new.len() - 1;
+        let decay = 0.9;
+        a.kept = a.kept * decay + kept as f64;
+        a.tried = a.tried * decay + (kept + 1).min(k) as f64;
         for (i, &tok) in new.iter().enumerate() {
             // (only the round's last token is not fed: a stop before it leaves the state past
             // the reply, which is then not kept)
@@ -318,5 +343,20 @@ impl<B: QwenOps> Engine<B> {
         });
         self.model.free_state(a.st);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::best_drafts;
+
+    #[test]
+    fn more_drafts_when_they_are_kept() {
+        // (a draft costing a quarter of a step, as on the 9B)
+        assert_eq!(best_drafts(0.9, 0.24, 3), 3);
+        assert_eq!(best_drafts(0.5, 0.24, 3), 1);
+        assert_eq!(best_drafts(0.9, 0.24, 1), 1);
+        // (cheap drafts, as on the 27B)
+        assert!(best_drafts(0.6, 0.12, 3) > best_drafts(0.6, 0.3, 3));
     }
 }

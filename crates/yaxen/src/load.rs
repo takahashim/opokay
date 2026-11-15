@@ -25,10 +25,15 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
         "[{} loaded in {:.1} s{}]",
         model.backend.name(),
         t.elapsed().as_secs_f64(),
-        if model.has_mtp() { format!(", MTP drafts {}", a.drafts) } else { String::new() }
+        if model.has_mtp() {
+            format!(", MTP drafts up to {}, a draft costs {:.2} of a step", a.drafts, model.draft_cost())
+        } else {
+            String::new()
+        }
     );
     let mut e = Engine::new(model, a.slots);
     e.drafts = a.drafts;
+    e.adaptive = !a.fixed_drafts;
     Ok(e)
 }
 
