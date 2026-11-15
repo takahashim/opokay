@@ -63,6 +63,14 @@ impl TensorRef {
         Some(TensorRef { len: rows * self.dtype.bytes_for(k), shape: vec![rows, k], ..self.clone() })
     }
 
+    /// A tensor of bf16 values held in memory.
+    pub fn from_bf16(shape: Vec<usize>, data: Vec<u16>) -> TensorRef {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let len = bytes.len();
+        TensorRef { backing: Backing::Bytes(Arc::new(bytes)), start: 0, len, shape, dtype: GgmlType::Bf16, minus: 0.0 }
+    }
+
     /// The rows of `parts` in order, as one matrix in their common format (copied into
     /// memory). The parts must be matrices of the same type and width.
     pub fn stack_rows(parts: &[&TensorRef]) -> Result<TensorRef> {
@@ -154,7 +162,21 @@ impl Weights {
         };
         let mut tensors = HashMap::new();
         for path in files {
-            let file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            Self::add_file(&path, &mut tensors)?;
+        }
+        Ok(Weights { tensors })
+    }
+
+    /// The tensors of one safetensors file.
+    pub fn open_file(path: &Path) -> Result<Self> {
+        let mut tensors = HashMap::new();
+        Self::add_file(path, &mut tensors)?;
+        Ok(Weights { tensors })
+    }
+
+    fn add_file(path: &Path, tensors: &mut HashMap<String, TensorRef>) -> Result<()> {
+        {
+            let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
             // SAFETY: the file is treated as read-only; modifying it while mapped is UB
             // like with any mmap-based loader.
             let mmap = Arc::new(unsafe { Mmap::map(&file)? });
@@ -183,7 +205,7 @@ impl Weights {
                 );
             }
         }
-        Ok(Weights { tensors })
+        Ok(())
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {

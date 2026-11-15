@@ -241,6 +241,17 @@ impl KvCache {
         self.seqs.get(&id).map_or(0, |s| s.len)
     }
 
+    /// The pages of a sequence (its page table).
+    pub fn seq_pages(&self, id: SeqId) -> &[u32] {
+        self.seqs.get(&id).map_or(&[], |s| &s.pages)
+    }
+
+    /// Makes positions `[len, len + n)` of `id` writable without consuming them (for a pass
+    /// that writes ahead of the sequence: a speculative draft head).
+    pub fn reserve_ahead(&mut self, id: SeqId, n: usize, copies: &mut Vec<PageCopy>) -> Result<()> {
+        self.reserve(id, n, copies)
+    }
+
     /// The tokens a sequence has consumed.
     pub fn seq_tokens(&self, id: SeqId) -> &[u32] {
         self.seqs.get(&id).map_or(&[], |s| &s.tokens)

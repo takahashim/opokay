@@ -256,6 +256,7 @@ impl QwenOps for QwenGpu {
         &mut self,
         store: &mut QwenStore,
         full: usize,
+        first_key: usize,
         q: &Tensor,
         k: &Tensor,
         v: &Tensor,
@@ -300,7 +301,7 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             KernelId::QwAttention { g: nh / nkv, hd },
             &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf()],
-            &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32],
+            &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32, first_key as u32],
             ((nkv * nsplit) as u32, t as u32),
         );
         if nsplit > 1 {

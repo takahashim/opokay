@@ -37,6 +37,29 @@ enum Mixer<W> {
     },
 }
 
+/// The MTP head (multi-token prediction): one more decoder layer that predicts the token
+/// after next from the main model's last hidden state (after its final norm) and the next
+/// token. The row of the pair `(h_p, x_{p+1})` sits at position `p + 1`.
+struct Mtp<W> {
+    /// `fc` split by columns: the half that takes the token's normalised embedding, and the
+    /// half that takes the normalised hidden state (`fc · [e; h] = fc_e · e + fc_h · h`).
+    fc_e: W,
+    fc_h: W,
+    enorm: W,
+    hnorm: W,
+    in_norm: W,
+    post_norm: W,
+    q: W,
+    k: W,
+    v: W,
+    o: W,
+    q_norm: W,
+    k_norm: W,
+    gate_up: W,
+    down: W,
+    norm: W,
+}
+
 struct Layer<W> {
     in_norm: W,
     post_norm: W,
@@ -89,6 +112,9 @@ pub struct Model<B: QwenOps> {
     free_slots: Vec<u32>,
     snapshots: Vec<Snapshot>,
     max_snapshots: usize,
+    mtp: Option<Mtp<B::Weight>>,
+    /// The KV layer of the MTP head (after those of the full-attention layers).
+    mtp_full: usize,
     clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
@@ -112,6 +138,10 @@ pub struct Forward {
     /// output (`layers + 1` entries, like HF's `hidden_states`).
     pub hidden: Vec<Vec<f32>>,
 }
+
+/// What a pass returns: the logits of the rows asked for, with `trace` every layer's input
+/// (and the final norm's output), and with `keep_h` the final-normed hidden states.
+type PassOut<T> = (Vec<f32>, Vec<Vec<f32>>, Option<T>);
 
 /// Tensors by name, with the naming of either checkpoint format.
 struct Source {
@@ -268,6 +298,8 @@ impl<B: QwenOps> Model<B> {
             free_slots,
             snapshots: Vec::new(),
             max_snapshots: opts.snapshots,
+            mtp: None,
+            mtp_full: 0,
             clock: 0,
             weight_bytes: weight_bytes.get(),
         })
@@ -291,8 +323,118 @@ impl<B: QwenOps> Model<B> {
         self.drop_snapshots();
         let slots = self.free_slots.len();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
-        self.store = self.backend.new_store(&self.cfg, self.kv.total_pages(), slots)?;
+        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;
         Ok(())
+    }
+
+    /// The layers the store keeps state for: the model's, and the MTP head's KV.
+    fn store_cfg(&self) -> Config {
+        let mut cfg = self.cfg.clone();
+        if self.mtp.is_some() {
+            cfg.layers.push(LayerKind::Full);
+        }
+        cfg
+    }
+
+    /// Loads the MTP head from a safetensors file with the checkpoint's `mtp.*` tensors.
+    /// Every sequence and snapshot is dropped (the store gains the head's KV layer).
+    pub fn load_mtp(&mut self, path: &Path) -> Result<()> {
+        self.drop_snapshots();
+        ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
+        let w = Weights::open_file(path)?;
+        let h = self.cfg.hidden_size;
+        let b = &mut self.backend;
+        let get = |n: &str| w.get(n).with_context(|| format!("{}: {n} missing", path.display()));
+        let vector = |b: &mut B, n: &str| b.load_vector(&get(n)?.to_f32_vec());
+        let fc = get("mtp.fc.weight")?;
+        ensure!(fc.shape == [h, 2 * h], "mtp.fc has shape {:?}", fc.shape);
+        let data = fc.to_bf16_vec();
+        let half = |second: bool| {
+            let cols: Vec<u16> =
+                data.chunks(2 * h).flat_map(|row| if second { &row[h..] } else { &row[..h] }).copied().collect();
+            TensorRef::from_bf16(vec![h, h], cols)
+        };
+        let p = "mtp.layers.0.";
+        let mat = |b: &mut B, n: &str| b.load_matrix(get(&format!("{p}{n}"))?);
+        let mtp = Mtp {
+            fc_e: b.load_matrix(&half(false))?,
+            fc_h: b.load_matrix(&half(true))?,
+            q: mat(b, "self_attn.q_proj.weight")?,
+            k: mat(b, "self_attn.k_proj.weight")?,
+            v: mat(b, "self_attn.v_proj.weight")?,
+            o: mat(b, "self_attn.o_proj.weight")?,
+            gate_up: b
+                .load_stacked(&[get(&format!("{p}mlp.gate_proj.weight"))?, get(&format!("{p}mlp.up_proj.weight"))?])?,
+            down: mat(b, "mlp.down_proj.weight")?,
+            enorm: vector(b, "mtp.pre_fc_norm_embedding.weight")?,
+            hnorm: vector(b, "mtp.pre_fc_norm_hidden.weight")?,
+            in_norm: vector(b, &format!("{p}input_layernorm.weight"))?,
+            post_norm: vector(b, &format!("{p}post_attention_layernorm.weight"))?,
+            q_norm: vector(b, &format!("{p}self_attn.q_norm.weight"))?,
+            k_norm: vector(b, &format!("{p}self_attn.k_norm.weight"))?,
+            norm: vector(b, "mtp.norm.weight")?,
+        };
+        self.mtp = Some(mtp);
+        self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
+        let slots = self.free_slots.len();
+        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;
+        Ok(())
+    }
+
+    /// Whether the MTP head is loaded.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Feeds `ids` (one pass: at most `chunk` tokens) and returns the logits of `rows` and the
+    /// final-normed hidden states of every row (the MTP head's input).
+    pub fn forward_hidden(&mut self, st: &mut State, ids: &[u32], rows: &[usize]) -> Result<(Vec<f32>, B::Tensor)> {
+        ensure!(!ids.is_empty() && ids.len() <= self.chunk, "a pass of 1..=chunk tokens");
+        let (logits, _, h) = self.pass(&mut [(st, ids)], rows, false, true)?;
+        Ok((logits, h.expect("kept")))
+    }
+
+    /// The MTP head over `next.len()` rows: row `i` pairs row `i` of `h` (final-normed hidden
+    /// states) with token `next[i]`, at position `first_pos + i` of `st`'s sequence (which
+    /// may lie ahead of it). Returns the logits of the last row (the draft of the token after
+    /// it) and the head's hidden states (the input of a chained draft).
+    pub fn mtp(&mut self, st: &State, h: &B::Tensor, next: &[u32], first_pos: usize) -> Result<(Vec<f32>, B::Tensor)> {
+        let n = next.len();
+        ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
+        let end = first_pos + n;
+        let len = self.kv.seq_len(st.seq);
+        let mut copies = Vec::new();
+        if end > len {
+            self.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
+        }
+        let b = &mut self.backend;
+        for c in copies {
+            b.copy_kv_page(&mut self.store, c.src, c.dst);
+        }
+        let pages = self.kv.seq_pages(st.seq).to_vec();
+        let pos: Vec<u32> = (first_pos..end).map(|p| p as u32).collect();
+        let kv_slot = pos.iter().map(|&p| yaxen_model::kv::slot(&pages, p as usize) as u32).collect();
+        let meta = yaxen_model::PassMeta { ids: next.to_vec(), pos, kv_slot, pt_off: vec![0; n], pages };
+        b.begin_pass(&Pass { meta, slot: vec![st.slot; n] });
+        let m = self.mtp.as_ref().context("no MTP head loaded")?;
+        let eps = self.cfg.rms_norm_eps;
+        let e = b.embed(&self.embed);
+        let en = b.rmsnorm(&e, &m.enorm, eps);
+        let hn = b.rmsnorm(h, &m.hnorm, eps);
+        let mut y = b.matmul(&en, &m.fc_e);
+        let yh = b.matmul(&hn, &m.fc_h);
+        b.add_assign(&mut y, &yh);
+        let n1 = b.rmsnorm(&y, &m.in_norm, eps);
+        let (q, k, v) = (b.matmul(&n1, &m.q), b.matmul(&n1, &m.k), b.matmul(&n1, &m.v));
+        let att = b.gated_attention(&mut self.store, self.mtp_full, 1, &q, &k, &v, &m.q_norm, &m.k_norm);
+        let a = b.matmul(&att, &m.o);
+        let n2 = b.add_rmsnorm(&mut y, &a, &m.post_norm, eps);
+        let act = b.matmul_glu(&n2, &m.gate_up);
+        let d = b.matmul(&act, &m.down);
+        let hm = b.add_rmsnorm(&mut y, &d, &m.norm, eps);
+        let last = b.select_rows(&hm, &[n - 1]);
+        let logits = b.matmul(&last, &self.lm_head);
+        Ok((b.to_host(&logits), hm))
     }
 
     /// A new, empty sequence.
@@ -418,7 +560,7 @@ impl<B: QwenOps> Model<B> {
         let rows: Vec<usize> = if all_logits { (0..t).collect() } else { vec![t - 1] };
         if trace {
             // (the traced activations are of one pass)
-            let (logits, hidden) = self.pass(&mut [(st, ids)], &rows, true)?;
+            let (logits, hidden, _) = self.pass(&mut [(st, ids)], &rows, true, false)?;
             return Ok(Forward { rows: rows.len(), logits, hidden });
         }
         let logits = self.forward_rows(st, ids, &rows)?;
@@ -433,7 +575,7 @@ impl<B: QwenOps> Model<B> {
         for start in (0..ids.len()).step_by(self.chunk.max(1)) {
             let end = (start + self.chunk).min(ids.len());
             let out: Vec<usize> = rows.iter().filter(|&&r| (start..end).contains(&r)).map(|&r| r - start).collect();
-            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, false)?.0);
+            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, false, false)?.0);
         }
         Ok(logits)
     }
@@ -448,7 +590,7 @@ impl<B: QwenOps> Model<B> {
             end += ids.len();
             last.push(end - 1);
         }
-        let (logits, _) = self.pass(items, &last, false)?;
+        let (logits, _, _) = self.pass(items, &last, false, false)?;
         Ok(logits.chunks(self.cfg.vocab_size).map(<[f32]>::to_vec).collect())
     }
 
@@ -459,7 +601,8 @@ impl<B: QwenOps> Model<B> {
         items: &mut [(&mut State, &[u32])],
         out: &[usize],
         trace: bool,
-    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        keep_h: bool,
+    ) -> Result<PassOut<B::Tensor>> {
         let eps = self.cfg.rms_norm_eps;
         let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
         let mut copies = Vec::new();
@@ -496,7 +639,7 @@ impl<B: QwenOps> Model<B> {
                 }
                 Mixer::Full { q, k, v, o, q_norm, k_norm } => {
                     let (q, k, v) = (b.matmul(&n, q), b.matmul(&n, k), b.matmul(&n, v));
-                    let att = b.gated_attention(&mut self.store, full, &q, &k, &v, q_norm, k_norm);
+                    let att = b.gated_attention(&mut self.store, full, 0, &q, &k, &v, q_norm, k_norm);
                     full += 1;
                     b.matmul(&att, o)
                 }
@@ -512,22 +655,37 @@ impl<B: QwenOps> Model<B> {
         for (st, ids) in items.iter_mut() {
             st.pos += ids.len();
         }
-        if out.is_empty() && !trace {
-            return Ok((Vec::new(), hidden));
+        if out.is_empty() && !trace && !keep_h {
+            return Ok((Vec::new(), hidden, None));
         }
         let all: Vec<usize> = (0..t).collect();
-        let xn = if trace {
+        if trace || keep_h {
             let xn = b.rmsnorm(&x, &self.final_norm, eps);
-            hidden.push(b.to_host(&xn));
-            if out == all { xn } else { b.select_rows(&xn, out) }
-        } else if out == all {
+            if trace {
+                hidden.push(b.to_host(&xn));
+            }
+            let logits = match out {
+                [] => Vec::new(),
+                o if o == all => {
+                    let l = b.matmul(&xn, &self.lm_head);
+                    b.to_host(&l)
+                }
+                o => {
+                    let sel = b.select_rows(&xn, o);
+                    let l = b.matmul(&sel, &self.lm_head);
+                    b.to_host(&l)
+                }
+            };
+            return Ok((logits, hidden, keep_h.then_some(xn)));
+        }
+        let xn = if out == all {
             b.rmsnorm(&x, &self.final_norm, eps)
         } else {
             let sel = b.select_rows(&x, out);
             b.rmsnorm(&sel, &self.final_norm, eps)
         };
         let logits = b.matmul(&xn, &self.lm_head);
-        Ok((b.to_host(&logits), hidden))
+        Ok((b.to_host(&logits), hidden, None))
     }
 
     /// Greedy continuation of `ids` by `n` tokens (the prompt in one call, then one token at a

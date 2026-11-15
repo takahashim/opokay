@@ -469,4 +469,20 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
   (DeltaNet の状態を行ごとに控えて戻す、KV は `truncate`)、(3) MTP の KV (位置 p+1 を本体の系列のページで先に確保する)、
   (4) 温度つきのときの受理の規則 (下書きは argmax なので、`p(d)` の確率で受理し、外れたら `d` を除いた分布から引く)。
   まず greedy で受理率を測り、27B では llama.cpp の値と比べる。
+- **9B の MTP の下書きの的中率** (`examples/qwen_mtp.rs`、greedy、thinking なし、各 200 トークンまで。本体は普通にデコードし、
+  毎ステップ MTP で次の次を下書きして、本体が次に選んだトークンと比べる):
+
+| プロンプト | 的中 | 本体 1 ステップ | MTP 1 ステップ |
+|---|---|---|---|
+| 東京の特徴を三つ | 93/122 (76%) | 72.3 ms | 14.4 ms |
+| フィボナッチの Python 関数 | 190/199 (95%) | 72.6 ms | 14.5 ms |
+| 日本の四季 | 124/192 (65%) | 72.5 ms | 14.4 ms |
+| TCP と UDP | 169/199 (85%) | 72.6 ms | 14.5 ms |
+| 合計 | 576/712 (81%) | | |
+
+  MTP の 1 ステップは本体の 20% (見積もりどおり)。下書き 1 つなら 1 ラウンド (2 行の検証 + MTP) で 1.81 トークン、約 1.45 倍
+  (見積もり)。
+- 実装: `Model::load_mtp` (safetensors の `mtp.*`、`fc` は列で 2 つに分けて `fc_e · e + fc_h · h`)、`Model::forward_hidden`
+  (最終 norm 後の隠れ状態を返す)、`Model::mtp` (位置 p+1 のページを `KvCache::reserve_ahead` で先に確保)。MTP の KV は
+  ストアの full attention 層の後ろに 1 層足す。MTP の attention は位置 0 のキーを飛ばす (`gated_attention` の `first_key`)。
 

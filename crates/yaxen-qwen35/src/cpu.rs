@@ -239,6 +239,7 @@ impl QwenOps for Cpu {
         &mut self,
         store: &mut Store,
         full: usize,
+        first_key: usize,
         q_all: &Tensor,
         k_all: &Tensor,
         v_all: &Tensor,
@@ -298,7 +299,7 @@ impl QwenOps for Cpu {
                 let pt = meta.page_table(ti);
                 let len = meta.pos[ti] as usize + 1;
                 let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
-                let mut p: Vec<f32> = (0..len).map(|j| dot(qh, &kc[key(j)..key(j) + hd]) * scale).collect();
+                let mut p: Vec<f32> = (first_key..len).map(|j| dot(qh, &kc[key(j)..key(j) + hd]) * scale).collect();
                 let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0;
                 for v in p.iter_mut() {
@@ -306,7 +307,7 @@ impl QwenOps for Cpu {
                     sum += *v;
                 }
                 let mut o = vec![0f32; hd];
-                for (j, &w) in p.iter().enumerate() {
+                for (j, &w) in (first_key..).zip(&p) {
                     for (ov, &vv) in o.iter_mut().zip(&vc[key(j)..key(j) + hd]) {
                         *ov += w / sum * vv;
                     }

@@ -118,13 +118,15 @@ pub trait QwenOps {
     /// Gated attention layer `full` (counting full-attention layers only) from its
     /// projections: `q` `[rows, heads * 2 * head_dim]` (per head the query, then its gate),
     /// `k` and `v` `[rows, kv_heads * head_dim]`. Normalises and rotates q and k, writes the
-    /// rows' K and V to the arena, attends causally, and returns the gated output
-    /// `[rows, heads * head_dim]`, the input of the output projection.
+    /// rows' K and V to the arena, attends causally to the keys at positions `first_key..`,
+    /// and returns the gated output `[rows, heads * head_dim]`, the input of the output
+    /// projection. (`first_key` is 0 but for the MTP head, which has no key at position 0.)
     #[allow(clippy::too_many_arguments)]
     fn gated_attention(
         &mut self,
         store: &mut Self::Store,
         full: usize,
+        first_key: usize,
         q: &Self::Tensor,
         k: &Self::Tensor,
         v: &Self::Tensor,

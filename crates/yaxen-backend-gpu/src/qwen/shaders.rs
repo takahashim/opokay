@@ -325,7 +325,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// writes its unnormalised output and its (max, sum) per head, and [`ATTN_COMBINE`] merges
 /// them. A decode step has a single row, and without the split only `nkv` workgroups run.
 const ATTENTION: &str = r#"
-struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, _a: u32, _b: u32, _c: u32 }
+struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, first: u32, _b: u32, _c: u32 }
 var<immediate> p: P;
 const G: u32 = {G}u;
 const HD: u32 = {HD}u;
@@ -360,8 +360,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
     if (li < G) { mst[li] = -3.0e38; lst[li] = 0.0; }
     let len = m.x + 1u;
-    let k0 = sp * p.span;
-    let k1 = min(len, k0 + p.span);
+    let k0 = max(sp * p.span, p.first);
+    let k1 = min(len, sp * p.span + p.span);
     let key = li / 8u;
     let sl = li % 8u;
     ACC_DECL
