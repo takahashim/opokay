@@ -362,48 +362,62 @@ impl<B: QwenOps> Model<B> {
         cfg
     }
 
-    /// Loads the MTP head: the checkpoint's `mtp.*` tensors, from its directory or from a
-    /// safetensors file of them alone. Every sequence and snapshot is dropped (the store gains
-    /// the head's KV layer).
+    /// Loads the MTP head: the checkpoint's `mtp.*` tensors (from its directory, or a
+    /// safetensors file of them alone), or the `blk.N.nextn` block of a GGUF file (llama.cpp's
+    /// converter keeps it in the model's file). Every sequence and snapshot is dropped (the
+    /// store gains the head's KV layer).
     pub fn load_mtp(&mut self, path: &Path) -> Result<()> {
         self.drop_snapshots();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
-        let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
-        let h = self.cfg.hidden_size;
-        let b = &mut self.backend;
-        let get = |n: &str| w.get(n).with_context(|| format!("{}: {n} missing", path.display()));
-        let vector = |b: &mut B, n: &str| b.load_vector(&get(n)?.to_f32_vec());
-        let fc = get("mtp.fc.weight")?;
-        ensure!(fc.shape == [h, 2 * h], "mtp.fc has shape {:?}", fc.shape);
-        let data = fc.to_bf16_vec();
-        let half = |second: bool| {
-            let cols: Vec<u16> =
-                data.chunks(2 * h).flat_map(|row| if second { &row[h..] } else { &row[..h] }).copied().collect();
-            TensorRef::from_bf16(vec![h, h], cols)
+        let gguf = !path.is_dir() && yaxen_model::gguf::is_gguf(path);
+        let map: HashMap<String, TensorRef> = if gguf {
+            Gguf::open(path)?.tensors.into_iter().collect()
+        } else {
+            let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
+            w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect()
         };
-        let p = "mtp.layers.0.";
-        let mat = |b: &mut B, n: &str| b.load_matrix(get(&format!("{p}{n}"))?);
+        let src = Source { map, gguf };
+        let (p, g) = ("mtp.layers.0.".to_string(), format!("blk.{}.", self.cfg.num_layers()));
+        let get = |hf: &str, gg: &str| src.get(hf, gg);
+        let layer = |hf: &str, gg: &str| src.get(&format!("{p}{hf}"), &format!("{g}{gg}"));
+        let norm = |hf: &str, gg: &str| src.norm(hf, gg);
+        let h = self.cfg.hidden_size;
+        let fc = get("mtp.fc.weight", &format!("{g}nextn.eh_proj.weight"))?;
+        ensure!(fc.shape == [h, 2 * h], "the MTP head's fc has shape {:?}", fc.shape);
+        let (fc_e, fc_h) = fc.split_cols(h)?;
+        let mats = [
+            layer("self_attn.q_proj.weight", "attn_q.weight")?,
+            layer("self_attn.k_proj.weight", "attn_k.weight")?,
+            layer("self_attn.v_proj.weight", "attn_v.weight")?,
+            layer("self_attn.o_proj.weight", "attn_output.weight")?,
+            layer("mlp.gate_proj.weight", "ffn_gate.weight")?,
+            layer("mlp.up_proj.weight", "ffn_up.weight")?,
+            layer("mlp.down_proj.weight", "ffn_down.weight")?,
+        ];
+        let b = &mut self.backend;
+        let vector = |b: &mut B, v: Vec<f32>| b.load_vector(&v);
         let mtp = Mtp {
-            fc_e: b.load_matrix(&half(false))?,
-            fc_h: b.load_matrix(&half(true))?,
-            q: mat(b, "self_attn.q_proj.weight")?,
-            k: mat(b, "self_attn.k_proj.weight")?,
-            v: mat(b, "self_attn.v_proj.weight")?,
-            o: mat(b, "self_attn.o_proj.weight")?,
-            gate_up: b
-                .load_stacked(&[get(&format!("{p}mlp.gate_proj.weight"))?, get(&format!("{p}mlp.up_proj.weight"))?])?,
-            down: mat(b, "mlp.down_proj.weight")?,
-            enorm: vector(b, "mtp.pre_fc_norm_embedding.weight")?,
-            hnorm: vector(b, "mtp.pre_fc_norm_hidden.weight")?,
-            in_norm: vector(b, &format!("{p}input_layernorm.weight"))?,
-            post_norm: vector(b, &format!("{p}post_attention_layernorm.weight"))?,
-            q_norm: vector(b, &format!("{p}self_attn.q_norm.weight"))?,
-            k_norm: vector(b, &format!("{p}self_attn.k_norm.weight"))?,
-            norm: vector(b, "mtp.norm.weight")?,
+            fc_e: b.load_matrix(&fc_e)?,
+            fc_h: b.load_matrix(&fc_h)?,
+            q: b.load_matrix(mats[0])?,
+            k: b.load_matrix(mats[1])?,
+            v: b.load_matrix(mats[2])?,
+            o: b.load_matrix(mats[3])?,
+            gate_up: b.load_stacked(&[mats[4], mats[5]])?,
+            down: b.load_matrix(mats[6])?,
+            enorm: vector(b, norm("mtp.pre_fc_norm_embedding.weight", &format!("{g}nextn.enorm.weight"))?)?,
+            hnorm: vector(b, norm("mtp.pre_fc_norm_hidden.weight", &format!("{g}nextn.hnorm.weight"))?)?,
+            in_norm: vector(b, norm(&format!("{p}input_layernorm.weight"), &format!("{g}attn_norm.weight"))?)?,
+            post_norm: vector(
+                b,
+                norm(&format!("{p}post_attention_layernorm.weight"), &format!("{g}post_attention_norm.weight"))?,
+            )?,
+            q_norm: vector(b, norm(&format!("{p}self_attn.q_norm.weight"), &format!("{g}attn_q_norm.weight"))?)?,
+            k_norm: vector(b, norm(&format!("{p}self_attn.k_norm.weight"), &format!("{g}attn_k_norm.weight"))?)?,
+            norm: vector(b, norm("mtp.norm.weight", &format!("{g}nextn.shared_head_norm.weight"))?)?,
         };
         self.mtp = Some(mtp);
-        self.mtp_bytes =
-            w.names().filter_map(|n| w.get(n).ok()).filter(|t| t.shape.len() == 2).map(|t| t.bytes().len()).sum();
+        self.mtp_bytes = fc.bytes().len() + mats.iter().map(|t| t.bytes().len()).sum::<usize>();
         self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let slots = self.free_slots.len();
         self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;

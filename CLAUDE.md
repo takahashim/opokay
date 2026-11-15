@@ -25,8 +25,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 長い文脈のデコードは split-K で 16k でも 4.1 tok/s。長いプリフィルは遅い (16k で 38 tok/s、§8.12)。
 - P3 (§8.13): スナップショット (会話の 2 ターン目以降は前のターンを流し直さない)、複数系列のエンジン、`yaxen` コマンド
   (`chat`、OpenAI 互換の `serve`)。
-- MTP の投機 (§8.15): `yaxen chat/serve --mtp ~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors`。9B の greedy で 1.45 倍、
-  温度 1.0 では 1.1〜2.2 倍 (内容次第)。
+- MTP の投機 (§8.15): `yaxen chat/serve --mtp ~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (27B は `--mtp` に同じ GGUF)。
+  9B の greedy で 1.45 倍、温度 1.0 では 1.1〜2.2 倍。27B は日本語 1.8 倍 (8.7 tok/s)、コード 3 倍 (14 tok/s)。
 - 次の候補: 受理率に合わせた下書きの数、出力行列の Q4_K 化 (下書きのコストも下がる)、Q5_K の GPU カーネル、
   長いプロンプトのプリフィル、KV の f16。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の

@@ -63,6 +63,31 @@ impl TensorRef {
         Some(TensorRef { len: rows * self.dtype.bytes_for(k), shape: vec![rows, k], ..self.clone() })
     }
 
+    /// The columns `[0, at)` and `[at, k)` of a matrix, as two matrices in its format (copied
+    /// into memory); `at` must fall on a block boundary.
+    pub fn split_cols(&self, at: usize) -> Result<(TensorRef, TensorRef)> {
+        let &[n, k] = &self.shape[..] else { bail!("splitting needs a matrix") };
+        let block = self.dtype.block().0;
+        ensure!(at <= k && at.is_multiple_of(block) && k.is_multiple_of(block), "split at {at} of {k} columns");
+        ensure!(self.minus == 0.0, "splitting a tensor with an offset");
+        let (row, left) = (self.dtype.bytes_for(k), self.dtype.bytes_for(at));
+        let b = self.bytes();
+        let part = |range: std::ops::Range<usize>, cols: usize| {
+            let bytes: Vec<u8> =
+                (0..n).flat_map(|r| b[r * row + range.start..r * row + range.end].iter().copied()).collect();
+            let len = bytes.len();
+            TensorRef {
+                backing: Backing::Bytes(Arc::new(bytes)),
+                start: 0,
+                len,
+                shape: vec![n, cols],
+                dtype: self.dtype,
+                minus: 0.0,
+            }
+        };
+        Ok((part(0..left, at), part(left..row, k - at)))
+    }
+
     /// A tensor of bf16 values held in memory.
     pub fn from_bf16(shape: Vec<usize>, data: Vec<u16>) -> TensorRef {
         assert_eq!(shape.iter().product::<usize>(), data.len());
