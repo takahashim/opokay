@@ -55,11 +55,19 @@ yaxen の実装前に、llama.cpp で同じモデルを動かして取った値�
 | IQ3_S | 2 | 0.07 GiB |
 | F32 | 360 | 0.01 GiB |
 
-**問題:** yaxus から引き継いだ重みの形式は Q8_0、Q4_0、Q6_K、Q4_K、Q3_K、Q2_K だけで、ほかの型は
-Q8 に変換して読む。この GGUF は約 10.6 GiB (69%) が IQ4_XS・Q5_K・IQ4_NL・IQ3_S なので、
-そのまま読むと約 25 GiB に膨らみ、デコードも 3 tok/s 前後に落ちると見込まれる (未測定)。
-対処は、(a) IQ4_XS、Q5_K などのカーネルを足す、(b) Q4_K と Q6_K だけの普通の Q4_K_M を
-使う (`llama-quantize` で bf16 から作る場合は約 55 GB の元重みが要る)、のどちらか。
+**問題:** yaxen (yaxus から引き継いだ `GgmlType`) が読める型は F32、F16、BF16、Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、
+Q2_K〜Q6_K だけで、IQ 系 (IQ4_XS、IQ4_NL、IQ3_S) は `GGML tensor type N is not supported` で読み込みに失敗する。
+この GGUF は約 5.8 GiB (38%) が IQ 系なので、そのままでは読めない。Q5_K は読めるが、GPU 用のカーネルが
+無いので Q8 に変換されて約 1.6 倍になる (4.87 → 約 7.5 GiB)。
+
+### 代替の GGUF (Q4_K_M、ヘッダから集計)
+
+| リポジトリ | 容量 | 型の内訳 |
+|---|---|---|
+| `lmstudio-community/Qwen3.8-27B-GGUF` | 15.65 GiB | Q4_K 11.42、Q6_K 4.22、F32 0.01 |
+| `bartowski/Qwen3.8-27B-GGUF` | 16.23 GiB | Q4_K 10.66、Q6_K 3.84、Q8_0 1.30、Q4_0 0.22、Q5_K 0.11、F32 0.10 |
+
+lmstudio-community 版は yaxen が持つ型 (Q4_K、Q6_K) だけでできている。
 
 ## llama.cpp の変換器 (`conversion/qwen.py`) が HF の重みに行う変形
 

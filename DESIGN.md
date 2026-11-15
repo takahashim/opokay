@@ -37,9 +37,10 @@ GGUF 側のテンソル名と型、llama.cpp の変換器が行う変形 (V ヘ�
 - 線形 attention 層は `attn_qkv`、`attn_gate` (z)、`ssm_{alpha,beta,conv1d,a,dt.bias,norm,out}`、
   full attention 層は `attn_{q,k,v,output,q_norm,k_norm}`。FFN は両方に `ffn_{gate,up,down}`。
 - V ヘッドは GGUF では tiled 順に並べ替え済み。safetensors (grouped 順) を直接読むなら同じ並べ替えが要る。
-- **UD-Q4_K_M は IQ4_XS、Q5_K、IQ4_NL、IQ3_S が全体の約 69% を占める。** yaxen が直接持つのは
-  Q8_0、Q4_0、Q6_K、Q4_K、Q3_K、Q2_K だけなので、そのまま読むと Q8 に変換されて約 25 GiB になる。
-  カーネルを足すか、Q4_K と Q6_K だけの Q4_K_M を使うかを決める必要がある (§5)。
+- **UD-Q4_K_M は IQ4_XS、IQ4_NL、IQ3_S が約 38%、Q5_K が約 32% を占める。** yaxen は IQ 系の型を
+  読めず (`GgmlType` に無い)、Q5_K は読めるが GPU のカーネルが無く Q8 に変換される。
+  Q4_K と Q6_K だけでできた `lmstudio-community/Qwen3.8-27B-GGUF` の Q4_K_M (15.65 GiB) なら、
+  既存のカーネルだけで動く。方針は §5。
 
 ### 速度の見込み
 
@@ -83,7 +84,8 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 
 ## 5. 未決
 
-- 量子化型の扱い: IQ4_XS・Q5_K・IQ4_NL・IQ3_S のカーネルを足すか、Q4_K/Q6_K だけの Q4_K_M を用意するか (§2)。
+- 量子化型の扱い: まず `lmstudio-community` の Q4_K_M (Q4_K + Q6_K) で進める。UD (unsloth) との品質差を
+  `llama-perplexity` で測り、差が大きければ IQ4_XS と Q5_K の読み込みとカーネルを足す (§2)。
 - 用途 (翻訳の後処理か、汎用チャットか) と、サーバ API の形。
 - yaxus との共通部分 (GGUF、量子化、デバイス層) を共有クレートに切り出すか。形が固まってから決める。
 - GitHub への公開と、リポジトリの名前空間。
