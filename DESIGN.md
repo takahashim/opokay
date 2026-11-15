@@ -451,3 +451,22 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
 - MTP の重み (`mtp.*`、bf16 で約 0.49 GB と見積もり) は HF の safetensors の 3 シャード (00002 に 3、00003 に 2、00004 に 10) に
   分かれている。シャード全体は約 14 GB なので、ヘッダの位置から MTP のテンソルだけを範囲指定で取り寄せる案。
 
+### 8.15 MTP による自己投機 (2026-11-15、設計中)
+
+- **計算** (llama.cpp `src/models/qwen35.cpp` の `graph_mtp` と `common/speculative.cpp` の `draft_mtp` から): 本体の最終 norm 後の
+  隠れ状態 `h_p` と次のトークン `x_{p+1}` の埋め込みを、それぞれ `pre_fc_norm_hidden`・`pre_fc_norm_embedding` で RMSNorm し、
+  `[e, h]` の順に連結して `mtp.fc` (8192 → 4096) に通す。full attention の 1 層 (本体と同じ形: q とゲート、q/k norm、部分 RoPE、
+  MTP 専用の KV) と FFN、`mtp.norm`、本体と共有の出力行列で `x_{p+2}` の logits。組 `(h_p, x_{p+1})` は **位置 p+1** に置く
+  (RoPE と KV。位置 0 の項目は無い)。norm はすべて `1 + w` の形 (変換器が +1 する)。
+- **重み:** 9B は HF の safetensors の 3 シャードに分かれていたので、範囲指定で `mtp.*` の 15 テンソル (486.6 MB、bf16) だけを
+  取り寄せて `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` にした。27B の lmstudio の GGUF には `blk.64.nextn.*` として入っている。
+- **llama.cpp での受理率** (27B、`llama-server --spec-type draft-mtp --spec-draft-n-max 3`、greedy、thinking なし、200 トークンまで):
+  「東京の特徴を三つ」は 68/162 (42%)、6.3 tok/s。「フィボナッチの Python 関数」は 147/156 (94%)、10.7 tok/s。MTP なしは 4.53 tok/s。
+- **見積もり (9B):** 下書き 1 つに MTP 層 (bf16 0.49 GB、Q8 なら 0.26 GB) と出力行列 (0.83 GB) を読む。本体 1 回 5.9 GB の 19〜22%。
+  27B (16 GB) では 8% で、9B は下書きの相対コストが重い。下書きの数は 1〜2 が良さそう。下書きの出力行列だけ語彙を絞れば
+  (検証は全語彙なので出力は変わらない) 下書きのコストが下がる。
+- **作るもの:** (1) MTP の読み込み (safetensors と GGUF の nextn) と forward、(2) 検証パスで不採用になった行の巻き戻し
+  (DeltaNet の状態を行ごとに控えて戻す、KV は `truncate`)、(3) MTP の KV (位置 p+1 を本体の系列のページで先に確保する)、
+  (4) 温度つきのときの受理の規則 (下書きは argmax なので、`p(d)` の確率で受理し、外れたら `d` を除いた分布から引く)。
+  まず greedy で受理率を測り、27B では llama.cpp の値と比べる。
+
