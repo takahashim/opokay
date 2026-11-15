@@ -10,6 +10,7 @@ pub mod config;
 pub mod cpu;
 pub mod model;
 pub mod ops;
+pub mod repl;
 pub mod sampler;
 pub mod tokenizer;
 

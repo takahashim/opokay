@@ -4,6 +4,10 @@
 //! from the HF cache.
 //!
 //! `cargo test --release -p yaxen-backend-gpu --test qwen_vs_cpu -- --ignored --nocapture`
+//!
+//! `YAXEN_GPU_TUNED=1` runs the GPU as it runs by default instead (matrices in the file's
+//! format, a checkpoint's bf16 as Q8, and the device's integer kernels); the outputs are then
+//! compared loosely (argmax and greedy agreement).
 
 use std::path::PathBuf;
 
@@ -26,20 +30,28 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
+fn tuned() -> bool {
+    std::env::var("YAXEN_GPU_TUNED").is_ok_and(|v| v == "1")
+}
+
+/// The two models, and whether the GPU's output is only close (lossy).
 fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
     let path = model_path()?;
     let gguf = !path.is_dir();
-    let gpu = GpuBackend::new().unwrap();
-    gpu.set_gemm(GemmKind::F32);
-    let mut gpu = gpu;
-    gpu.set_gemv(Gemv::F32);
-    // (a checkpoint stays bf16; a GGUF file keeps its blocks)
-    let quant = if gguf { Quant::Auto } else { Quant::Bf16 };
+    let mut gpu = GpuBackend::new().unwrap();
+    let quant = if tuned() {
+        Quant::Auto
+    } else {
+        gpu.set_gemm(GemmKind::F32);
+        gpu.set_gemv(Gemv::F32);
+        // (a checkpoint stays bf16; a GGUF file keeps its blocks)
+        if gguf { Quant::Auto } else { Quant::Bf16 }
+    };
     let opts = Options { kv_tokens: 1024, slots: 2 };
     let g = Model::load(&path, QwenGpu::new(gpu, quant), opts).unwrap();
     let c = Model::load(&path, Cpu::new(), opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
-    Some((g, c, gguf))
+    Some((g, c, gguf || tuned()))
 }
 
 fn prompt(n: usize) -> Vec<u32> {
@@ -49,12 +61,13 @@ fn prompt(n: usize) -> Vec<u32> {
 #[test]
 #[ignore]
 fn gpu_matches_cpu() {
-    let Some((mut g, mut c, gguf)) = models() else {
+    let Some((mut g, mut c, lossy)) = models() else {
         eprintln!("no model; skipping");
         return;
     };
-    // (a GGUF file's embedding table goes to bf16 on the GPU: looser)
-    let tol = if gguf { 2e-2 } else { 1e-4 };
+    // (a GGUF file's embedding table goes to bf16 on the GPU, and the tuned kernels round
+    // their inputs: looser)
+    let tol = if lossy { 5e-2 } else { 1e-4 };
     let vocab = c.cfg.vocab_size;
 
     // One pass of 40 rows: every layer's input and every row's logits.
@@ -78,7 +91,9 @@ fn gpu_matches_cpu() {
     let agree = fg.logits.chunks(vocab).zip(fc.logits.chunks(vocab)).filter(|(a, b)| argmax(a) == argmax(b)).count();
     eprintln!("logits rel err {el:.2e}, argmax agrees at {agree}/{}", ids.len());
     assert!(worst < tol && el < tol, "hidden {worst:.2e}, logits {el:.2e}");
-    if !gguf {
+    if lossy {
+        assert!(agree * 10 >= ids.len() * 9, "argmax agrees at only {agree}/{}", ids.len());
+    } else {
         assert_eq!(agree, ids.len());
     }
 
@@ -109,7 +124,7 @@ fn gpu_matches_cpu() {
     let (a, b) = (g.generate(&ids, 16).unwrap(), c.generate(&ids, 16).unwrap());
     let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     eprintln!("greedy agrees for {same}/16 tokens");
-    if !gguf {
+    if !lossy {
         assert_eq!(a, b);
     }
 }

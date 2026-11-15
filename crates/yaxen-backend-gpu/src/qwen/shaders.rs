@@ -314,13 +314,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
-/// Causal GQA attention of each (head, row) over its sequence's keys in the paged arena,
-/// 256 keys per step with an online softmax, then the output gate `sigmoid(gate)` (the
-/// second half of each head's `[q, gate]` rows). Lane `li` scores key `step + li` and
-/// accumulates output dimension `li`; `head_dim <= 256`.
-pub const ATTENTION: &str = r#"
-struct P { nh: u32, nkv: u32, hd: u32, scale: f32 }
+/// Causal GQA attention of each (KV head, row) for the `G` query heads that share the KV
+/// head, over the row's sequence in the paged arena, `KC` keys per step with an online
+/// softmax, then the output gate `sigmoid(gate)` (the second half of each head's `[q, gate]`
+/// rows). Lane `li` scores dimensions `[sl * SL, sl * SL + SL)` of key `li / 8` (`sl = li % 8`)
+/// and accumulates output dimension `li`; `head_dim = HD <= 256`. The loops over the `G`
+/// heads are written out (see [`attention`]).
+const ATTENTION: &str = r#"
+struct P { nh: u32, nkv: u32, _a: u32, scale: f32 }
 var<immediate> p: P;
+const G: u32 = {G}u;
+const HD: u32 = {HD}u;
+const SL: u32 = {SL}u;
+const KC: u32 = 32u;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> kc: array<f32>;
@@ -328,66 +334,117 @@ var<immediate> p: P;
 @group(0) @binding(4) var<storage, read> qa: array<f32>;
 @group(0) @binding(5) var<storage, read> rmeta: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read> pages: array<u32>;
-var<workgroup> qs: array<f32, 256>;
-var<workgroup> sc: array<f32, 256>;
-var<workgroup> red: array<f32, 256>;
-var<workgroup> ks: array<u32, 256>;
+var<workgroup> qs: array<f32, {GHD}>;
+var<workgroup> part: array<f32, {G256}>;
+var<workgroup> pw: array<f32, {GKC}>;
+var<workgroup> corr: array<f32, {G}>;
+var<workgroup> mst: array<f32, {G}>;
+var<workgroup> lst: array<f32, {G}>;
+var<workgroup> slots: array<u32, 32>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let h = wg.x;
+    let kvh = wg.x;
     let r = wg.y;
     let m = rmeta[r];
-    let kvh = h / (p.nh / p.nkv);
-    let kvd = p.nkv * p.hd;
-    let koff = kvh * p.hd;
-    for (var i = li; i < p.hd; i += 256u) { qs[i] = q[(r * p.nh + h) * p.hd + i]; }
-    workgroupBarrier();
+    let kvd = p.nkv * HD;
+    let koff = kvh * HD;
+    let h0 = kvh * G;
+    for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
+    if (li < G) { mst[li] = -3.0e38; lst[li] = 0.0; }
     let len = m.x + 1u;
-    var mx = -3.0e38;
-    var l = 0.0;
-    var acc = 0.0;
-    for (var c0 = 0u; c0 < len; c0 += 256u) {
-        let j = c0 + li;
-        var sv = -3.0e38;
-        if (j < len) {
-            let slot = pages[m.z + j / 128u] * 128u + j % 128u;
-            ks[li] = slot;
-            let at = slot * kvd + koff;
-            var d = 0.0;
-            for (var i = 0u; i < p.hd; i++) { d += qs[i] * kc[at + i]; }
-            sv = d * p.scale;
+    let key = li / 8u;
+    let sl = li % 8u;
+    ACC_DECL
+    workgroupBarrier();
+    for (var c0 = 0u; c0 < len; c0 += KC) {
+        if (li < KC && c0 + li < len) {
+            let j = c0 + li;
+            slots[li] = pages[m.z + j / 128u] * 128u + j % 128u;
         }
-        red[li] = sv;
         workgroupBarrier();
-        for (var st = 128u; st > 0u; st >>= 1u) {
-            if (li < st) { red[li] = max(red[li], red[li + st]); }
-            workgroupBarrier();
+        if (c0 + key < len) {
+            let at = slots[key] * kvd + koff + sl * SL;
+            DOT_DECL
+            for (var i = 0u; i < SL; i++) {
+                let kv = kc[at + i];
+                DOT_ACC
+            }
+            DOT_STORE
         }
-        let nm = max(mx, red[0]);
         workgroupBarrier();
-        var e = 0.0;
-        if (j < len) { e = exp(sv - nm); }
-        sc[li] = e;
-        red[li] = e;
+        if (li < KC * G) {
+            let k = li / G;
+            let h = li % G;
+            var sv = -3.0e38;
+            if (c0 + k < len) {
+                var d = 0.0;
+                for (var t = 0u; t < 8u; t++) { d += part[(k * 8u + t) * G + h]; }
+                sv = d * p.scale;
+            }
+            pw[h * KC + k] = sv;
+        }
         workgroupBarrier();
-        for (var st = 128u; st > 0u; st >>= 1u) {
-            if (li < st) { red[li] += red[li + st]; }
-            workgroupBarrier();
+        if (li < G) {
+            var mx = mst[li];
+            for (var k = 0u; k < KC; k++) { mx = max(mx, pw[li * KC + k]); }
+            var sum = 0.0;
+            for (var k = 0u; k < KC; k++) {
+                var e = 0.0;
+                if (c0 + k < len) { e = exp(pw[li * KC + k] - mx); }
+                pw[li * KC + k] = e;
+                sum += e;
+            }
+            let c = exp(mst[li] - mx);
+            corr[li] = c;
+            lst[li] = lst[li] * c + sum;
+            mst[li] = mx;
         }
-        let corr = exp(mx - nm);
-        l = l * corr + red[0];
-        acc = acc * corr;
-        let cnt = min(256u, len - c0);
-        if (li < p.hd) {
-            for (var t = 0u; t < cnt; t++) { acc += sc[t] * vc[ks[t] * kvd + koff + li]; }
+        workgroupBarrier();
+        if (li < HD) {
+            ACC_SCALE
+            let cnt = min(KC, len - c0);
+            for (var k = 0u; k < cnt; k++) {
+                let vv = vc[slots[k] * kvd + koff + li];
+                ACC_ADD
+            }
         }
-        mx = nm;
         workgroupBarrier();
     }
-    if (li < p.hd) {
-        let g = qa[(r * p.nh + h) * 2u * p.hd + p.hd + li];
-        o[(r * p.nh + h) * p.hd + li] = acc / l * (1.0 / (1.0 + exp(-g)));
+    if (li < HD) {
+        OUT
     }
 }
 "#;
+
+/// [`ATTENTION`] for `g` query heads per KV head and head size `hd` (a multiple of 8, at
+/// most 256), the loops over the heads written out.
+pub fn attention(g: usize, hd: usize) -> String {
+    assert!(hd <= 256 && hd.is_multiple_of(8));
+    let each = |f: &dyn Fn(usize) -> String, sep: &str| (0..g).map(f).collect::<Vec<_>>().join(sep);
+    ATTENTION
+        .replace("{GHD}", &(g * hd).to_string())
+        .replace("{G256}", &(g * 256).to_string())
+        .replace("{GKC}", &(g * 32).to_string())
+        .replace("{G}", &g.to_string())
+        .replace("{HD}", &hd.to_string())
+        .replace("{SL}", &(hd / 8).to_string())
+        .replace("ACC_DECL", &each(&|h| format!("var acc{h} = 0.0;"), "\n    "))
+        .replace("DOT_DECL", &each(&|h| format!("var d{h} = 0.0;"), "\n            "))
+        .replace("DOT_ACC", &each(&|h| format!("d{h} += qs[{h}u * HD + sl * SL + i] * kv;"), "\n                "))
+        .replace("DOT_STORE", &each(&|h| format!("part[li * G + {h}u] = d{h};"), "\n            "))
+        .replace("ACC_SCALE", &each(&|h| format!("acc{h} = acc{h} * corr[{h}u];"), "\n            "))
+        .replace("ACC_ADD", &each(&|h| format!("acc{h} += pw[{h}u * KC + k] * vv;"), "\n                "))
+        .replace(
+            "OUT",
+            &each(
+                &|h| {
+                    format!(
+                        "{{ let hh = h0 + {h}u; let gt = qa[(r * p.nh + hh) * 2u * HD + HD + li]; \
+                         o[(r * p.nh + hh) * HD + li] = acc{h} / lst[{h}u] * (1.0 / (1.0 + exp(-gt))); }}"
+                    )
+                },
+                "\n        ",
+            ),
+        )
+}

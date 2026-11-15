@@ -88,7 +88,11 @@ impl QwenOps for QwenGpu {
     }
 
     fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<QwenStore> {
-        ensure!(cfg.head_dim <= 256, "head_dim {} > 256", cfg.head_dim);
+        ensure!(
+            cfg.head_dim <= 256 && cfg.head_dim.is_multiple_of(8),
+            "head_dim {} (at most 256, a multiple of 8)",
+            cfg.head_dim
+        );
         ensure!(cfg.lin_k_dim == 128 && cfg.lin_v_dim == 128, "the recurrence is written for 128x128 states");
         let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
@@ -264,10 +268,10 @@ impl QwenOps for QwenGpu {
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
         g.dispatch(
-            KernelId::QwAttention,
+            KernelId::QwAttention { g: nh / nkv, hd },
             &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages],
-            &[nh as u32, nkv as u32, hd as u32, scale.to_bits()],
-            (nh as u32, t as u32),
+            &[nh as u32, nkv as u32, 0, scale.to_bits()],
+            (nkv as u32, t as u32),
         );
         o
     }

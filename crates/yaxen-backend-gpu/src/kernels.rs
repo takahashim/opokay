@@ -110,9 +110,13 @@ pub(crate) enum KernelId {
     QwGates,
     QwRecurrence,
     QwGatedNorm,
-    /// qwen35: q/k norm, RoPE and the KV write; the gated attention.
+    /// qwen35: q/k norm, RoPE and the KV write; the gated attention for `g` query heads per
+    /// KV head and head size `hd`.
     QwQkPrep,
-    QwAttention,
+    QwAttention {
+        g: usize,
+        hd: usize,
+    },
 }
 
 impl KernelId {
@@ -161,7 +165,7 @@ impl KernelId {
             QwRecurrence => "qw_recurrence".into(),
             QwGatedNorm => "qw_gated_norm".into(),
             QwQkPrep => "qw_qk_prep".into(),
-            QwAttention => "qw_attention".into(),
+            QwAttention { g, hd } => format!("qw_attention_g{g}_d{hd}"),
         }
     }
 
@@ -190,7 +194,7 @@ impl KernelId {
             QwGates | QwGatedNorm => &[false, true, true, true],
             QwRecurrence => &[false, false, true, true, true, true],
             QwQkPrep => &[false, false, false, true, true, true, true, true, true, true],
-            QwAttention => &[false, true, true, true, true, true, true],
+            QwAttention { .. } => &[false, true, true, true, true, true, true],
         }
     }
 
@@ -262,7 +266,7 @@ impl KernelId {
             QwRecurrence => crate::qwen::shaders::recurrence(),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep => crate::qwen::shaders::QK_PREP.into(),
-            QwAttention => crate::qwen::shaders::ATTENTION.into(),
+            QwAttention { g, hd } => crate::qwen::shaders::attention(g, hd),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -345,7 +349,9 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
     }
     out.extend([Swiglu, Add]);
-    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep, QwAttention]);
+    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep]);
+    // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
+    out.extend([4, 6].map(|g| QwAttention { g, hd: 256 }));
     out
 }
 

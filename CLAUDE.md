@@ -18,8 +18,9 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)、PLaMo の経路の削除 (§8.10)。
 - P1 済 (§8.11): `QwenOps`、`Model<B>`、CPU 参照 `Cpu`、GPU の `QwenGpu`。0.8B と 4B が GPU (f32 の経路) で CPU 参照と
   相対誤差 3e-6 以内で一致。
-- 次: P2 (27B の Q4_K_M)。まず既定の経路 (整数カーネル) の出力を CPU と比べる。attention はまだ per-row の単純な版で、
-  既存のタイル版 (head_dim 128 固定、`ops/attention.rs` の `attend`) の一般化が要る。
+- P2 (§8.12): 27B の Q4_K_M が GPU で動き、greedy の出力が llama.cpp と同じ、PPL 5.5142 (llama.cpp 5.5196)。
+  デコード 4.7 tok/s、プリフィル 59.6 tok/s (int16) / 92.0 tok/s (`--gemm int8`)。llama.cpp は 4.53 / 86.6。
+- 次: 既定の GEMM (int16 か int8) の決定、長い文脈のデコード用の attention、P3 (状態スロット、スナップショット、CLI)。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 
@@ -31,7 +32,9 @@ cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一�
 YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer
 cargo test --release -p yaxen-backend-gpu -- --ignored --test-threads 1   # GPU のテスト (カーネル単体と qwen の GPU 対 CPU、0.8B)
 YAXEN_QWEN35=MODEL cargo test --release -p yaxen-backend-gpu --test qwen_vs_cpu -- --ignored --nocapture
-cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32]   # GPU の速さ
+cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
+cargo run --release -p yaxen-backend-gpu --example qwen_chat -- MODEL --greedy "質問"   # GPU で会話
+cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
 cargo check --target wasm32-unknown-unknown -p yaxen-backend-gpu   # WebGPU の経路が壊れていないか
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets  # CI と同じ
 cargo fmt --all
@@ -67,6 +70,7 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
   を検証できない。順序の確認には 4B 以上 (16/32) を使う。
 - Qwen3.5 の小さいモデルは `tie_word_embeddings: true`。27B は false。
 - WGSL でレジスタ配列をループ変数で引くと、Mesa が比較と選択の連鎖にして遅くなる (§8.1 の 2)。添字は定数に。
+- example を変えたら `cargo build --release --examples` してから `./target/release/examples/...` を動かす (古いバイナリで測った失敗がある)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方

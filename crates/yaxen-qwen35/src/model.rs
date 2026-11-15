@@ -287,6 +287,13 @@ impl<B: QwenOps> Model<B> {
         Ok(Forward { rows: rows.len(), logits, hidden })
     }
 
+    /// Feeds `ids` and returns the logits of the given rows of the pass (`[rows.len(), vocab]`).
+    pub fn forward_rows(&mut self, st: &mut State, ids: &[u32], rows: &[usize]) -> Result<Vec<f32>> {
+        ensure!(!ids.is_empty(), "a forward pass needs tokens");
+        ensure!(rows.iter().all(|&r| r < ids.len()), "a row beyond the pass");
+        Ok(self.pass(&mut [(st, ids)], rows, false)?.0)
+    }
+
     /// Feeds several sequences in one pass, each its tokens, and returns the logits of each
     /// one's last token.
     pub fn forward_batch(&mut self, items: &mut [(&mut State, &[u32])]) -> Result<Vec<Vec<f32>>> {

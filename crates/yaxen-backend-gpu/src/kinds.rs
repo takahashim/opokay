@@ -29,6 +29,20 @@ pub enum GemmKind {
     Int8,
 }
 
+impl std::str::FromStr for GemmKind {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        Ok(match s {
+            "f32" => GemmKind::F32,
+            "coop" => GemmKind::Coop,
+            "coopf16" => GemmKind::CoopF16,
+            "int16" => GemmKind::Int16,
+            "int8" => GemmKind::Int8,
+            _ => anyhow::bail!("unknown GEMM {s:?} (f32, coop, coopf16, int16 or int8)"),
+        })
+    }
+}
+
 impl GemmKind {
     /// Activation planes of the integer GEMM, if that is the kind.
     pub(crate) fn planes(self) -> Option<usize> {

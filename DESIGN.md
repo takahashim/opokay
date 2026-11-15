@@ -349,3 +349,42 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
   4B Q8_0 のデコードは 4.47 GB を 64 ms で読む計算で約 70 GB/s (上限 82〜84 GB/s)。**既定の経路 (整数カーネル) の出力は
   CPU とまだ比べていない** (P2 で行う)。
 
+### 8.12 P2: 27B (2026-11-15)
+
+`lmstudio-community/Qwen3.8-27B-GGUF` の Q4_K_M (Q4_K 433、Q6_K 65、F32 353 テンソル。`ffn_gate`/`ffn_up` と
+`ssm_beta`/`ssm_alpha` は全層で同じ Q4_K なので連結できる) が、変更なしで読み込めて動いた。読み込み 14〜18 s、
+最大 RSS 16.4 GB。
+
+- **出力:** 「東京の特徴を三つ、簡潔に挙げてください。」(thinking なし、greedy) の答えが llama.cpp (`llama-cli -st
+  --reasoning off --temp 0`) と一字一句同じ (`examples/qwen_chat.rs`)。
+- **perplexity** (`examples/qwen_ppl.rs`、llama-perplexity と同じ切り方: 512 トークンのチャンクを空の状態から流し、
+  後半 255 トークンを採点)。`tests/golden/corpus/*.txt` を名前順に連結した 65,107 バイト (16,136 トークン、31 チャンク)。
+  llama.cpp の値も同じファイルで測り直した (前の 5.7681 は連結の順序が違うファイル)。
+
+| | PPL |
+|---|---|
+| llama.cpp (Vulkan) | 5.5196 ± 0.155 |
+| yaxen、GEMM int16 (既定) | 5.5142 ± 0.155 |
+| yaxen、GEMM int8 | 5.5182 ± 0.155 |
+
+  チャンクごとの累積値も 31 個すべてで llama.cpp と 0.4% 以内。
+- **既定の経路の精度** (`YAXEN_GPU_TUNED=1` の `qwen_vs_cpu`): 4B Q8_0 で logits の相対誤差 6.9e-4、argmax 40/40、
+  greedy 16/16 (f32 の経路とほぼ同じ)。0.8B safetensors は bf16 を Q8 にするので 1.4e-2、greedy は 3/16 で分かれる。
+- **速さ** (`qwen_timing`、512 トークン、計測 1 回):
+
+| | プリフィル | デコード |
+|---|---|---|
+| llama.cpp (pp512 / tg64) | 86.6 tok/s | 4.53 tok/s |
+| yaxen、int16 (既定) | 59.6 tok/s | 4.7 tok/s |
+| yaxen、int8 (`--gemm int8`) | 92.0 tok/s | 4.7 tok/s |
+
+  - プリフィルの GEMM は、780M に整数の内積命令が無いので int16 (2 プレーン) は重い。int8 (1 プレーン) で 1.5 倍。
+    行列コアの f16 (`coop`) は 39.7 tok/s で、どちらより遅い。
+  - attention は最初の per-row 版 (行×q ヘッドごとに K/V を読み直す) が 512 トークンで 1.74 s (プリフィルの約 2 割)
+    だった。(行, KV ヘッド) ごとに 1 ワークグループで、KV ヘッドを共有する 6 つの q ヘッドをまとめて処理し、キーの内積を
+    8 レーンで分ける形 (`qwen::shaders::attention`、ヘッドのループは展開) にして 0.36 s。
+  - DeltaNet のカーネルは合計 0.33 s (うち再帰 0.25 s)。
+- **残り:** 既定の GEMM を int8 にするか (ユーザーに確認)。長い文脈のデコードでは attention が KV ヘッド数 (4) の
+  ワークグループしか使わないので、キー方向に分割する版が要る (見積もり: 32k トークンで 1 トークンあたり数十 ms)。
+  PLaMo の attention のカーネル (`ops/attention.rs` の `attend`、head_dim 128) は使っていない。
+
