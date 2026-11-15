@@ -22,7 +22,9 @@ in [docs/from-yaxus](docs/from-yaxus).
 - `yaxen-backend-gpu`: wgpu (Vulkan, Metal) kernels.
 - `yaxen-tokenizer`: the PLaMo tokenizer, to be joined by a byte-level BPE for Qwen.
 - `yaxen-qwen35`: the qwen35 architecture (Gated DeltaNet + gated attention), an f32 CPU reference
-  that reads HF checkpoints and GGUF files. It does not use `Backend` yet.
+  that reads HF checkpoints and GGUF files, with the Qwen tokenizer, chat template and sampler.
+  It does not use `Backend` yet. `cargo run --release -p yaxen-qwen35 --example chat -- MODEL`
+  talks to a small model.
 
 ## License
 

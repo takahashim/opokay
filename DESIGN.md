@@ -64,9 +64,9 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
    `Backend::attention` が plamo3 の形 (qkv 融合の分割など) を前提にしているので、トレイトの
    切り方を見直す。mrope はテキストだけなら位置が 3 成分とも同じで、通常の RoPE と一致する。
 4. **トークナイザとプロンプト。** 語彙 248k のバイトレベル BPE と、ChatML 系のチャットテンプレート
-   (thinking の有無)。いまの `yaxen-tokenizer` は PLaMo 用。
+   (thinking の有無)。いまの `yaxen-tokenizer` は PLaMo 用。(済、§7)
 5. **サンプリング。** yaxus は greedy 固定 (§10)。Qwen の thinking モードは greedy だと繰り返しに
-   陥りやすいので、温度・top-p などのサンプリングが要る。
+   陥りやすいので、温度・top-p などのサンプリングが要る。(済、§7)
 6. **メモリ。** 埋め込み表 248320×5120 は bf16 で約 2.5 GB で、wgpu の 1 バッファ上限
    (2047 MiB) を超える。GGUF の埋め込みが Q4_K なら既存の `embed_q4k` の経路で足りるはず。
    テンソルの型を確認する。
@@ -78,7 +78,7 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
 2. 開発は同じ `qwen35` の小さいモデル (Qwen3.5-0.8B / 2B) で行う。27B の HF 参照実装は
    bf16 で約 55 GB あり、この RAM では動かせない。小さいモデルなら HF の logits と突き合わせられる。
 3. 順番: (a) CPU バックエンドで GGUF 読み込み、DeltaNet、attention の変更 (済、§6) → (b) HF との
-   logits 一致 (済、§6) → (c) トークナイザ、チャットテンプレート、サンプリング → (d) GPU カーネル
+   logits 一致 (済、§6) → (c) トークナイザ、チャットテンプレート、サンプリング (済、§7) → (d) GPU カーネル
    (デコード、次にプリフィルの chunked 版) → (e) 27B、状態のスナップショット (再利用・投機)。
 4. yaxus の PLaMo 3 の経路は、回帰テストとして最後まで通す。
 
@@ -136,4 +136,30 @@ Q4_K_M 約 15.4 GiB を 82 GB/s で読むと、デコードの上限は約 5 tok
   メモリ帯域は約 50 GB/s)。
 - トークナイザ、チャットテンプレート、サンプリングは未着手 (§3 の 4、5)。入力はトークン ID。
 - DeltaNet のプリフィルは 1 トークンずつの再帰。chunked 版 (WY 表現) は GPU の段階で作る。
+
+## 7. トークナイザ、チャットテンプレート、サンプリング (`yaxen-qwen35`)
+
+文字列からトークン ID、ID から文字列までを、HF に頼らず Rust だけで行う。`examples/chat.rs` が全部をつなぐ
+(`cargo run --release -p yaxen-qwen35 --example chat -- MODEL [PROMPT]`。小さいモデル向けの CPU 版)。
+
+- **トークナイザ** (`tokenizer.rs`): HF の `tokenizer.json` と GGUF 内蔵の語彙 (`tokenizer.ggml.*`、`gpt2` + `qwen35`)
+  のどちらからでも作れる。手順は、追加トークン (`<|im_start|>`、`<think>` など 33 個) を最左最長で切り出す →
+  残りを NFC に正規化 → 正規表現で分割 (`tokenizer.json` と同じ式、`fancy-regex`) → GPT-2 のバイト表で
+  文字にして BPE (最小ランク、同順位は左) でマージ。復号はバイトに戻して UTF-8 (不正は U+FFFD)。
+  `StreamDecoder` は、複数トークンにまたがる文字の途中を出さずに待つ。
+- **検証:** 36 個のテキスト (空、空白の並び、改行、数字、省略形、絵文字、結合文字、全角、特殊トークンを含む文など) の
+  ID と復号が HF の 3.8 と 3.5 のトークナイザ、および GGUF 内蔵のものと一致する (`tests/tokenizer.rs`)。
+  さらにランダムな Unicode 40,000 件と実ファイル 372 断片で不一致 0 (`fuzz_tokenizer_qwen35.py`)。
+  **例外:** U+05C8、U+05C9。HF の `tokenizers` より新しい Unicode で割り当てられた結合文字で、
+  yaxen の `unicode-normalization` (Unicode 18) は結合文字の後でこれを並べ替え、HF は並べ替えない。
+  実用上は現れない文字なので、新しい Unicode に従う。
+- **チャットテンプレート** (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を手で移した。system、user、assistant
+  (推論 `reasoning_content` つき) に対応し、`enable_thinking`、`reasoning_effort` (xhigh、medium、low)、
+  `preserve_thinking`、`add_generation_prompt` を扱う。16 の会話で HF の出力と文字列で一致する。
+  **未対応:** ツール定義とツール呼び出し、画像・動画。
+- **サンプラー** (`sampler.rs`): 繰り返しペナルティ、presence ペナルティ、温度、top-k、top-p、min-p。既定は
+  Qwen3.8 の `generation_config.json` (温度 1.0、top-k 20、top-p 0.95)。温度 0 は greedy。乱数は seed
+  で決まるので、実行は再現する。
+- 動作確認: 4B で「東京の特徴を三つ」に自然な日本語で答える。0.8B で thinking を有効にすると、テンプレートの
+  「Reasoning effort is set to xhigh」を読んで考え始める。GGUF 内蔵のトークナイザだけでも複数ターンの会話ができる。
 

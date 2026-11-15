@@ -9,6 +9,8 @@ description = "Reference f32 CPU implementation of the qwen35 architecture (Qwen
 anyhow.workspace = true
 serde_json.workspace = true
 rayon = "1"
+fancy-regex = "0.14"
+unicode-normalization = "0.1"
 yaxen-model = { path = "../yaxen-model" }
 
 [dev-dependencies]

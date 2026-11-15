@@ -1,0 +1,206 @@
+//! Sampling the next token from logits: penalties, temperature, top-k, top-p, min-p.
+//!
+//! The defaults of `SamplerConfig::default()` are those of Qwen3.8's `generation_config.json`
+//! (temperature 1.0, top-k 20, top-p 0.95). Temperature 0 is greedy. The random numbers come from a
+//! small generator seeded by the config, so a run repeats exactly.
+
+#[derive(Debug, Clone)]
+pub struct SamplerConfig {
+    /// 0 picks the most likely token.
+    pub temperature: f32,
+    /// Keep this many most likely tokens (0 keeps all).
+    pub top_k: usize,
+    /// Keep the smallest set of tokens whose probabilities add up to this (1 keeps all).
+    pub top_p: f32,
+    /// Drop tokens less likely than this fraction of the most likely one (0 keeps all).
+    pub min_p: f32,
+    /// Divides the positive logits (and multiplies the negative ones) of tokens seen before (1 is off).
+    pub repetition_penalty: f32,
+    /// Subtracted once from the logit of every token seen before (0 is off).
+    pub presence_penalty: f32,
+    pub seed: u64,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+impl SamplerConfig {
+    pub fn greedy() -> Self {
+        SamplerConfig { temperature: 0.0, ..Default::default() }
+    }
+}
+
+pub struct Sampler {
+    cfg: SamplerConfig,
+    state: u64,
+}
+
+impl Sampler {
+    pub fn new(cfg: SamplerConfig) -> Self {
+        let state = cfg.seed;
+        Sampler { cfg, state }
+    }
+
+    /// SplitMix64.
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A uniform number in `[0, 1)`.
+    fn uniform(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// The next token. `seen` are the tokens the penalties look at (usually the generated ones).
+    pub fn sample(&mut self, logits: &[f32], seen: &[u32]) -> u32 {
+        let c = self.cfg.clone();
+        let mut l = logits.to_vec();
+        if c.repetition_penalty != 1.0 || c.presence_penalty != 0.0 {
+            let mut done = std::collections::HashSet::new();
+            for &t in seen {
+                if (t as usize) < l.len() && done.insert(t) {
+                    let x = &mut l[t as usize];
+                    if c.repetition_penalty != 1.0 {
+                        *x = if *x > 0.0 { *x / c.repetition_penalty } else { *x * c.repetition_penalty };
+                    }
+                    *x -= c.presence_penalty;
+                }
+            }
+        }
+        if c.temperature <= 0.0 {
+            return crate::argmax(&l);
+        }
+        // Candidates, most likely first.
+        let mut idx: Vec<u32> = (0..l.len() as u32).collect();
+        let by_logit = |a: &u32, b: &u32| l[*b as usize].total_cmp(&l[*a as usize]).then(a.cmp(b));
+        if c.top_k > 0 && c.top_k < idx.len() {
+            idx.select_nth_unstable_by(c.top_k - 1, by_logit);
+            idx.truncate(c.top_k);
+        }
+        idx.sort_unstable_by(by_logit);
+        let max = l[idx[0] as usize];
+        let mut p: Vec<f32> = idx.iter().map(|&i| ((l[i as usize] - max) / c.temperature).exp()).collect();
+        let total: f32 = p.iter().sum();
+        p.iter_mut().for_each(|x| *x /= total);
+        let mut keep = p.len();
+        if c.top_p < 1.0 {
+            let mut acc = 0.0;
+            keep = p
+                .iter()
+                .position(|&x| {
+                    acc += x;
+                    acc >= c.top_p
+                })
+                .map_or(p.len(), |i| i + 1);
+        }
+        if c.min_p > 0.0 {
+            let floor = p[0] * c.min_p;
+            keep = keep.min(p.iter().position(|&x| x < floor).unwrap_or(p.len()));
+        }
+        let norm: f32 = p[..keep].iter().sum();
+        let mut r = self.uniform() * norm;
+        for (i, &x) in p[..keep].iter().enumerate() {
+            r -= x;
+            if r < 0.0 {
+                return idx[i];
+            }
+        }
+        idx[keep - 1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(f: impl FnOnce(&mut SamplerConfig)) -> Sampler {
+        let mut c = SamplerConfig::default();
+        f(&mut c);
+        Sampler::new(c)
+    }
+
+    #[test]
+    fn greedy_and_top_k_one_pick_the_largest() {
+        let l = [0.1, 2.0, -1.0, 1.9];
+        assert_eq!(Sampler::new(SamplerConfig::greedy()).sample(&l, &[]), 1);
+        assert_eq!(cfg(|c| c.top_k = 1).sample(&l, &[]), 1);
+    }
+
+    #[test]
+    fn the_same_seed_repeats() {
+        let l: Vec<f32> = (0..100).map(|i| (i % 7) as f32).collect();
+        let run = |seed| {
+            let mut s = cfg(|c| {
+                c.seed = seed;
+                c.top_k = 0;
+                c.top_p = 1.0;
+            });
+            (0..20).map(|_| s.sample(&l, &[])).collect::<Vec<_>>()
+        };
+        assert_eq!(run(1), run(1));
+        assert_ne!(run(1), run(2));
+    }
+
+    #[test]
+    fn frequencies_follow_the_probabilities() {
+        // softmax([ln 1, ln 2, ln 7]) = [0.1, 0.2, 0.7]
+        let l = [0.0f32, 2f32.ln(), 7f32.ln()];
+        let mut s = cfg(|c| {
+            c.top_k = 0;
+            c.top_p = 1.0;
+        });
+        let mut n = [0usize; 3];
+        for _ in 0..20_000 {
+            n[s.sample(&l, &[]) as usize] += 1;
+        }
+        for (got, want) in n.iter().zip([0.1, 0.2, 0.7]) {
+            assert!((*got as f64 / 20_000.0 - want).abs() < 0.015, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn top_p_and_min_p_cut_the_tail() {
+        let l = [0.0f32, 2f32.ln(), 7f32.ln()];
+        // top_p 0.7: the most likely token alone reaches it.
+        let mut s = cfg(|c| {
+            c.top_k = 0;
+            c.top_p = 0.7;
+        });
+        assert!((0..200).all(|_| s.sample(&l, &[]) == 2));
+        // min_p 0.25: 0.2 / 0.7 > 0.25 stays, 0.1 / 0.7 < 0.25 goes.
+        let mut s = cfg(|c| {
+            c.top_k = 0;
+            c.top_p = 1.0;
+            c.min_p = 0.25;
+        });
+        assert!((0..500).all(|_| s.sample(&l, &[]) != 0));
+    }
+
+    #[test]
+    fn penalties_push_seen_tokens_down() {
+        let l = [3.0f32, 2.9, -1.0];
+        let mut s = Sampler::new(SamplerConfig { repetition_penalty: 1.5, ..SamplerConfig::greedy() });
+        assert_eq!(s.sample(&l, &[0]), 1);
+        let mut s = Sampler::new(SamplerConfig { presence_penalty: 0.5, ..SamplerConfig::greedy() });
+        assert_eq!(s.sample(&l, &[0, 0, 0]), 1);
+        // Negative logits are multiplied: the seen token gets less likely, not more.
+        let l = [-1.0f32, -1.1];
+        let mut s = Sampler::new(SamplerConfig { repetition_penalty: 2.0, ..SamplerConfig::greedy() });
+        assert_eq!(s.sample(&l, &[0]), 1);
+    }
+}
