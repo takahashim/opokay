@@ -455,6 +455,136 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// Workgroup memory of [`attn_tile`]: K of 32 keys (head size 256) and their slots.
+pub const ATTN_TILE_BYTES: u32 = 32 * 256 * 4 + 32 * 4;
+
+/// Causal attention of a tile of up to 32 rows (consecutive positions of one sequence,
+/// `MetaBuf::Tiles`) for one query head, over its sequence's keys in the paged arena, 32
+/// keys at a time. Lane `li` takes row `li / 8` and the vec4 `s, s + 8, .., s + 56` (`s =
+/// li % 8`) of its query and output, in registers: a row's 8 lanes read 128 contiguous bytes
+/// at a time (with a lane's vec4 side by side, they read 128 bytes apart: 8-way bank
+/// conflicts in workgroup memory, 8 cache lines per load in the arena). K goes to workgroup memory and serves every
+/// row of the tile; a lane's partial dot products are summed over its row's 8 lanes by
+/// subgroup shuffles, so every lane has its row's 32 scores (in registers: the loops over the
+/// keys are written out). V is read from the arena, a row's 8 lanes reading a key's 256 values
+/// in order (the other rows read the same). Online softmax per row, then the output gate.
+/// Keys before `first` are skipped (the MTP head's position 0). Needs subgroups of 8 lanes or
+/// more.
+const ATTN_TILE: &str = r#"
+struct P { nh: u32, nkv: u32, first: u32, scale: f32 }
+var<immediate> p: P;
+const HD: u32 = 256u;
+const BC: u32 = 32u;
+@group(0) @binding(0) var<storage, read_write> o: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kc: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vc: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> qa: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> rmeta: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read> pages: array<u32>;
+@group(0) @binding(7) var<storage, read> tiles: array<vec4<u32>>;
+var<workgroup> ks: array<vec4<f32>, 2048>;
+var<workgroup> slots: array<u32, 32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let tile = tiles[wg.x];
+    let h = wg.y;
+    let row = li / 8u;
+    let sub = li % 8u;
+    let n = tile.y;
+    let live = row < n;
+    let r = tile.x + min(row, n - 1u);
+    let pos = rmeta[r].x;
+    let pt = rmeta[tile.x].z;
+    let len = rmeta[tile.x + n - 1u].x + 1u;
+    let kvh = h / (p.nh / p.nkv);
+    let kvd4 = p.nkv * HD / 4u;
+    let koff4 = kvh * HD / 4u + sub;
+    let qb = (r * p.nh + h) * (HD / 4u) + sub;
+    QLOAD
+    var mx = -3.0e38;
+    var l = 0.0;
+    ACCDECL
+    for (var c0 = p.first; c0 < len; c0 += BC) {
+        if (li < BC && c0 + li < len) {
+            let j = c0 + li;
+            slots[li] = pages[pt + j / 128u] * 128u + j % 128u;
+        }
+        workgroupBarrier();
+        // (lane li loads the vec4 sub, sub + 8, .. of key li / 8)
+        if (c0 + row < len) {
+            let at = slots[row] * kvd4 + koff4;
+            for (var e = 0u; e < 8u; e++) { ks[row * 64u + e * 8u + sub] = kc[at + e * 8u]; }
+        }
+        workgroupBarrier();
+        SCORES
+        var cm = mx;
+        MAX
+        let corr = exp(mx - cm);
+        l = l * corr;
+        SCALE
+        PV
+        mx = cm;
+        workgroupBarrier();
+    }
+    if (live) {
+        let gb = (r * p.nh + h) * (HD / 2u) + HD / 4u + sub;
+        OUT
+    }
+}
+"#;
+
+/// [`ATTN_TILE`] for head size `hd` (256), the loops over a lane's 8 vec4 and over the 32
+/// keys of a step written out (scores and accumulators stay in registers).
+pub fn attn_tile(hd: usize) -> String {
+    assert_eq!(hd, 256, "the tiled attention is written for head_dim 256");
+    let ind = |n: usize| " ".repeat(n);
+    let join = |v: Vec<String>, n: usize| v.join(&format!("\n{}", ind(n)));
+    let mut scores = Vec::new();
+    for k in 0..32 {
+        let dots: Vec<String> = (0..8).map(|i| format!("dot(q{i}, ks[{}u + sub])", k * 64 + i * 8)).collect();
+        scores.push(format!("var d{k} = {};", dots.join(" + ")));
+        scores.push(format!("d{k} += subgroupShuffleXor(d{k}, 1u);"));
+        scores.push(format!("d{k} += subgroupShuffleXor(d{k}, 2u);"));
+        scores.push(format!("d{k} += subgroupShuffleXor(d{k}, 4u);"));
+        scores
+            .push(format!("let s{k} = select(-3.0e38, d{k} * p.scale, live && c0 + {k}u < len && c0 + {k}u <= pos);"));
+    }
+    let max: Vec<String> = (0..32).map(|k| format!("cm = max(cm, s{k});")).collect();
+    let scale: Vec<String> = (0..8).map(|i| format!("a{i} = a{i} * corr;")).collect();
+    let mut pv = Vec::new();
+    for k in 0..32 {
+        pv.push(format!("if (s{k} > -1.0e38) {{"));
+        pv.push(format!("    let pk = exp(s{k} - cm);"));
+        pv.push("    l += pk;".to_string());
+        pv.push(format!("    let vb = slots[{k}u] * kvd4 + koff4;"));
+        for i in 0..8 {
+            pv.push(format!("    a{i} += pk * vc[vb + {}u];", i * 8));
+        }
+        pv.push("}".to_string());
+    }
+    let out: Vec<String> = (0..8)
+        .map(|i| {
+            format!(
+                "{{ let g = qa[gb + {j}u]; o[qb + {j}u] = a{i} / l * (vec4<f32>(1.0) / (vec4<f32>(1.0) + exp(-g))); }}",
+                j = i * 8
+            )
+        })
+        .collect();
+    ATTN_TILE
+        .replace(
+            "QLOAD",
+            &join((0..8).map(|i| format!("let q{i} = select(vec4<f32>(0.0), q[qb + {}u], live);", i * 8)).collect(), 4),
+        )
+        .replace("ACCDECL", &join((0..8).map(|i| format!("var a{i} = vec4<f32>(0.0);")).collect(), 4))
+        .replace("SCORES", &join(scores, 8))
+        .replace("MAX", &join(max, 8))
+        .replace("SCALE", &join(scale, 8))
+        .replace("PV", &join(pv, 8))
+        .replace("OUT", &join(out, 8))
+}
+
 /// Merges the `nsplit` partial attentions of each (head, row) of [`ATTENTION`], then the
 /// output gate. One workgroup per (head, row), lane `li` = output dimension.
 pub const ATTN_COMBINE: &str = r#"

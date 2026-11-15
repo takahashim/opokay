@@ -118,6 +118,10 @@ pub(crate) enum KernelId {
         hd: usize,
     },
     QwAttnCombine,
+    /// qwen35: the tiled attention of prefill passes, for head size `hd`.
+    QwAttnTile {
+        hd: usize,
+    },
 }
 
 impl KernelId {
@@ -168,6 +172,7 @@ impl KernelId {
             QwQkPrep => "qw_qk_prep".into(),
             QwAttention { g, hd } => format!("qw_attention_g{g}_d{hd}"),
             QwAttnCombine => "qw_attn_combine".into(),
+            QwAttnTile { hd } => format!("qw_attn_tile_d{hd}"),
         }
     }
 
@@ -198,6 +203,7 @@ impl KernelId {
             QwQkPrep => &[false, false, false, true, true, true, true, true, true, true],
             QwAttention { .. } => &[false, true, true, true, true, true, true, false, false],
             QwAttnCombine => &[false, true, true, true],
+            QwAttnTile { .. } => &[false, true, true, true, true, true, true, true],
         }
     }
 
@@ -271,6 +277,7 @@ impl KernelId {
             QwQkPrep => crate::qwen::shaders::QK_PREP.into(),
             QwAttention { g, hd } => crate::qwen::shaders::attention(g, hd),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
+            QwAttnTile { hd } => crate::qwen::shaders::attn_tile(hd),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -358,6 +365,9 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep, QwAttnCombine]);
     // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
     out.extend([4, 6].map(|g| QwAttention { g, hd: 256 }));
+    if caps.subgroups && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_TILE_BYTES {
+        out.push(QwAttnTile { hd: 256 });
+    }
     out
 }
 
@@ -729,6 +739,33 @@ mod tests {
         let ids: HashSet<KernelId> = ids.into_iter().collect();
         let names: HashSet<String> = ids.iter().map(|id| id.name()).collect();
         assert_eq!(names.len(), ids.len());
+    }
+
+    /// The qwen35 kernels (some need more workgroup memory than WebGPU's validation test
+    /// allows) parse and validate, and the tiled attention's memory is what it declares.
+    #[test]
+    fn qwen_kernels_parse_and_validate() {
+        let srcs = [
+            crate::qwen::shaders::attn_tile(256),
+            crate::qwen::shaders::attention(6, 256),
+            crate::qwen::shaders::recurrence(),
+        ];
+        for src in &srcs {
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+            let mut v =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+            v.validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        let module = naga::front::wgsl::parse_str(&srcs[0]).unwrap();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, g)| g.space == naga::AddressSpace::WorkGroup)
+            .map(|(_, g)| layouter[g.ty].size)
+            .sum();
+        assert_eq!(bytes, crate::qwen::shaders::ATTN_TILE_BYTES);
     }
 
     /// The workgroup memory `ATTN_TILE_SHARED_BYTES` counts is that of the kernel's

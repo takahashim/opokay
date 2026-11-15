@@ -28,7 +28,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - MTP の投機 (§8.15): `yaxen chat/serve --mtp ~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (27B は `--mtp` に同じ GGUF)。
   9B の greedy で 1.45 倍、温度 1.0 では 1.1〜2.2 倍。27B は日本語 1.8 倍 (8.7 tok/s)、コード 3 倍 (14 tok/s)。
 - 9B の Q5_K は GPU で そのまま読む (§8.17)。9B 単体でデコード 14.4 tok/s、greedy は llama.cpp と一字一句同じ。
-- 次の候補: 長いプロンプトのプリフィル (16k で 38 tok/s、27B)、KV の f16。出力行列の Q4_K 化はオプション (§8.16)。
+- プリフィルの attention はタイル化した (§8.19): 4k で llama.cpp と同等以上、16k で 1〜2 割遅い。
+- 次の候補: KV の f16、16k のプリフィルの残りの差。出力行列の Q4_K 化はオプション (§8.16)。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 
@@ -81,6 +82,8 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - Qwen3.5 の小さいモデルは `tie_word_embeddings: true`。27B は false。
 - WGSL でレジスタ配列をループ変数で引くと、Mesa が比較と選択の連鎖にして遅くなる (§8.1 の 2)。添字は定数に。
 - example を変えたら `cargo build --release --examples` してから `./target/release/examples/...` を動かす (古いバイナリで測った失敗がある)。
+- WGSL の予約語 (`meta`、`active` など) は naga で弾かれる。新しいカーネルは `kernels::qwen_kernels_parse_and_validate` に足す。
+- ワークグループのメモリで、同じ wave のレーンが 128 バイトおきに読むと 8 重のバンク衝突になる (§8.19)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方

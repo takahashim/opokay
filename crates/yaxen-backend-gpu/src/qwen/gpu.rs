@@ -5,8 +5,13 @@ use anyhow::{Result, ensure};
 use yaxen_model::{PAGE, Quant, TensorRef};
 use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, Pass, QwenOps, VOrder};
 
+use super::shaders::ATTN_TILE_BYTES;
 use crate::kernels::KernelId;
 use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
+
+/// Passes of more rows than this take the tiled attention (`shaders::attn_tile`); fewer
+/// (decode, verification) the per-row one, with its keys split over workgroups.
+const TILE_MIN_ROWS: usize = 16;
 
 /// A GPU context running qwen35 models, with the format its matrices are kept in.
 pub struct QwenGpu {
@@ -318,6 +323,17 @@ impl QwenOps for QwenGpu {
         );
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
+        // Prefill passes: tiles of rows share the keys' loads.
+        if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && g.caps.max_workgroup_storage >= ATTN_TILE_BYTES {
+            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
+            g.dispatch(
+                KernelId::QwAttnTile { hd },
+                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles],
+                &[nh as u32, nkv as u32, first_key as u32, scale.to_bits()],
+                (n_tiles, nh as u32),
+            );
+            return o;
+        }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
         // least `MIN_SPAN` keys.
         const TARGET_WGS: usize = 256;
