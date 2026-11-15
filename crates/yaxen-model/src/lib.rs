@@ -31,6 +31,9 @@ pub enum Quant {
     /// Blocks of 32 4-bit values sharing one f16 scale (`max|w| / 7`). Lossy enough to
     /// change outputs; meant for the speculative draft model (Vulkan only).
     Q4,
+    /// GGUF Q4_K (4.5 bits per value, with mins and 6-bit sub-block scales), quantized at load
+    /// from what the file has (`quant::quantize_q4_k`); a Q4_K tensor stays as it is.
+    Q4K,
 }
 
 impl std::str::FromStr for Quant {
@@ -42,7 +45,8 @@ impl std::str::FromStr for Quant {
             "auto4" => Ok(Quant::Auto4),
             "q8" => Ok(Quant::Q8),
             "q4" => Ok(Quant::Q4),
-            _ => anyhow::bail!("unknown quantization {s:?} (expected auto, auto4, bf16, q8 or q4)"),
+            "q4k" => Ok(Quant::Q4K),
+            _ => anyhow::bail!("unknown quantization {s:?} (expected auto, auto4, bf16, q8, q4 or q4k)"),
         }
     }
 }

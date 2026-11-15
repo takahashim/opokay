@@ -75,6 +75,10 @@ pub trait QwenOps {
     /// that one product computes them all: `[gate; up]` for [`QwenOps::matmul_glu`],
     /// `[b; a]` for [`QwenOps::deltanet`].
     fn load_stacked(&mut self, parts: &[&TensorRef]) -> Result<Self::Weight>;
+    /// The output matrix `[vocab, hidden]` (a backend may keep it in a format of its own).
+    fn load_output(&mut self, t: &TensorRef) -> Result<Self::Weight> {
+        self.load_matrix(t)
+    }
     /// The embedding table `[vocab, hidden]`, whose rows [`QwenOps::embed`] looks up.
     fn load_embedding(&mut self, t: &TensorRef) -> Result<Self::Weight>;
     /// A vector (norm weights and the like), already as the layers use it.

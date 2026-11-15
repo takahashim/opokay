@@ -91,9 +91,13 @@ impl TensorRef {
     /// A tensor of bf16 values held in memory.
     pub fn from_bf16(shape: Vec<usize>, data: Vec<u16>) -> TensorRef {
         assert_eq!(shape.iter().product::<usize>(), data.len());
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Self::from_bytes(shape, GgmlType::Bf16, data.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    /// A tensor of `dtype` held in memory (`bytes` in that type's encoding).
+    pub fn from_bytes(shape: Vec<usize>, dtype: GgmlType, bytes: Vec<u8>) -> TensorRef {
         let len = bytes.len();
-        TensorRef { backing: Backing::Bytes(Arc::new(bytes)), start: 0, len, shape, dtype: GgmlType::Bf16, minus: 0.0 }
+        TensorRef { backing: Backing::Bytes(Arc::new(bytes)), start: 0, len, shape, dtype, minus: 0.0 }
     }
 
     /// The rows of `parts` in order, as one matrix in their common format (copied into

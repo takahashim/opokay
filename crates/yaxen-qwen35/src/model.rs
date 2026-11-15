@@ -230,7 +230,8 @@ impl<B: QwenOps> Model<B> {
         let embed = b.load_embedding(embed_t)?;
         let head_t = if cfg.tie_embeddings { embed_t } else { s.get("lm_head.weight", "output.weight")? };
         let lm_head_bytes = head_t.bytes().len();
-        let lm_head = mat(&mut b, head_t)?;
+        count(head_t);
+        let lm_head = b.load_output(head_t)?;
         let final_norm = b.load_vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
         let mut layers = Vec::new();
         for (i, kind) in cfg.layers.iter().enumerate() {

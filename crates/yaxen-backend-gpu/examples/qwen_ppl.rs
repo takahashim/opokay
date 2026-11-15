@@ -2,7 +2,7 @@
 //! it: the tokens in chunks of `--ctx` (default 512), each chunk from an empty state, and the
 //! second half of every chunk scored (`ctx / 2 - 1` predictions per chunk).
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND] [--output q4|q8]`
 
 use std::time::Instant;
 
@@ -15,12 +15,13 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let model_path = std::path::PathBuf::from(args.next().context("MODEL")?);
     let file = args.next().context("FILE")?;
-    let (mut ctx, mut max_chunks, mut f32_path, mut gemm) = (512usize, usize::MAX, false, None);
+    let (mut ctx, mut max_chunks, mut f32_path, mut gemm, mut output) = (512usize, usize::MAX, false, None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--ctx" => ctx = args.next().context("--ctx N")?.parse()?,
             "--chunks" => max_chunks = args.next().context("--chunks N")?.parse()?,
             "--f32" => f32_path = true,
+            "--output" => output = Some(args.next().context("--output q4|q8")?.parse::<Quant>()?),
             "--gemm" => gemm = Some(args.next().context("--gemm KIND")?.parse::<GemmKind>()?),
             _ => anyhow::bail!("unknown option {a}"),
         }
@@ -38,8 +39,9 @@ fn main() -> Result<()> {
     if let Some(k) = gemm {
         gpu.set_gemm(k);
     }
-    let mut model =
-        Model::load(&model_path, QwenGpu::new(gpu, quant), Options { kv_tokens: ctx, slots: 1, snapshots: 0 })?;
+    let mut backend = QwenGpu::new(gpu, quant);
+    backend.output_quant = output;
+    let mut model = Model::load(&model_path, backend, Options { kv_tokens: ctx, slots: 1, snapshots: 0 })?;
     model.backend.gpu.precompile();
     let vocab = model.cfg.vocab_size;
     let chunks = (ids.len() / ctx).min(max_chunks);

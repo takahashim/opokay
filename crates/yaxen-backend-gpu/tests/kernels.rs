@@ -44,6 +44,10 @@ fn dequant(w: &[u16], k: usize, quant: Quant) -> Vec<f32> {
                 })
                 .collect()
         }
+        Quant::Q4K => {
+            let x: Vec<f32> = w.iter().map(|&x| bf(x)).collect();
+            yaxen_model::ggml::dequantize(GgmlType::Q4K, &yaxen_model::quant::quantize_q4_k(&x), x.len())
+        }
     }
 }
 
@@ -106,7 +110,9 @@ fn matmul_kernels_match_host() {
     // and not (tile tails).
     for (n, k) in [(256, 1536), (200, 1536), (130, 320)] {
         let w: Vec<u16> = values(n * k, 7).iter().map(|&v| f32_to_bf16(v * 0.05)).collect();
-        for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+        // (Q4_K, quantized at load, takes rows of whole blocks of 256)
+        let quants = [Quant::Bf16, Quant::Q8, Quant::Q4, Quant::Q4K];
+        for quant in quants.into_iter().filter(|&q| q != Quant::Q4K || k % 256 == 0) {
             let wd = dequant(&w, k, quant);
             // Up to 16 rows: the f32 GEMVs whatever the GEMM kind. Above: the GEMM, in
             // tiles of 32, 64 and 128 tokens.

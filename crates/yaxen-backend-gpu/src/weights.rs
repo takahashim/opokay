@@ -269,6 +269,12 @@ impl Gpu {
             return Ok(Weight::Vector(self.upload_weight("vector", bytemuck::cast_slice(&v))));
         }
         let (n, k) = (t.shape[0], t.shape[1]);
+        if quant == Quant::Q4K && t.dtype != yaxen_model::ggml::GgmlType::Q4K {
+            anyhow::ensure!(k.is_multiple_of(256), "Q4_K needs rows of whole blocks of 256 ({k} columns)");
+            let q = yaxen_model::quant::quantize_q4_k(&t.to_f32_vec());
+            let t = TensorRef::from_bytes(vec![n, k], yaxen_model::ggml::GgmlType::Q4K, q);
+            return self.load_weight(&t, Quant::Auto);
+        }
         let plan = MatrixPlan::of(t, quant);
         // A matrix whose buffers one storage binding cannot cover in the format chosen for
         // it is read at 4 bits instead (only when the format was left to us). Each buffer
@@ -305,6 +311,13 @@ impl Gpu {
             Quant::Bf16 => {
                 let q = self.upload_weight("bf16", bytemuck::cast_slice(bf16));
                 Matrix { fmt: Format::Bf16, n, k, q, s: None, s16: None }
+            }
+            Quant::Q4K => {
+                anyhow::ensure!(k.is_multiple_of(256), "Q4_K needs rows of whole blocks of 256 ({k} columns)");
+                let x: Vec<f32> = bf16.iter().map(|&b| yaxen_model::bf16_to_f32(b)).collect();
+                let q = yaxen_model::quant::quantize_q4_k(&x);
+                let t = TensorRef::from_bytes(vec![n, k], yaxen_model::ggml::GgmlType::Q4K, q);
+                self.load_gguf_matrix(&t, n, k)?.expect("Q4_K has a GPU layout")
             }
         })
     }

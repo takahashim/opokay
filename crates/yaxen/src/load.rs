@@ -44,7 +44,9 @@ pub fn with_model<F: OnModel>(a: &LoadArgs, f: F) -> Result<F::Out> {
         let model = Model::load(&a.model, Cpu::new(), opts)?;
         f.run(engine(a, model, t)?)
     } else {
-        let model = Model::load(&a.model, QwenGpu::new(GpuBackend::new()?, Quant::Auto), opts)?;
+        let mut backend = QwenGpu::new(GpuBackend::new()?, Quant::Auto);
+        backend.output_quant = a.output_quant;
+        let model = Model::load(&a.model, backend, opts)?;
         model.backend.gpu.precompile();
         f.run(engine(a, model, t)?)
     }

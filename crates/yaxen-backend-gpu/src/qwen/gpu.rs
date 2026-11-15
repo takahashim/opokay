@@ -14,6 +14,9 @@ pub struct QwenGpu {
     /// How matrices are stored (`Quant::Bf16` keeps a checkpoint lossless, `Quant::Auto`
     /// keeps a GGUF file's own blocks).
     pub quant: Quant,
+    /// How the output matrix is stored, if not as `quant` says (it is read at every step, and
+    /// by every MTP draft: a lighter format makes both faster).
+    pub output_quant: Option<Quant>,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
     runs: usize,
     /// Rows of the pass whose state is kept (`Pass::ckpt`).
@@ -41,7 +44,7 @@ pub struct QwenStore {
 
 impl QwenGpu {
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
-        QwenGpu { gpu, quant, runs: 0, ckrows: 0 }
+        QwenGpu { gpu, quant, output_quant: None, runs: 0, ckrows: 0 }
     }
 }
 
@@ -82,6 +85,11 @@ impl QwenOps for QwenGpu {
     fn load_matrix(&mut self, t: &TensorRef) -> Result<Weight> {
         ensure!(t.shape.len() == 2, "expected a matrix, got shape {:?}", t.shape);
         self.gpu.load_weight(t, self.quant)
+    }
+
+    fn load_output(&mut self, t: &TensorRef) -> Result<Weight> {
+        let quant = self.output_quant.unwrap_or(self.quant);
+        self.gpu.load_weight(t, quant)
     }
 
     fn load_stacked(&mut self, parts: &[&TensorRef]) -> Result<Weight> {

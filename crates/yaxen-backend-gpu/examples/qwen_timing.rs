@@ -1,7 +1,7 @@
 //! Times a qwen35 prefill and decode on the GPU, and prints the greedy continuation of a
 //! short prompt so that the output can be eyeballed.
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4]`
 //!
 //! By default the matrices keep a GGUF file's format (a checkpoint's bf16 becomes Q8) and
 //! the device's tuned kernels run; `--f32` keeps bf16 and runs the f32 GEMM and GEMV, as
@@ -17,10 +17,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let f32_path = args.iter().any(|a| a == "--f32");
     let gemm: Option<GemmKind> = args.iter().position(|a| a == "--gemm").map(|i| args[i + 1].parse().unwrap());
+    let output: Option<Quant> = args.iter().position(|a| a == "--output").map(|i| args[i + 1].parse().unwrap());
     let mut pos = args
         .iter()
         .enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--gemm"))
+        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || (args[i - 1] != "--gemm" && args[i - 1] != "--output")))
         .map(|(_, a)| a);
     let path = std::path::PathBuf::from(pos.next().expect("model directory or GGUF file"));
     let n: usize = pos.next().map_or(256, |s| s.parse().unwrap());
@@ -37,9 +38,10 @@ fn main() {
         gpu.set_gemm(k);
     }
     let t = Instant::now();
+    let mut backend = QwenGpu::new(gpu, quant);
+    backend.output_quant = output;
     let mut model =
-        Model::load(&path, QwenGpu::new(gpu, quant), Options { kv_tokens: n.max(1024) + 64, slots: 1, snapshots: 0 })
-            .unwrap();
+        Model::load(&path, backend, Options { kv_tokens: n.max(1024) + 64, slots: 1, snapshots: 0 }).unwrap();
     model.backend.gpu.precompile();
     eprintln!(
         "{} on {}: {} MB of matrices in the file, loaded in {:.1} s",
