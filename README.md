@@ -10,9 +10,24 @@ translation. The first target
 is `Qwen/Qwen3.8-27B` (architecture `qwen35`: Gated DeltaNet + gated attention) at Q4_K_M,
 on an integrated GPU (Radeon 780M, 60 GiB shared memory).
 
-**Status:** `yaxen-qwen35` runs Qwen3.5 on the CPU in f32 and matches HF transformers (see
-[DESIGN.md](DESIGN.md) §6). The GPU path is being built (§8); there is no command-line tool or server
-yet. yaxus's own design notes and measurement log are kept, unedited, in [docs/from-yaxus](docs/from-yaxus).
+**Status:** Qwen3.5 / Qwen3.8 models run on the GPU and match the f32 CPU reference, which matches HF
+transformers (see [DESIGN.md](DESIGN.md) §6, §8). On a Radeon 780M, Qwen3.8-27B at Q4_K_M decodes at
+4.7 tok/s and prefills at 92 tok/s (llama.cpp: 4.53 and 86.6), with the same greedy output and
+perplexity. yaxus's own design notes and measurement log are kept, unedited, in
+[docs/from-yaxus](docs/from-yaxus).
+
+## Usage
+
+```sh
+cargo build --release -p yaxen
+yaxen chat MODEL.gguf [--think] [--greedy] [-n N] ["a question"]   # turns from stdin without a question
+yaxen serve MODEL.gguf [--addr 127.0.0.1:8080]                     # OpenAI-compatible /v1/chat/completions
+```
+
+The server takes `messages`, `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
+`presence_penalty`, `seed` and `reasoning_effort` (`none` turns thinking off), returns the thinking as
+`reasoning_content`, runs several requests at once, and reuses the state of a conversation's previous
+turn (`usage.prompt_tokens_details.cached_tokens`). Tools and images are not supported.
 
 ## Crates
 
@@ -20,9 +35,10 @@ yet. yaxus's own design notes and measurement log are kept, unedited, in [docs/f
   KV cache.
 - `yaxen-backend-gpu`: wgpu (Vulkan, Metal) kernels: quantized matrix products, norms, embedding,
   argmax and attention over the paged KV cache.
-- `yaxen-qwen35`: the qwen35 architecture (Gated DeltaNet + gated attention), an f32 CPU reference
-  that reads HF checkpoints and GGUF files, with the Qwen tokenizer, chat template and sampler.
-  `cargo run --release -p yaxen-qwen35 --example chat -- MODEL` talks to a small model.
+- `yaxen-qwen35`: the qwen35 architecture (Gated DeltaNet + gated attention): the forward pass over
+  any backend (`QwenOps`), the f32 CPU reference, the Qwen tokenizer, chat template and sampler, state
+  snapshots and the engine that runs many generations.
+- `yaxen`: the `yaxen` command (`chat`, `serve`).
 
 ## License
 

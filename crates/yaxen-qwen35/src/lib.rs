@@ -8,6 +8,7 @@ pub mod backend;
 pub mod chat;
 pub mod config;
 pub mod cpu;
+pub mod engine;
 pub mod model;
 pub mod ops;
 pub mod repl;

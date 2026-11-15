@@ -23,14 +23,16 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - P2 (§8.12): 27B の Q4_K_M が GPU で動き、greedy の出力が llama.cpp と同じ、PPL 5.5142 (llama.cpp 5.5196)。
   デコード 4.7 tok/s、プリフィル 92.0 tok/s (既定の GEMM は int8、ユーザーの決定)。llama.cpp は 4.53 / 86.6。
 - 長い文脈のデコードは split-K で 16k でも 4.1 tok/s。長いプリフィルは遅い (16k で 38 tok/s、§8.12)。
-- P3 の途中 (§8.13): スナップショットで会話の 2 ターン目以降は前のターンを流し直さない。
-- 次: 複数系列のスケジューラ、CLI とサーバ (API の形は指定なし)。
+- P3 (§8.13): スナップショット (会話の 2 ターン目以降は前のターンを流し直さない)、複数系列のエンジン、`yaxen` コマンド
+  (`chat`、OpenAI 互換の `serve`)。
+- 次の候補: 4B Q4_K_M (要ダウンロード 約 2.7 GB)、P4 の投機的デコード、長いプロンプトのプリフィル、KV の f16。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 
 ## コマンド
 
 ```sh
+cargo build --release -p yaxen && ./target/release/yaxen serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer

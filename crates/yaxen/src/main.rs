@@ -1,0 +1,72 @@
+//! `yaxen chat MODEL [options] [PROMPT]`: a conversation in the terminal.
+//! `yaxen serve MODEL [--addr HOST:PORT]`: an OpenAI-compatible HTTP API (`/v1/chat/completions`,
+//! `/v1/models`).
+//!
+//! MODEL is a GGUF file or an HF checkpoint directory of a Qwen3.5 / Qwen3.8 model. The model
+//! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
+
+mod load;
+mod server;
+
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "yaxen", version, about = "Run Qwen3.5 / Qwen3.8 models on the GPU")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Chat in the terminal (one PROMPT, or turns from stdin).
+    Chat {
+        #[command(flatten)]
+        load: LoadArgs,
+        /// The options of the chat loop (`--think`, `--greedy`, `--temp T`, `-n N`, ...) and
+        /// the prompt.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Serve the OpenAI chat API.
+    Serve {
+        #[command(flatten)]
+        load: LoadArgs,
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        /// The name `/v1/models` gives the model (default: the file name).
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Args, Clone)]
+pub struct LoadArgs {
+    /// A GGUF file or an HF checkpoint directory.
+    pub model: std::path::PathBuf,
+    /// Run on the CPU (f32 reference) instead of the GPU.
+    #[arg(long)]
+    pub cpu: bool,
+    /// Tokens the KV cache holds, over all sequences.
+    #[arg(long, default_value_t = 32768)]
+    pub kv_tokens: usize,
+    /// Sequences generating at once.
+    #[arg(long, default_value_t = 4)]
+    pub slots: usize,
+    /// Conversation states kept for reuse by the next turn.
+    #[arg(long, default_value_t = 4)]
+    pub snapshots: usize,
+}
+
+fn main() -> anyhow::Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Chat { load, rest } => {
+            let mut argv = vec![load.model.display().to_string()];
+            argv.extend(rest);
+            let args = yaxen_qwen35::repl::Args::parse(argv.into_iter(), &[])?;
+            load::chat(&load, &args)
+        }
+        Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
+    }
+}

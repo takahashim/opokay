@@ -273,6 +273,11 @@ impl<B: QwenOps> Model<B> {
         })
     }
 
+    /// Tokens a sequence may reach (prompt and reply together).
+    pub fn context(&self) -> usize {
+        self.kv.max_pos()
+    }
+
     /// Bytes of the matrices as the file stores them.
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
