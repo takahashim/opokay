@@ -359,7 +359,7 @@ yaxen-backend-gpu  カーネルと GpuBackend の固有メソッド、それを�
 最大 RSS 16.4 GB。
 
 - **出力:** 「東京の特徴を三つ、簡潔に挙げてください。」(thinking なし、greedy) の答えが llama.cpp (`llama-cli -st
-  --reasoning off --temp 0`) と一字一句同じ (`examples/qwen_chat.rs`)。
+  --reasoning off --temp 0`) と一字一句同じ (当時の `examples/qwen_chat.rs`、今は `yaxen chat --greedy`)。
 - **perplexity** (`examples/qwen_ppl.rs`、llama-perplexity と同じ切り方: 512 トークンのチャンクを空の状態から流し、
   後半 255 トークンを採点)。`tests/golden/corpus/*.txt` を名前順に連結した 65,107 バイト (16,136 トークン、31 チャンク)。
   llama.cpp の値も同じファイルで測り直した (前の 5.7681 は連結の順序が違うファイル)。
