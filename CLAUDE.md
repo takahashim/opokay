@@ -17,7 +17,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 済: フォーク、llama.cpp の基準取り、`crates/yaxen-qwen35` (f32 の CPU 参照、HF と一致)、
   Qwen のトークナイザ・チャットテンプレート (Qwen3.8)・サンプラー、設計案 (§8)。
 - 次: §8 の P1 (`QwenOps` トレイト、GPU の新規カーネル、0.8B/4B を GPU で CPU 参照と一致させる)。
-  最初に DeltaNet の逐次再帰カーネルの時間を測り、「chunked 版は不要」という見積もりを確かめる。
+  DeltaNet の逐次再帰は測って足りると確かめた (§8.1 の 2、`examples/deltanet_recurrence.rs`)。
 - 決定 (§8.9): PLaMo の経路は保守しない (テストが壊れても直さない、邪魔なら消す)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
 
@@ -59,6 +59,7 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - Qwen3.5-0.8B と 2B は K ヘッドと V ヘッドが同数 (16/16) で、V ヘッドの順序 (GGUF は tiled、safetensors は grouped)
   を検証できない。順序の確認には 4B 以上 (16/32) を使う。
 - Qwen3.5 の小さいモデルは `tie_word_embeddings: true`。27B は false。
+- WGSL でレジスタ配列をループ変数で引くと、Mesa が比較と選択の連鎖にして遅くなる (§8.1 の 2)。添字は定数に。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方
