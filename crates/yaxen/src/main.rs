@@ -57,6 +57,13 @@ pub struct LoadArgs {
     /// Conversation states kept for reuse by the next turn.
     #[arg(long, default_value_t = 4)]
     pub snapshots: usize,
+    /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors) for
+    /// speculative decoding.
+    #[arg(long)]
+    pub mtp: Option<std::path::PathBuf>,
+    /// Tokens the MTP head drafts per step (0: no speculation).
+    #[arg(long, default_value_t = 2)]
+    pub drafts: usize,
 }
 
 fn main() -> anyhow::Result<()> {

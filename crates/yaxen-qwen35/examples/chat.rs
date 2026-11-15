@@ -4,13 +4,14 @@
 
 use std::time::Instant;
 
+use yaxen_qwen35::engine::Engine;
 use yaxen_qwen35::{Model, repl};
 
 fn main() -> anyhow::Result<()> {
     let args = repl::Args::parse(std::env::args().skip(1), &[])?;
     let tok = repl::tokenizer(&args.model)?;
     let t = Instant::now();
-    let mut model = Model::open(&args.model)?;
+    let model = Model::open(&args.model)?;
     eprintln!("[loaded in {:.1} s]", t.elapsed().as_secs_f64());
-    repl::run(&mut model, &tok, &args)
+    repl::run(&mut Engine::new(model, 1), &tok, &args)
 }

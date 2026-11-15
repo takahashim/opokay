@@ -6,13 +6,19 @@
 //! A prompt starts from the longest snapshot it begins with (`Model::resume`), and the state
 //! at the end of the prompt and at the end of the reply is kept as a snapshot, so that the
 //! next turn of a conversation feeds only what follows.
+//!
+//! With the model's MTP head loaded and `Engine::drafts` > 0, a sequence generating alone is
+//! decoded speculatively (`Model::spec_round`): the head drafts tokens, one pass verifies
+//! them, and the sampler keeps them with their probability (`Sampler::sample_draft`), so the
+//! tokens are distributed as without drafts. Sequences generating side by side are decoded
+//! one token per pass, as without the head.
 
 use std::collections::VecDeque;
 
 use anyhow::Result;
 
 use crate::backend::QwenOps;
-use crate::model::{Model, State};
+use crate::model::{Model, Pending, State};
 use crate::sampler::{Sampler, SamplerConfig};
 
 pub struct Request {
@@ -50,14 +56,14 @@ pub enum Event {
 /// Receives a request's events; returning `false` cancels it.
 pub type Sink = Box<dyn FnMut(Event) -> bool + Send>;
 
-struct Pending {
+struct Prefill {
     req: Request,
     sink: Sink,
     st: State,
     reused: usize,
 }
 
-struct Active {
+struct Active<T> {
     req: Request,
     sink: Sink,
     st: State,
@@ -66,6 +72,9 @@ struct Active {
     out: Vec<u32>,
     /// The token to feed next.
     next: u32,
+    /// What a speculative round continues from (`None` once the sequence has been decoded
+    /// with others, without the head).
+    pend: Option<Pending<T>>,
 }
 
 pub struct Engine<B: QwenOps> {
@@ -73,15 +82,25 @@ pub struct Engine<B: QwenOps> {
     /// Requests not yet started (no state slot yet).
     queue: VecDeque<(Request, Sink)>,
     /// The request whose prompt is being fed.
-    prefill: Option<Pending>,
-    active: Vec<Active>,
+    prefill: Option<Prefill>,
+    active: Vec<Active<B::Tensor>>,
     /// The most sequences generating at once.
     pub max_active: usize,
+    /// Tokens the MTP head drafts per round (0: no speculation). Used when the model has the
+    /// head.
+    pub drafts: usize,
 }
 
 impl<B: QwenOps> Engine<B> {
     pub fn new(model: Model<B>, max_active: usize) -> Self {
-        Engine { model, queue: VecDeque::new(), prefill: None, active: Vec::new(), max_active: max_active.max(1) }
+        Engine {
+            model,
+            queue: VecDeque::new(),
+            prefill: None,
+            active: Vec::new(),
+            max_active: max_active.max(1),
+            drafts: 2,
+        }
     }
 
     pub fn submit(&mut self, req: Request, sink: Sink) {
@@ -134,7 +153,7 @@ impl<B: QwenOps> Engine<B> {
         match self.model.resume(&req.prompt) {
             Ok(st) => {
                 let reused = st.pos;
-                self.prefill = Some(Pending { req, sink, st, reused });
+                self.prefill = Some(Prefill { req, sink, st, reused });
             }
             Err(e) => {
                 sink(Event::Error(format!("{e:#}")));
@@ -145,13 +164,30 @@ impl<B: QwenOps> Engine<B> {
     /// Feeds the next piece of the prompt being prefilled; at its end, samples the first
     /// token and moves the request to the generating ones.
     fn feed_prompt(&mut self) -> Result<()> {
+        let spec = self.spec_on();
         let Some(p) = &mut self.prefill else { return Ok(()) };
-        let end = (p.st.pos + self.model.chunk).min(p.req.prompt.len());
-        let piece = p.req.prompt[p.st.pos..end].to_vec();
+        let p0 = p.st.pos;
+        let end = (p0 + self.model.chunk).min(p.req.prompt.len());
+        let piece = p.req.prompt[p0..end].to_vec();
         let last = end == p.req.prompt.len();
         let row = [piece.len() - 1];
         let rows: &[usize] = if last { &row } else { &[] };
-        let logits = match self.model.forward_rows(&mut p.st, &piece, rows) {
+        let mut pend = None;
+        let fed = if spec {
+            // (with the head: it runs over the piece too, each row paired with the token
+            // after it; the last piece's pairs wait for the token chosen after the prompt)
+            self.model.forward_hidden(&mut p.st, &piece, rows).and_then(|(logits, h)| {
+                if last {
+                    pend = Some(Pending { h, next: p.req.prompt[p0 + 1..end].to_vec(), first_pos: p0 + 1 });
+                } else {
+                    self.model.mtp(&p.st, &h, &p.req.prompt[p0 + 1..=end], p0 + 1)?;
+                }
+                Ok(logits)
+            })
+        } else {
+            self.model.forward_rows(&mut p.st, &piece, rows)
+        };
+        let logits = match fed {
             Ok(l) => l,
             Err(e) => {
                 let mut p = self.prefill.take().unwrap();
@@ -173,19 +209,32 @@ impl<B: QwenOps> Engine<B> {
             reused: p.reused,
             out: Vec::new(),
             next: 0,
+            pend: None,
         };
         if let Some(finish) = Self::take(&mut a, &logits) {
-            self.finish(a, finish)?;
+            self.finish(a, finish, true)?;
         } else {
+            a.pend = pend.map(|p| p.then(a.next));
             self.active.push(a);
         }
         Ok(())
+    }
+
+    fn spec_on(&self) -> bool {
+        self.drafts > 0 && self.model.has_mtp()
     }
 
     /// One token for every generating sequence, in one pass.
     fn decode(&mut self) -> Result<()> {
         if self.active.is_empty() {
             return Ok(());
+        }
+        let alone = self.active.len() == 1 && self.queue.is_empty() && self.prefill.is_none();
+        if self.spec_on() && alone && self.active[0].pend.is_some() {
+            return self.spec_decode();
+        }
+        for a in &mut self.active {
+            a.pend = None;
         }
         let toks: Vec<[u32; 1]> = self.active.iter().map(|a| [a.next]).collect();
         let logits = {
@@ -196,7 +245,7 @@ impl<B: QwenOps> Engine<B> {
         let mut still = Vec::with_capacity(self.active.len());
         for (mut a, l) in std::mem::take(&mut self.active).into_iter().zip(logits) {
             match Self::take(&mut a, &l) {
-                Some(finish) => self.finish(a, finish)?,
+                Some(finish) => self.finish(a, finish, true)?,
                 None => still.push(a),
             }
         }
@@ -204,10 +253,45 @@ impl<B: QwenOps> Engine<B> {
         Ok(())
     }
 
+    /// A speculative round for the one generating sequence.
+    fn spec_decode(&mut self) -> Result<()> {
+        let mut a = self.active.pop().expect("one sequence");
+        let mut pend = a.pend.take().expect("a pending round");
+        let k = self.drafts.min(a.req.max_new.saturating_sub(a.out.len())).max(1);
+        let new = {
+            let (sampler, mut seen) = (&mut a.sampler, a.out.clone());
+            let mut choose = |l: &[f32], d: Option<u32>| {
+                let r = match d {
+                    Some(d) => sampler.sample_draft(l, &seen, d),
+                    None => (sampler.sample(l, &seen), false),
+                };
+                seen.push(r.0);
+                r
+            };
+            self.model.spec_round(&mut a.st, &mut pend, k, &mut choose)?
+        };
+        for (i, &tok) in new.iter().enumerate() {
+            // (only the round's last token is not fed: a stop before it leaves the state past
+            // the reply, which is then not kept)
+            if let Some(finish) = Self::emit(&mut a, tok) {
+                let clean = i + 1 == new.len();
+                return self.finish(a, finish, clean);
+            }
+        }
+        a.pend = Some(pend);
+        self.active.push(a);
+        Ok(())
+    }
+
     /// Samples from a sequence's last logits and sends the token; the reason it ends, if it
     /// does.
-    fn take(a: &mut Active, logits: &[f32]) -> Option<Finish> {
+    fn take(a: &mut Active<B::Tensor>, logits: &[f32]) -> Option<Finish> {
         let tok = a.sampler.sample(logits, &a.out);
+        Self::emit(a, tok)
+    }
+
+    /// Sends a chosen token; the reason the reply ends, if it does.
+    fn emit(a: &mut Active<B::Tensor>, tok: u32) -> Option<Finish> {
         if a.req.stop.contains(&tok) {
             return Some(Finish::Stop);
         }
@@ -219,9 +303,11 @@ impl<B: QwenOps> Engine<B> {
         (a.out.len() >= a.req.max_new).then_some(Finish::Length)
     }
 
-    fn finish(&mut self, mut a: Active, finish: Finish) -> Result<()> {
+    /// Ends a reply; `clean`: the state holds exactly the prompt and the reply (not tokens
+    /// fed past a stop), so that it can be kept as a snapshot.
+    fn finish(&mut self, mut a: Active<B::Tensor>, finish: Finish, clean: bool) -> Result<()> {
         // (the last token is sent but not fed; the snapshot ends with the tokens fed)
-        if finish == Finish::Stop {
+        if finish == Finish::Stop && clean {
             self.model.snapshot(&a.st)?;
         }
         (a.sink)(Event::Done {

@@ -25,7 +25,9 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 長い文脈のデコードは split-K で 16k でも 4.1 tok/s。長いプリフィルは遅い (16k で 38 tok/s、§8.12)。
 - P3 (§8.13): スナップショット (会話の 2 ターン目以降は前のターンを流し直さない)、複数系列のエンジン、`yaxen` コマンド
   (`chat`、OpenAI 互換の `serve`)。
-- 次の候補: MTP による自己投機 (9B の MTP は HF の safetensors にだけある)、出力行列の Q4_K 化、Q5_K の GPU カーネル、
+- MTP の投機 (§8.15): `yaxen chat/serve --mtp ~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors`。9B の greedy で 1.45 倍、
+  温度 1.0 では 1.1〜2.2 倍 (内容次第)。
+- 次の候補: 受理率に合わせた下書きの数、出力行列の Q4_K 化 (下書きのコストも下がる)、Q5_K の GPU カーネル、
   長いプロンプトのプリフィル、KV の f16。
 - 決定 (§8.9): PLaMo の経路は持たない (消した。将来はさておき当面は無視する)。投機的デコードでは seed の
   再現性は要らない。用途は汎用チャット、サーバ API は指定なし。
@@ -40,7 +42,7 @@ YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer
 cargo test --release -p yaxen-backend-gpu -- --ignored --test-threads 1   # GPU のテスト (カーネル単体と qwen の GPU 対 CPU、0.8B)
 YAXEN_QWEN35=MODEL cargo test --release -p yaxen-backend-gpu --test qwen_vs_cpu -- --ignored --nocapture
 cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
-cargo run --release -p yaxen-backend-gpu --example qwen_chat -- MODEL --greedy "質問"   # GPU で会話
+cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
 cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
 cargo check --target wasm32-unknown-unknown -p yaxen-backend-gpu   # WebGPU の経路が壊れていないか
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets  # CI と同じ
@@ -64,6 +66,7 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
   (yaxen の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので yaxen では読めない)、
   unsloth/Qwen3.5-0.8B-GGUF の BF16、lmstudio-community/Qwen3.5-2B-GGUF と 4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (開発の中心)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
+- 9B の MTP 層: `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。
 - HF の参照実装用 Python: `~/.venvs/yaxen-ref/bin/python` (torch 2.15 CPU、transformers 5.23)。
   golden の生成スクリプトは `tests/golden/gen_*.py`。
 - llama.cpp: `~/git/llama.cpp` (チェックアウトは触らない)、Vulkan ビルドは `build-vulkan/bin/`

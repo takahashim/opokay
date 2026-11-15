@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use yaxen_qwen35::chat::{ChatOptions, Effort, Message, render};
 use yaxen_qwen35::engine::{Engine, Event, Finish, Request};
-use yaxen_qwen35::{Model, QwenOps, SamplerConfig, StreamDecoder, Tokenizer, repl};
+use yaxen_qwen35::{QwenOps, SamplerConfig, StreamDecoder, Tokenizer, repl};
 
 use crate::LoadArgs;
 use crate::load::{OnModel, with_model};
@@ -50,15 +50,12 @@ struct App {
 struct EngineLoop {
     jobs: mpsc::Receiver<Job>,
     ready: mpsc::Sender<Result<usize>>,
-    slots: usize,
 }
 
 impl OnModel for EngineLoop {
     type Out = ();
-    fn run<B: QwenOps>(self, model: Model<B>) -> Result<()> {
-        let context = model.context();
-        let mut engine = Engine::new(model, self.slots);
-        let _ = self.ready.send(Ok(context));
+    fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<()> {
+        let _ = self.ready.send(Ok(engine.model.context()));
         let submit = |engine: &mut Engine<B>, (req, tx): Job| {
             engine.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
         };
@@ -87,10 +84,9 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
     });
     let (jobs, rx) = mpsc::channel();
     let (ready, ready_rx) = mpsc::channel();
-    let slots = load.slots;
     std::thread::spawn(move || {
         let fail = ready.clone();
-        if let Err(e) = with_model(&load, EngineLoop { jobs: rx, ready, slots }) {
+        if let Err(e) = with_model(&load, EngineLoop { jobs: rx, ready }) {
             let _ = fail.send(Err(e));
         }
     });

@@ -22,8 +22,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::backend::QwenOps;
 use crate::chat::{ChatOptions, Message, render};
-use crate::model::Model;
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::engine::{Engine, Event, Request};
+use crate::sampler::SamplerConfig;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 
 pub struct Args {
@@ -84,52 +84,57 @@ pub fn tokenizer(model: &Path) -> Result<Tokenizer> {
     }
 }
 
-/// The turns of a conversation: the prompt, or the lines of stdin. A turn's prompt starts
-/// with the previous one, so the state at the end of each prompt (and of each reply) is kept
-/// as a snapshot (when the model has room for them, `Options::snapshots`) and the next turn
-/// feeds only what follows it.
-pub fn run<B: QwenOps>(model: &mut Model<B>, tok: &Tokenizer, a: &Args) -> Result<()> {
-    let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
+/// The turns of a conversation: the prompt, or the lines of stdin, run on the engine. A
+/// turn's prompt starts with the previous one, and the engine keeps the state at the end of
+/// each prompt and reply as a snapshot (when the model has room for them,
+/// `Options::snapshots`), so the next turn feeds only what follows it.
+pub fn run<B: QwenOps>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Result<()> {
+    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
     let opts = ChatOptions { enable_thinking: a.think, ..Default::default() };
-    let mut sampler = Sampler::new(a.sampler.clone());
     let mut messages: Vec<Message> = a.system.clone().map(Message::system).into_iter().collect();
     let turns: Box<dyn Iterator<Item = String>> = match &a.prompt {
         Some(p) => Box::new(std::iter::once(p.clone())),
         None => Box::new(std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty())),
     };
-    let vocab = model.cfg.vocab_size;
+    // (the engine samples with one sampler per request: a conversation continues its seed)
+    let mut seed = a.sampler.seed;
     for user in turns {
         messages.push(Message::user(user));
-        let ids = tok.encode(&render(&messages, &opts)?);
-        let mut st = model.resume(&ids)?;
-        let reused = st.pos;
-        let start = Instant::now();
-        let mut f = model.forward(&mut st, &ids[reused..], false, false)?;
-        let prefill = start.elapsed().as_secs_f64();
-        model.snapshot(&st)?;
+        let prompt = tok.encode(&render(&messages, &opts)?);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sampler = crate::sampler::SamplerConfig { seed, ..a.sampler.clone() };
+        seed = seed.wrapping_add(1);
+        let req = Request { prompt, sampler, max_new: a.max_new, stop: stop.clone() };
+        engine.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
         let (mut out, mut dec) = (Vec::<u32>::new(), StreamDecoder::new());
-        let gen_start = Instant::now();
-        while out.len() < a.max_new {
-            let next = sampler.sample(&f.logits[f.logits.len() - vocab..], &out);
-            if stops.contains(&next) {
-                break;
+        let start = Instant::now();
+        let mut first = None;
+        let mut done = None;
+        while engine.busy() {
+            engine.step()?;
+            for ev in rx.try_iter() {
+                match ev {
+                    Event::Token(t) => {
+                        first.get_or_insert_with(|| start.elapsed().as_secs_f64());
+                        out.push(t);
+                        print!("{}", dec.push(tok, t, false));
+                        std::io::stdout().flush()?;
+                    }
+                    Event::Done { prompt_tokens, reused, .. } => done = Some((prompt_tokens, reused)),
+                    Event::Error(e) => anyhow::bail!("{e}"),
+                }
             }
-            out.push(next);
-            print!("{}", dec.push(tok, next, false));
-            std::io::stdout().flush()?;
-            f = model.forward(&mut st, &[next], false, false)?;
         }
         println!("{}", dec.finish());
-        model.snapshot(&st)?;
-        model.free_state(st);
-        let secs = gen_start.elapsed().as_secs_f64();
-        let fed = ids.len() - reused;
+        let secs = start.elapsed().as_secs_f64();
+        let prefill = first.unwrap_or(secs);
+        let (prompt_tokens, reused) = done.unwrap_or_default();
+        let fed = prompt_tokens - reused;
         eprintln!(
-            "[prompt {} tokens ({reused} reused), {fed} in {prefill:.1} s ({:.1} tok/s); {} new tokens, {:.1} tok/s]",
-            ids.len(),
+            "[prompt {prompt_tokens} tokens ({reused} reused), {fed} in {prefill:.1} s ({:.1} tok/s); {} new tokens, {:.1} tok/s]",
             fed as f64 / prefill.max(1e-9),
             out.len(),
-            out.len() as f64 / secs.max(1e-9)
+            out.len().saturating_sub(1) as f64 / (secs - prefill).max(1e-9)
         );
         // Keep the reply (and its thinking, if any) for the next turn.
         let text = tok.decode(&out, true);

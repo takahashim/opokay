@@ -359,12 +359,13 @@ impl<B: QwenOps> Model<B> {
         cfg
     }
 
-    /// Loads the MTP head from a safetensors file with the checkpoint's `mtp.*` tensors.
-    /// Every sequence and snapshot is dropped (the store gains the head's KV layer).
+    /// Loads the MTP head: the checkpoint's `mtp.*` tensors, from its directory or from a
+    /// safetensors file of them alone. Every sequence and snapshot is dropped (the store gains
+    /// the head's KV layer).
     pub fn load_mtp(&mut self, path: &Path) -> Result<()> {
         self.drop_snapshots();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
-        let w = Weights::open_file(path)?;
+        let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
         let h = self.cfg.hidden_size;
         let b = &mut self.backend;
         let get = |n: &str| w.get(n).with_context(|| format!("{}: {n} missing", path.display()));

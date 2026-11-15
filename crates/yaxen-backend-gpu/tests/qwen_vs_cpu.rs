@@ -273,3 +273,57 @@ fn rollback_matches_feeding_the_kept_tokens() {
         assert!(e < tol, "{name}: {e:.2e}");
     }
 }
+
+/// The MTP head of an HF checkpoint (its `mtp.*` tensors): its draft on the GPU is the
+/// CPU's, and the engine's speculative greedy decoding gives plain greedy's tokens on both.
+#[test]
+#[ignore]
+fn mtp_drafts_and_speculation_match() {
+    use yaxen_qwen35::SamplerConfig;
+    use yaxen_qwen35::engine::{Engine, Event, Request};
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let path = model_path().unwrap();
+    if !path.is_dir() {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+        return;
+    }
+    g.load_mtp(&path).unwrap();
+    c.load_mtp(&path).unwrap();
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let ids = prompt(40);
+    fn draft<B: QwenOps>(m: &mut Model<B>, ids: &[u32]) -> Vec<f32> {
+        let mut st = m.new_state().unwrap();
+        let (logits, pend) = m.prefill_mtp(&mut st, ids).unwrap();
+        let pend = pend.then(argmax(&logits));
+        let d = m.mtp(&st, &pend.h, &pend.next, pend.first_pos).unwrap().0;
+        m.free_state(st);
+        d
+    }
+    let e = rel(&draft(&mut g, &ids), &draft(&mut c, &ids));
+    eprintln!("MTP draft logits, GPU vs CPU: {e:.2e}");
+    assert!(e < tol, "{e:.2e}");
+
+    fn speculative<B: QwenOps>(m: Model<B>, ids: &[u32], n: usize) -> (Vec<u32>, Model<B>) {
+        let mut e = Engine::new(m, 1);
+        e.drafts = 2;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = Request { prompt: ids.to_vec(), sampler: SamplerConfig::greedy(), max_new: n, stop: vec![] };
+        e.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
+        while e.busy() {
+            e.step().unwrap();
+        }
+        let toks = rx.try_iter().filter_map(|ev| if let Event::Token(t) = ev { Some(t) } else { None }).collect();
+        (toks, e.model)
+    }
+    fn check<B: QwenOps>(name: &str, m: Model<B>, ids: &[u32]) {
+        let (spec, mut m) = speculative(m, ids, 24);
+        let plain = m.generate(ids, 24).unwrap();
+        eprintln!("{name}: speculative greedy {} tokens, same as plain: {}", spec.len(), spec == plain);
+        assert_eq!(spec, plain, "{name}");
+    }
+    check("gpu", g, &ids);
+    check("cpu", c, &ids);
+}
