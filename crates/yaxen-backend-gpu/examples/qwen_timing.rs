@@ -38,7 +38,8 @@ fn main() {
     }
     let t = Instant::now();
     let mut model =
-        Model::load(&path, QwenGpu::new(gpu, quant), Options { kv_tokens: n.max(1024) + 64, slots: 1 }).unwrap();
+        Model::load(&path, QwenGpu::new(gpu, quant), Options { kv_tokens: n.max(1024) + 64, slots: 1, snapshots: 0 })
+            .unwrap();
     model.backend.gpu.precompile();
     eprintln!(
         "{} on {}: {} MB of matrices in the file, loaded in {:.1} s",

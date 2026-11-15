@@ -20,7 +20,8 @@ fn main() -> anyhow::Result<()> {
         Quant::Auto
     };
     let t = Instant::now();
-    let mut model = Model::load(&args.model, QwenGpu::new(gpu, quant), Options { kv_tokens: 16384, slots: 1 })?;
+    let mut model =
+        Model::load(&args.model, QwenGpu::new(gpu, quant), Options { kv_tokens: 16384, slots: 1, snapshots: 2 })?;
     model.backend.gpu.precompile();
     eprintln!("[{} loaded in {:.1} s]", model.backend.name(), t.elapsed().as_secs_f64());
     repl::run(&mut model, &tok, &args)

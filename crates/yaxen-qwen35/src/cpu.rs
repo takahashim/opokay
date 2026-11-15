@@ -138,6 +138,15 @@ impl QwenOps for Cpu {
         }
     }
 
+    fn copy_slot(&mut self, store: &mut Store, src: u32, dst: u32) {
+        let from: Vec<(Vec<f32>, Vec<f32>)> =
+            store.slots[src as usize].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
+        for (l, (conv, rec)) in store.slots[dst as usize].iter_mut().zip(from) {
+            l.conv = conv;
+            l.rec = rec;
+        }
+    }
+
     fn copy_kv_page(&mut self, store: &mut Store, src: u32, dst: u32) {
         let n = PAGE * store.kv_dim();
         let (s, d) = (src as usize * n, dst as usize * n);

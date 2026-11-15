@@ -53,12 +53,25 @@ pub struct Options {
     pub kv_tokens: usize,
     /// DeltaNet state slots: the most sequences alive at once.
     pub slots: usize,
+    /// Snapshots kept for prefix reuse ([`Model::snapshot`], [`Model::resume`]), each with a
+    /// state slot of its own (on top of `slots`) and KV pages shared with its sequence.
+    pub snapshots: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { kv_tokens: 8192, slots: 4 }
+        Options { kv_tokens: 8192, slots: 4, snapshots: 0 }
     }
+}
+
+/// The state of a sequence at the end of its tokens, kept for a later prompt that starts
+/// with them. A DeltaNet state cannot be wound back, so a prompt reuses a snapshot only as
+/// a whole.
+struct Snapshot {
+    seq: SeqId,
+    slot: u32,
+    /// Last use (a counter).
+    used: u64,
 }
 
 pub struct Model<B: QwenOps> {
@@ -74,6 +87,9 @@ pub struct Model<B: QwenOps> {
     store: B::Store,
     kv: KvCache,
     free_slots: Vec<u32>,
+    snapshots: Vec<Snapshot>,
+    max_snapshots: usize,
+    clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
 }
@@ -233,11 +249,12 @@ impl<B: QwenOps> Model<B> {
             });
         }
         let kv_pages = opts.kv_tokens.div_ceil(PAGE);
-        let store = b.new_store(&cfg, kv_pages, opts.slots)?;
+        let slots = opts.slots + opts.snapshots;
+        let store = b.new_store(&cfg, kv_pages, slots)?;
         let mut kv = KvCache::new(kv_pages, opts.kv_tokens);
         // (a DeltaNet state cannot be resumed from the middle of another sequence)
         kv.set_prefix_reuse(false);
-        let free_slots = (0..opts.slots as u32).rev().collect();
+        let free_slots = (0..slots as u32).rev().collect();
         Ok(Model {
             cfg,
             backend: b,
@@ -249,6 +266,9 @@ impl<B: QwenOps> Model<B> {
             store,
             kv,
             free_slots,
+            snapshots: Vec::new(),
+            max_snapshots: opts.snapshots,
+            clock: 0,
             weight_bytes: weight_bytes.get(),
         })
     }
@@ -263,6 +283,7 @@ impl<B: QwenOps> Model<B> {
     #[doc(hidden)]
     pub fn set_v_order(&mut self, order: crate::VOrder) -> Result<()> {
         self.cfg.v_order = order;
+        self.drop_snapshots();
         let slots = self.free_slots.len();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
         self.store = self.backend.new_store(&self.cfg, self.kv.total_pages(), slots)?;
@@ -271,9 +292,112 @@ impl<B: QwenOps> Model<B> {
 
     /// A new, empty sequence.
     pub fn new_state(&mut self) -> Result<State> {
-        let slot = self.free_slots.pop().context("every state slot is in use")?;
+        let slot = self.take_slot()?;
         self.backend.clear_slot(&mut self.store, slot);
         Ok(State { seq: self.kv.new_seq(), slot, pos: 0 })
+    }
+
+    /// A free state slot, evicting the least recently used snapshot if there is none.
+    fn take_slot(&mut self) -> Result<u32> {
+        if let Some(s) = self.free_slots.pop() {
+            return Ok(s);
+        }
+        ensure!(self.evict_snapshot(), "every state slot is in use");
+        Ok(self.free_slots.pop().expect("an evicted snapshot frees its slot"))
+    }
+
+    /// Drops the least recently used snapshot; `false` when there is none.
+    fn evict_snapshot(&mut self) -> bool {
+        let Some(i) = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].used) else { return false };
+        let s = self.snapshots.swap_remove(i);
+        self.kv.free_seq(s.seq);
+        self.free_slots.push(s.slot);
+        true
+    }
+
+    /// Drops every snapshot.
+    pub fn drop_snapshots(&mut self) {
+        while self.evict_snapshot() {}
+    }
+
+    /// Keeps the state of `st` (its tokens so far) for a later prompt that starts with
+    /// them ([`Model::resume`]). Returns `false` when no room could be made for it.
+    pub fn snapshot(&mut self, st: &State) -> Result<bool> {
+        if self.max_snapshots == 0 || st.pos == 0 {
+            return Ok(false);
+        }
+        self.clock += 1;
+        let tokens = self.kv.seq_tokens(st.seq);
+        if let Some(s) = self.snapshots.iter_mut().find(|s| self.kv.seq_tokens(s.seq) == tokens) {
+            s.used = self.clock;
+            return Ok(true);
+        }
+        if self.snapshots.len() >= self.max_snapshots {
+            self.evict_snapshot();
+        }
+        let Ok(slot) = self.take_slot() else { return Ok(false) };
+        let mut copies = Vec::new();
+        let seq = loop {
+            match self.kv.fork(st.seq, st.pos, &mut copies) {
+                Ok(seq) => break seq,
+                // (the KV arena is full: older snapshots go first)
+                Err(_) if self.evict_snapshot() => continue,
+                Err(_) => {
+                    self.free_slots.push(slot);
+                    return Ok(false);
+                }
+            }
+        };
+        for c in copies {
+            self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
+        }
+        self.backend.copy_slot(&mut self.store, st.slot, slot);
+        self.snapshots.push(Snapshot { seq, slot, used: self.clock });
+        Ok(true)
+    }
+
+    /// A sequence for `prompt` that starts from the longest snapshot whose tokens begin it
+    /// (leaving at least one token to feed), or an empty one. Feed it `prompt[st.pos..]`.
+    pub fn resume(&mut self, prompt: &[u32]) -> Result<State> {
+        let best = (0..self.snapshots.len())
+            .filter(|&i| {
+                let t = self.kv.seq_tokens(self.snapshots[i].seq);
+                t.len() < prompt.len() && prompt.starts_with(t)
+            })
+            .max_by_key(|&i| self.kv.seq_len(self.snapshots[i].seq));
+        let Some(i) = best else { return self.new_state() };
+        self.clock += 1;
+        self.snapshots[i].used = self.clock;
+        let (src_seq, src_slot) = (self.snapshots[i].seq, self.snapshots[i].slot);
+        let len = self.kv.seq_len(src_seq);
+        // (a slot for the new sequence: a free one, or one of another snapshot)
+        let slot = match self.free_slots.pop() {
+            Some(s) => s,
+            None => {
+                let other = (0..self.snapshots.len()).filter(|&j| j != i).min_by_key(|&j| self.snapshots[j].used);
+                let Some(j) = other else {
+                    // The only snapshot becomes the sequence itself.
+                    let s = self.snapshots.swap_remove(i);
+                    return Ok(State { seq: s.seq, slot: s.slot, pos: len });
+                };
+                let s = self.snapshots.swap_remove(j);
+                self.kv.free_seq(s.seq);
+                s.slot
+            }
+        };
+        let mut copies = Vec::new();
+        let seq = match self.kv.fork(src_seq, len, &mut copies) {
+            Ok(seq) => seq,
+            Err(e) => {
+                self.free_slots.push(slot);
+                return Err(e);
+            }
+        };
+        for c in copies {
+            self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
+        }
+        self.backend.copy_slot(&mut self.store, src_slot, slot);
+        Ok(State { seq, slot, pos: len })
     }
 
     /// Ends a sequence, freeing its KV pages and state slot.
@@ -334,7 +458,14 @@ impl<B: QwenOps> Model<B> {
         let eps = self.cfg.rms_norm_eps;
         let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
         let mut copies = Vec::new();
-        let rows = self.kv.append(&seqs, &mut copies)?;
+        let rows = loop {
+            match self.kv.append(&seqs, &mut copies) {
+                Ok(rows) => break rows,
+                // (the KV arena is full: snapshots go first)
+                Err(_) if self.evict_snapshot() => copies.clear(),
+                Err(e) => return Err(e),
+            }
+        };
         let slot = items.iter().flat_map(|(st, ids)| std::iter::repeat_n(st.slot, ids.len())).collect();
         let t = rows.meta.ids.len();
         let b = &mut self.backend;

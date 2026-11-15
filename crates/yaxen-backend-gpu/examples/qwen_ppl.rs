@@ -38,7 +38,8 @@ fn main() -> Result<()> {
     if let Some(k) = gemm {
         gpu.set_gemm(k);
     }
-    let mut model = Model::load(&model_path, QwenGpu::new(gpu, quant), Options { kv_tokens: ctx, slots: 1 })?;
+    let mut model =
+        Model::load(&model_path, QwenGpu::new(gpu, quant), Options { kv_tokens: ctx, slots: 1, snapshots: 0 })?;
     model.backend.gpu.precompile();
     let vocab = model.cfg.vocab_size;
     let chunks = (ids.len() / ctx).min(max_chunks);

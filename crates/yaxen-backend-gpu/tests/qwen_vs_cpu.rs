@@ -47,7 +47,7 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
         // (a checkpoint stays bf16; a GGUF file keeps its blocks)
         if gguf { Quant::Auto } else { Quant::Bf16 }
     };
-    let opts = Options { kv_tokens: 2048, slots: 2 };
+    let opts = Options { kv_tokens: 2048, slots: 2, snapshots: 2 };
     let g = Model::load(&path, QwenGpu::new(gpu, quant), opts).unwrap();
     let c = Model::load(&path, Cpu::new(), opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
@@ -200,5 +200,41 @@ fn long_context_decode_matches_cpu() {
         eprintln!("decode {step} at {}: logits rel err {e:.2e}", sg.pos);
         assert!(e < tol, "decode {step}: {e:.2e}");
         tok = argmax(&b);
+    }
+}
+
+/// A prompt resumed from a snapshot gives what it gives from the start, on the GPU and on
+/// the CPU; the snapshot outlives the sequence it was taken from.
+#[test]
+#[ignore]
+fn resumed_from_a_snapshot_matches_fresh() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    // (130 tokens: the snapshot's last KV page is partly used, and copied)
+    let (a, b) = (prompt(130), prompt(200));
+    let ab: Vec<u32> = a.iter().chain(&b[130..]).copied().collect();
+    fn run<B: QwenOps>(m: &mut Model<B>, a: &[u32], ab: &[u32]) -> (Vec<f32>, Vec<f32>, usize) {
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, a, false, false).unwrap();
+        assert!(m.snapshot(&st).unwrap());
+        m.free_state(st);
+        let mut st = m.resume(ab).unwrap();
+        let reused = st.pos;
+        let resumed = m.forward(&mut st, &ab[reused..], false, false).unwrap().logits;
+        m.free_state(st);
+        m.drop_snapshots();
+        let mut st = m.new_state().unwrap();
+        let fresh = m.forward(&mut st, ab, false, false).unwrap().logits;
+        m.free_state(st);
+        (resumed, fresh, reused)
+    }
+    for (name, (resumed, fresh, reused)) in [("gpu", run(&mut g, &a, &ab)), ("cpu", run(&mut c, &a, &ab))] {
+        let e = rel(&resumed, &fresh);
+        eprintln!("{name}: reused {reused} tokens, resumed vs fresh {e:.2e}");
+        assert_eq!(reused, a.len());
+        assert!(e < tol, "{name}: {e:.2e}");
     }
 }

@@ -79,6 +79,9 @@ pub trait QwenOps {
     fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<Self::Store>;
     /// Zeroes the DeltaNet state of `slot` (a new sequence).
     fn clear_slot(&mut self, store: &mut Self::Store, slot: u32);
+    /// Copies the DeltaNet state of slot `src` to `dst` (a snapshot, or a sequence resumed
+    /// from one).
+    fn copy_slot(&mut self, store: &mut Self::Store, src: u32, dst: u32);
     /// Copies KV page `src` of every layer to `dst` (copy on write).
     fn copy_kv_page(&mut self, store: &mut Self::Store, src: u32, dst: u32);
 

@@ -84,8 +84,10 @@ pub fn tokenizer(model: &Path) -> Result<Tokenizer> {
     }
 }
 
-/// The turns of a conversation: the prompt, or the lines of stdin. Every turn's prompt is
-/// prefilled anew (prefix reuse comes with the state snapshots).
+/// The turns of a conversation: the prompt, or the lines of stdin. A turn's prompt starts
+/// with the previous one, so the state at the end of each prompt (and of each reply) is kept
+/// as a snapshot (when the model has room for them, `Options::snapshots`) and the next turn
+/// feeds only what follows it.
 pub fn run<B: QwenOps>(model: &mut Model<B>, tok: &Tokenizer, a: &Args) -> Result<()> {
     let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
     let opts = ChatOptions { enable_thinking: a.think, ..Default::default() };
@@ -99,10 +101,12 @@ pub fn run<B: QwenOps>(model: &mut Model<B>, tok: &Tokenizer, a: &Args) -> Resul
     for user in turns {
         messages.push(Message::user(user));
         let ids = tok.encode(&render(&messages, &opts)?);
-        let mut st = model.new_state()?;
+        let mut st = model.resume(&ids)?;
+        let reused = st.pos;
         let start = Instant::now();
-        let mut f = model.forward(&mut st, &ids, false, false)?;
+        let mut f = model.forward(&mut st, &ids[reused..], false, false)?;
         let prefill = start.elapsed().as_secs_f64();
+        model.snapshot(&st)?;
         let (mut out, mut dec) = (Vec::<u32>::new(), StreamDecoder::new());
         let gen_start = Instant::now();
         while out.len() < a.max_new {
@@ -116,12 +120,14 @@ pub fn run<B: QwenOps>(model: &mut Model<B>, tok: &Tokenizer, a: &Args) -> Resul
             f = model.forward(&mut st, &[next], false, false)?;
         }
         println!("{}", dec.finish());
+        model.snapshot(&st)?;
         model.free_state(st);
         let secs = gen_start.elapsed().as_secs_f64();
+        let fed = ids.len() - reused;
         eprintln!(
-            "[prompt {} tokens in {prefill:.1} s ({:.1} tok/s); {} new tokens, {:.1} tok/s]",
+            "[prompt {} tokens ({reused} reused), {fed} in {prefill:.1} s ({:.1} tok/s); {} new tokens, {:.1} tok/s]",
             ids.len(),
-            ids.len() as f64 / prefill.max(1e-9),
+            fed as f64 / prefill.max(1e-9),
             out.len(),
             out.len() as f64 / secs.max(1e-9)
         );

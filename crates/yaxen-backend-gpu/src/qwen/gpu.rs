@@ -27,6 +27,9 @@ pub struct QwenStore {
     rec: Vec<Buf>,
     /// `[cos | sin][max_pos][rotary_dim / 2]`
     rope: Buf,
+    /// One slot's recurrent state: slots move through it (wgpu rejects a copy within one
+    /// buffer).
+    scratch: Buf,
     max_pos: usize,
 }
 
@@ -105,7 +108,8 @@ impl QwenOps for QwenGpu {
             let conv = (0..lin).map(|_| g.rec.dev.storage("conv-state", conv_bytes)).collect();
             let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
             let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
-            Ok(QwenStore { cfg: cfg.clone(), kv, conv, rec, rope, max_pos })
+            let scratch = g.rec.dev.storage("slot-scratch", rec_bytes / slots as u64);
+            Ok(QwenStore { cfg: cfg.clone(), kv, conv, rec, rope, scratch, max_pos })
         })
     }
 
@@ -118,6 +122,19 @@ impl QwenOps for QwenGpu {
             let zeros = vec![0u8; n];
             for b in bufs {
                 g.rec.dev.write(b, slot as u64 * n as u64, &zeros);
+            }
+        }
+    }
+
+    fn copy_slot(&mut self, store: &mut QwenStore, src: u32, dst: u32) {
+        let c = &store.cfg;
+        let conv = (c.conv_dim() * (c.conv_kernel - 1) * 4) as u64;
+        let rec = (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4) as u64;
+        let mut g = self.gpu.g();
+        for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
+            for b in bufs {
+                g.rec.dev.copy(b, src as u64 * n, &store.scratch, 0, n);
+                g.rec.dev.copy(&store.scratch, 0, b, dst as u64 * n, n);
             }
         }
     }
