@@ -439,9 +439,23 @@ impl<B: QwenOps> Model<B> {
 
     /// What one more draft costs, as a share of a decode step (estimated: decoding reads the
     /// weights, so it goes by the bytes the backend keeps them in): the MTP head reads its
-    /// matrices and the output matrix, and the verification has one more row (about 4% of a
-    /// step, measured on the 9B).
+    /// matrices and the output matrix (the coarse copy, if there is one), and the verification
+    /// has one more row ([`ROW_COST`]).
     pub fn draft_cost(&self) -> f64 {
+        let (head, out, main) = self.sizes();
+        (head + out) as f64 / main.max(1) as f64 + ROW_COST
+    }
+
+    /// What the MTP head costs (of a step) when it only takes the round's pairs into its KV
+    /// cache, without drafting (a round of drafts from the context, [`Model::spec_round`]).
+    pub fn mtp_feed_cost(&self) -> f64 {
+        let (head, _, main) = self.sizes();
+        head as f64 / main.max(1) as f64
+    }
+
+    /// Bytes read (as the backend stores them) by the MTP head's layers, by the output matrix a
+    /// draft uses, and by a step of the main model.
+    fn sizes(&self) -> (usize, usize, usize) {
         let b = &self.backend;
         let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
         let mut main = size(&[&self.lm_head]);
@@ -454,7 +468,7 @@ impl<B: QwenOps> Model<B> {
         }
         let head =
             self.mtp.as_ref().map_or(0, |m| size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]));
-        (head + size(&[&self.lm_head])) as f64 / main.max(1) as f64 + 0.04
+        (head, size(&[self.coarse_head.as_ref().unwrap_or(&self.lm_head)]), main)
     }
 
     /// Whether the MTP head is loaded.
@@ -475,6 +489,20 @@ impl<B: QwenOps> Model<B> {
     /// may lie ahead of it). Returns the logits of the last row (the draft of the token after
     /// it) and the head's hidden state of that row (the input of a chained draft).
     pub fn mtp(&mut self, st: &State, h: &B::Tensor, next: &[u32], first_pos: usize) -> Result<(Vec<f32>, B::Tensor)> {
+        let (l, last) = self.mtp_rows(st, h, next, first_pos, true)?;
+        Ok((l.expect("asked for"), last))
+    }
+
+    /// [`Model::mtp`], with the logits only if `logits` (without, the rows just go into the
+    /// head's KV cache).
+    fn mtp_rows(
+        &mut self,
+        st: &State,
+        h: &B::Tensor,
+        next: &[u32],
+        first_pos: usize,
+        logits: bool,
+    ) -> Result<(Option<Vec<f32>>, B::Tensor)> {
         let n = next.len();
         ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
         let end = first_pos + n;
@@ -509,9 +537,12 @@ impl<B: QwenOps> Model<B> {
         let d = b.matmul(&act, &m.down);
         let hm = b.add_rmsnorm(&mut y, &d, &m.norm, eps);
         let last = if n == 1 { hm } else { b.select_rows(&hm, &[n - 1]) };
+        if !logits {
+            return Ok((None, last));
+        }
         // (a draft needs only the most likely token: the coarse copy, if there is one)
         let logits = b.matmul(&last, self.coarse_head.as_ref().unwrap_or(&self.lm_head));
-        Ok((b.to_host(&logits), last))
+        Ok((Some(b.to_host(&logits)), last))
     }
 
     /// Makes a coarse copy of the output matrix (Q2_K, quantized again at load): the MTP head's
@@ -582,32 +613,43 @@ impl<B: QwenOps> Model<B> {
 
     /// One round of speculative decoding with the MTP head: drafts `k` tokens (at most
     /// `MAX_CHECKPOINTS`), verifies them with the token chosen last in one pass, and keeps
-    /// those `sp` accepts ([`Speculate`]). Returns the new tokens (the accepted drafts and one
+    /// those `sp` accepts ([`Speculate`]). With `given` drafts (from the context, at most
+    /// `MAX_CHECKPOINTS`) the head does not draft and `k` is unused. Returns the new tokens (the accepted drafts and one
     /// more), which `pend` (updated) has as the next round's input.
     pub fn spec_round(
         &mut self,
         st: &mut State,
         pend: &mut Pending<B::Tensor>,
         k: usize,
+        given: &[u32],
         sp: &mut dyn Speculate,
     ) -> Result<Vec<u32>> {
-        let k = k.clamp(1, MAX_CHECKPOINTS);
         let vocab = self.cfg.vocab_size;
         let z = *pend.next.last().context("nothing to continue from")?;
-        // Drafts: the head over the pending pairs, then on its own hidden state.
-        let (mut logits, mut hm) = self.mtp(st, &pend.h, &pend.next, pend.first_pos)?;
-        let mut drafts = Vec::with_capacity(k);
-        let mut pos = pend.first_pos + pend.next.len();
-        loop {
-            let d = sp.draft(&logits);
-            let t = d.token;
-            drafts.push(d);
-            if drafts.len() == k {
-                break;
+        let drafts: Vec<Draft> = if given.is_empty() {
+            let k = k.clamp(1, MAX_CHECKPOINTS);
+            // Drafts: the head over the pending pairs, then on its own hidden state.
+            let (mut logits, mut hm) = self.mtp(st, &pend.h, &pend.next, pend.first_pos)?;
+            let mut drafts = Vec::with_capacity(k);
+            let mut pos = pend.first_pos + pend.next.len();
+            loop {
+                let d = sp.draft(&logits);
+                let t = d.token;
+                drafts.push(d);
+                if drafts.len() == k {
+                    break;
+                }
+                (logits, hm) = self.mtp(st, &hm, &[t], pos)?;
+                pos += 1;
             }
-            (logits, hm) = self.mtp(st, &hm, &[t], pos)?;
-            pos += 1;
-        }
+            drafts
+        } else {
+            ensure!(given.len() <= MAX_CHECKPOINTS, "at most {MAX_CHECKPOINTS} drafts");
+            // (the head still takes the pending pairs, for its KV cache)
+            self.mtp_rows(st, &pend.h, &pend.next, pend.first_pos, false)?;
+            given.iter().map(|&t| Draft::one_hot(t)).collect()
+        };
+        let k = drafts.len();
         let z_pos = st.pos;
         let mut ids = vec![z];
         ids.extend(drafts.iter().map(|d| d.token));
@@ -899,6 +941,9 @@ impl<B: QwenOps> Model<B> {
         Ok(out)
     }
 }
+
+/// What one more row of a verification pass costs, of a step (9B: about 3 ms of 66, HISTORY 8.26).
+pub const ROW_COST: f64 = 0.045;
 
 /// Candidates per row of the two-stage head. With the Q2_K copy, 128 let one of the top 20 slip
 /// in 2 of 40 rows of a prompt of random tokens on the 0.8B and the 4B, 256 in 0 and 1, 512 in

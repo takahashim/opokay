@@ -24,7 +24,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   コード 31〜34、thinking 25 tok/s。
 - 下書きは MTP の分布から引く (投機的サンプリング、HISTORY 8.25、`--argmax-drafts` で argmax)。温度 1.0 の 9B で日本語 20〜22、
   コード 30〜32、thinking 31 tok/s。
-- 次の候補 (DESIGN §9): n-gram の下書き、thinking の量の制御、16k のプリフィルの残りの差など。
+- 文脈からの下書き (prompt lookup、最大 7 個、HISTORY 8.26): コードの編集で 9B 1.4 倍、27B 1.2 倍。
+- 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
 ## コマンド

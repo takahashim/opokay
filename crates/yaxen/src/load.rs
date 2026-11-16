@@ -38,6 +38,7 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
     e.drafts = a.drafts;
     e.adaptive = !a.fixed_drafts;
     e.sampled_drafts = !a.argmax_drafts;
+    e.context_drafts = a.context_drafts;
     Ok(e)
 }
 

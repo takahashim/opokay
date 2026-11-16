@@ -25,7 +25,7 @@ pub struct Pass {
 }
 
 /// Rows of a pass whose state can be restored: a verification of up to this many drafts.
-pub const MAX_CHECKPOINTS: usize = 3;
+pub const MAX_CHECKPOINTS: usize = 7;
 
 impl Pass {
     pub fn rows(&self) -> usize {

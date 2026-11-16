@@ -68,7 +68,7 @@ fn main() -> anyhow::Result<()> {
             let (mut drafted, mut kept) = (0, 0);
             let t = Instant::now();
             while out.len() < n && *out.last().unwrap() != stop {
-                let new = model.spec_round(&mut st, &mut pend, k, &mut Greedy)?;
+                let new = model.spec_round(&mut st, &mut pend, k, &[], &mut Greedy)?;
                 drafted += k;
                 kept += new.len() - 1;
                 out.extend(new);

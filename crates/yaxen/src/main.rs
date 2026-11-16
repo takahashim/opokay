@@ -71,6 +71,10 @@ pub struct LoadArgs {
     /// Draft the MTP head's most likely token instead of drawing from its distribution.
     #[arg(long)]
     pub argmax_drafts: bool,
+    /// The most drafts taken from the context (the tokens that followed the last 3 earlier;
+    /// 0: none), at most 7. A round takes them instead of the head's when they promise more.
+    #[arg(long, default_value_t = 7)]
+    pub context_drafts: usize,
     /// Keep the output matrix in another format (`q4k`: Q4_K, quantized at load; read at every
     /// step and by every draft, it gets lighter at a small cost in accuracy).
     #[arg(long)]

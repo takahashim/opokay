@@ -78,14 +78,51 @@ struct Active<T> {
     /// The drafts kept and tried, decayed by round (an estimate of a draft's chance).
     kept: f64,
     tried: f64,
+    /// The same for drafts from the context ([`context_drafts`]), counted at every round
+    /// against the tokens chosen, whichever drafts the round took.
+    ctx_kept: f64,
+    ctx_tried: f64,
+}
+
+/// Drafts from the context (prompt lookup): the tokens that followed the latest earlier
+/// occurrence of the last [`CONTEXT_MATCH`] tokens of `prompt` + `out`, at most `max`.
+pub fn context_drafts(prompt: &[u32], out: &[u32], max: usize) -> Vec<u32> {
+    let n = CONTEXT_MATCH;
+    let len = prompt.len() + out.len();
+    let at = |i: usize| if i < prompt.len() { prompt[i] } else { out[i - prompt.len()] };
+    if len <= n || max == 0 {
+        return Vec::new();
+    }
+    let key: Vec<u32> = (len - n..len).map(at).collect();
+    // (the latest start s < len - n whose n tokens are the key)
+    for s in (0..len - n).rev() {
+        if at(s + n - 1) == key[n - 1] && (0..n - 1).all(|i| at(s + i) == key[i]) {
+            return (s + n..(s + n + max).min(len)).map(at).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Tokens a context draft has to follow (HISTORY 8.26: with 3 the drafts were right 56-82% of
+/// the time they were found in a rewrite of code and in thinking, with 2 less often).
+pub const CONTEXT_MATCH: usize = 3;
+
+/// Tokens per unit of time with `k` drafts kept with chance `a` (until the first one that is
+/// not), a fixed cost `fixed` and `cost` per draft (shares of a step).
+fn rate(a: f64, k: usize, fixed: f64, cost: f64) -> f64 {
+    (0..=k).map(|i| a.powi(i as i32)).sum::<f64>() / (1.0 + fixed + cost * k as f64)
 }
 
 /// The number of drafts in `1..=max` that gives the most tokens per unit of time when each
 /// draft is kept with chance `a` (until the first one that is not) and costs `cost` of a
 /// step: `(1 + a + ... + a^k) / (1 + cost * k)`.
 pub fn best_drafts(a: f64, cost: f64, max: usize) -> usize {
-    let rate = |k: usize| (0..=k).map(|i| a.powi(i as i32)).sum::<f64>() / (1.0 + cost * k as f64);
-    (1..=max.max(1)).max_by(|&x, &y| rate(x).total_cmp(&rate(y))).unwrap_or(1)
+    best(a, 0.0, cost, max).0
+}
+
+/// The `k` in `1..=max` with the best [`rate`], and that rate.
+fn best(a: f64, fixed: f64, cost: f64, max: usize) -> (usize, f64) {
+    (1..=max.max(1)).map(|k| (k, rate(a, k, fixed, cost))).max_by(|x, y| x.1.total_cmp(&y.1)).unwrap_or((1, 0.0))
 }
 
 pub struct Engine<B: QwenOps> {
@@ -106,6 +143,9 @@ pub struct Engine<B: QwenOps> {
     /// Draw the drafts from the head's distribution (by the request's sampler) rather than take
     /// its most likely token: more of them are kept with a temperature (HISTORY 8.25).
     pub sampled_drafts: bool,
+    /// The most drafts taken from the context in a round (0: none), when they promise more
+    /// than the head's (HISTORY 8.26).
+    pub context_drafts: usize,
 }
 
 /// A sequence's sampler in a speculative round.
@@ -141,6 +181,7 @@ impl<B: QwenOps> Engine<B> {
             drafts: 3,
             adaptive: true,
             sampled_drafts: true,
+            context_drafts: MAX_CHECKPOINTS,
         }
     }
 
@@ -254,6 +295,8 @@ impl<B: QwenOps> Engine<B> {
             // (a prior of 0.7 over a few drafts)
             kept: 2.1,
             tried: 3.0,
+            ctx_kept: 1.8,
+            ctx_tried: 3.0,
         };
         if let Some(finish) = Self::take(&mut a, &logits) {
             self.finish(a, finish, true)?;
@@ -301,18 +344,41 @@ impl<B: QwenOps> Engine<B> {
     fn spec_decode(&mut self) -> Result<()> {
         let mut a = self.active.pop().expect("one sequence");
         let mut pend = a.pend.take().expect("a pending round");
+        let left = a.req.max_new.saturating_sub(a.out.len()).max(1);
         let max = self.drafts.min(MAX_CHECKPOINTS);
-        let k = if self.adaptive { best_drafts(a.kept / a.tried, self.model.draft_cost(), max) } else { max };
-        let k = k.min(a.req.max_new.saturating_sub(a.out.len())).max(1);
+        let (k, mtp_rate) = if self.adaptive {
+            best(a.kept / a.tried, 0.0, self.model.draft_cost(), max)
+        } else {
+            (max, f64::INFINITY)
+        };
+        let k = k.min(left);
+        let ctx = context_drafts(&a.req.prompt, &a.out, self.context_drafts.min(MAX_CHECKPOINTS));
+        let mut given: &[u32] = &[];
+        if !ctx.is_empty() {
+            let fixed = self.model.mtp_feed_cost();
+            let (kc, r) = best(a.ctx_kept / a.ctx_tried, fixed, crate::model::ROW_COST, ctx.len().min(left));
+            if r > mtp_rate {
+                given = &ctx[..kc];
+            }
+        }
         let new = {
             let mut sp = Spec { sampler: &mut a.sampler, seen: a.out.clone(), sampled: self.sampled_drafts };
-            self.model.spec_round(&mut a.st, &mut pend, k, &mut sp)?
+            self.model.spec_round(&mut a.st, &mut pend, k, given, &mut sp)?
         };
         // (drafts kept: all but the last token; tried: up to the first not kept)
-        let kept = new.len() - 1;
         let decay = 0.9;
-        a.kept = a.kept * decay + kept as f64;
-        a.tried = a.tried * decay + (kept + 1).min(k) as f64;
+        if given.is_empty() {
+            let kept = new.len() - 1;
+            a.kept = a.kept * decay + kept as f64;
+            a.tried = a.tried * decay + (kept + 1).min(k) as f64;
+        }
+        if !ctx.is_empty() {
+            // (the context's drafts against the tokens chosen, as far as they go)
+            let same = ctx.iter().zip(&new).take_while(|(x, y)| x == y).count();
+            let seen = new.len().min(ctx.len());
+            a.ctx_kept = a.ctx_kept * decay + same as f64;
+            a.ctx_tried = a.ctx_tried * decay + (same + 1).min(seen) as f64;
+        }
         for (i, &tok) in new.iter().enumerate() {
             // (only the round's last token is not fed: a stop before it leaves the state past
             // the reply, which is then not kept)
@@ -366,6 +432,20 @@ impl<B: QwenOps> Engine<B> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn context_drafts_follow_the_latest_match() {
+        use super::context_drafts;
+        // prompt: 1 2 3 4 5 | 1 2 3 9; out: 7 1 2 3 -> after the latest "1 2 3": 9
+        let prompt = [1, 2, 3, 4, 5, 1, 2, 3, 9];
+        assert_eq!(context_drafts(&prompt, &[7, 1, 2, 3], 4), vec![9, 7, 1, 2]);
+        assert_eq!(context_drafts(&prompt, &[7, 1, 2, 3], 1), vec![9]);
+        // the match may run into the reply, and end with the context
+        assert_eq!(context_drafts(&[5, 6], &[7, 5, 6, 7, 5, 6, 7], 9), vec![5, 6, 7]);
+        assert!(context_drafts(&prompt, &[8, 8], 4).is_empty());
+        assert!(context_drafts(&[1, 2], &[], 4).is_empty());
+    }
+
     use super::best_drafts;
 
     #[test]
