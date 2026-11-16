@@ -42,7 +42,7 @@ const SPREAD2: &str = "fn spread2(v: u32) -> u32 {
 }
 ";
 
-pub const FORMATS: [IntFmt; 8] = [
+pub const FORMATS: [IntFmt; 9] = [
     // 6-bit values as signed bytes: `((q | 0x80) - 32) ^ 0x80` per byte is `q - 32`. The
     // unsigned formats (`q * scale - min`) are centered the same way, with `min` reduced
     // to match: the rounding error of the activations then multiplies values around zero
@@ -75,6 +75,20 @@ pub const FORMATS: [IntFmt; 8] = [
         has_min: true,
         xmode: 1,
         init: "",
+    },
+    IntFmt {
+        format: Format::Iq3x,
+        loader: crate::shaders::W_IQ3X_TABLE,
+        stage: "let blk = wrow * (p.k / 256u) + kb / 8u;
+        let iw = wq[blk * 24u + (kb % 8u) * 2u + c / 2u] >> (16u * (c & 1u));
+        let s = iq3signs((wq[blk * 24u + 16u + kb % 8u] >> (7u * c)) & 127u);
+        let e0 = sgn4(g3(iw & 255u), s);
+        let e1 = sgn4(g3((iw >> 8u) & 255u), s >> 4u);",
+        scale: "vec2<f32>(iq3scale(wr, kb), 0.0)",
+        ks: 1,
+        has_min: false,
+        xmode: 0,
+        init: crate::shaders::IQ3_TABLE_INIT,
     },
     IntFmt {
         format: Format::Iq4,

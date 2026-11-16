@@ -323,6 +323,21 @@ fn signed(v: u8, j: usize, signs: u8) -> f32 {
 /// The 16 values of IQ4_NL and IQ4_XS (ggml's `kvalues_iq4nl`).
 pub const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
+/// IQ3_XXS in the GPU's layout: per block of 256 values the 96 bytes after `d` as in the file
+/// (64 grid indices, then 8 u32 of four 7-bit sign indices and a 4-bit scale), and the `d`
+/// (f16) apart, padded to whole u32.
+pub fn iq3x_from_iq3_xxs(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let blocks = bytes.len() / 98;
+    let mut q = Vec::with_capacity(blocks * 96);
+    let mut d = Vec::with_capacity(blocks * 2 + 2);
+    for b in bytes.chunks(98) {
+        d.extend_from_slice(&b[0..2]);
+        q.extend_from_slice(&b[2..98]);
+    }
+    d.resize(d.len().div_ceil(4) * 4, 0);
+    (q, d)
+}
+
 /// IQ4_XS in the GPU's layout: the indices (128 bytes per block of 256 values, element `e`
 /// in nibble `e % 2` of byte `e / 2`, as [`q4k_from_q4_k`] orders Q4_K's), and the scales
 /// apart (8 bytes per block: `d` as f16, the high scale bits `scales_h` as u16, then the

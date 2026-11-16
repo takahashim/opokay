@@ -54,7 +54,7 @@ const META_SCALE: &str = "fn mscale(row: u32, blk: u32) -> f32 {
 }
 ";
 
-pub const FORMATS: [IntFmt; 8] = [
+pub const FORMATS: [IntFmt; 9] = [
     IntFmt {
         format: Format::Q4K,
         decl: "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
@@ -120,6 +120,36 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         has_min: true,
         xmode: 1,
         init: "",
+    },
+    // 24 u32 per block: 16 of grid indices, 8 of signs and scales; `d` apart (see `W_IQ3X`).
+    IntFmt {
+        format: Format::Iq3x,
+        decl: concat!(
+            "@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+",
+            crate::shaders::iq3_helpers!(),
+            crate::shaders::iq3_table!()
+        ),
+        load: "let blk = r * (p.k / 256u) + kb / 8u;
+        let ib = blk * 24u + (kb % 8u) * 2u;
+        let i0 = wq[ib];
+        let i1 = wq[ib + 1u];
+        let aux = wq[blk * 24u + 16u + kb % 8u];
+        let s0 = iq3signs(aux & 127u);
+        let s1 = iq3signs((aux >> 7u) & 127u);
+        let s2 = iq3signs((aux >> 14u) & 127u);
+        let s3 = iq3signs((aux >> 21u) & 127u);
+        let ea = vec4<u32>(sgn4(g3(i0 & 255u), s0), sgn4(g3((i0 >> 8u) & 255u), s0 >> 4u),
+            sgn4(g3((i0 >> 16u) & 255u), s1), sgn4(g3(i0 >> 24u), s1 >> 4u));
+        let eb = vec4<u32>(sgn4(g3(i1 & 255u), s2), sgn4(g3((i1 >> 8u) & 255u), s2 >> 4u),
+            sgn4(g3((i1 >> 16u) & 255u), s3), sgn4(g3(i1 >> 24u), s3 >> 4u));",
+        interleave: false,
+        scale: "vec2<f32>(iq3scale(r, kb), 0.0)",
+        ks: 1,
+        has_min: false,
+        xmode: 0,
+        init: crate::shaders::IQ3_TABLE_INIT,
     },
     // 8 vec4 of indices per block, the scales apart (see `W_IQ4`).
     IntFmt {

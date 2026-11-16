@@ -1236,6 +1236,144 @@ fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec
 }
 "#;
 
+/// Helpers of IQ3_XXS (the kernels declare `wq` and `wsc` as `array<u32>`, and `p`, before them).
+macro_rules! iq3_helpers {
+    () => {
+        r#"
+// IQ3_XXS's grid (ggml's `iq3xxs_grid`): 4 values (bytes, 4..62) per entry.
+const IQ3G = array<u32, 256>(
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
+    0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u,
+    0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu,
+    0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u,
+    0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu,
+    0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu,
+    0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u,
+    0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu,
+    0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u,
+    0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu,
+    0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u,
+    0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u,
+    0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu,
+    0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu,
+    0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u,
+    0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
+    0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
+);
+// `d` of block `blk` (f16, two to a u32).
+fn iq3d(blk: u32) -> f32 {
+    let v = unpack2x16float(wsc[blk / 2u]);
+    return select(v.x, v.y, (blk & 1u) == 1u);
+}
+// The 8 signs of 7-bit sign index `s` (bit j: value j negated): ggml's `ksigns_iq2xs`, the
+// bits and their parity.
+fn iq3signs(s: u32) -> u32 { return s | ((countOneBits(s) & 1u) << 7u); }
+// The 4 values in the bytes of `g` (never 0) as int8, negated where the low 4 bits of `s` say.
+fn sgn4(g: u32, s: u32) -> u32 {
+    let b = (s & 1u) | ((s & 2u) << 7u) | ((s & 4u) << 14u) | ((s & 8u) << 21u);
+    return (g ^ (b * 255u)) + b;
+}
+// The scale of 32-block `sub` of a row (24 u32 of `wq` per 256 values: 16 of grid indices,
+// then 8 of signs and scales).
+fn iq3scale(row: u32, sub: u32) -> f32 {
+    let blk = row * (p.k / 256u) + sub / 8u;
+    let aux = wq[blk * 24u + 16u + sub % 8u];
+    return iq3d(blk) * (0.5 + f32(aux >> 28u)) * 0.5;
+}
+fn i8x4(e: u32) -> vec4<f32> {
+    let s = bitcast<i32>(e);
+    return vec4<f32>(f32(extractBits(s, 0u, 8u)), f32(extractBits(s, 8u, 8u)), f32(extractBits(s, 16u, 8u)), f32(extractBits(s, 24u, 8u)));
+}
+"#
+    };
+}
+pub(crate) use iq3_helpers;
+
+/// The grid of [`iq3_helpers`] in workgroup memory (`g3`), for the integer kernels, which fill
+/// it first ([`IQ3_TABLE_INIT`]).
+macro_rules! iq3_table {
+    () => {
+        r#"
+// The grid in workgroup memory, 4 copies interleaved (lane `l` reads copy `l % 4`, as `iq4t`;
+// 9B decode 1, 4, 16 copies: 56.8, 55.1-58.0, 59.6-60.5 ms, HISTORY 8.28).
+var<workgroup> iq3t: array<u32, 1024>;
+var<private> tl3: u32;
+fn g3(i: u32) -> u32 { return iq3t[i * 4u + tl3]; }
+"#
+    };
+}
+pub(crate) use iq3_table;
+
+pub const IQ3_TABLE_INIT: &str = "tl3 = li % 4u; for (var e = li; e < 1024u; e += 256u) { iq3t[e] = IQ3G[e / 4u]; }";
+
+/// Weight access for `[N, K]` IQ3X matrices (`ggml::iq3x_from_iq3_xxs`).
+pub const W_IQ3X: &str = concat!(
+    r#"
+@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+"#,
+    iq3_helpers!(),
+    r#"
+// Values 4 i .. 4 i + 4 of a row.
+fn load4(row: u32, i: u32) -> vec4<f32> {
+    let blk = row * (p.k / 256u) + i / 64u;
+    let g = i % 64u;
+    let idx = (wq[blk * 24u + g / 4u] >> (8u * (g % 4u))) & 255u;
+    let s = iq3signs((wq[blk * 24u + 16u + g / 8u] >> (7u * ((g % 8u) / 2u))) & 127u) >> (4u * (g & 1u));
+    return i8x4(sgn4(IQ3G[idx], s)) * iq3scale(row, i / 8u);
+}
+"#
+);
+
+pub const W_IQ3X_16: &str = concat!(
+    r#"
+@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+"#,
+    iq3_helpers!(),
+    r#"
+fn load4(row: u32, i: u32) -> vec4<f32> {
+    let blk = row * (p.k / 256u) + i / 64u;
+    let g = i % 64u;
+    let idx = (wq[blk * 24u + g / 4u] >> (8u * (g % 4u))) & 255u;
+    let s = iq3signs((wq[blk * 24u + 16u + g / 8u] >> (7u * ((g % 8u) / 2u))) & 127u) >> (4u * (g & 1u));
+    return i8x4(sgn4(IQ3G[idx], s)) * iq3scale(row, i / 8u);
+}
+fn load16(row: u32, j: u32) -> array<vec4<f32>, 4> {
+    return array<vec4<f32>, 4>(load4(row, 4u * j), load4(row, 4u * j + 1u), load4(row, 4u * j + 2u), load4(row, 4u * j + 3u));
+}
+fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> f32 {
+    let w = load16(row, j);
+    return dot(w[0], x0) + dot(w[1], x1) + dot(w[2], x2) + dot(w[3], x3);
+}
+"#
+);
+
+/// [`W_IQ3X`]'s declarations with the grid in workgroup memory, for the integer GEMM.
+pub const W_IQ3X_TABLE: &str = concat!(
+    r#"
+@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+"#,
+    iq3_helpers!(),
+    iq3_table!()
+);
+
 /// Helpers of the IQ4 formats (the kernels declare `wsc` and `p` before them).
 macro_rules! iq4_helpers {
     () => {
