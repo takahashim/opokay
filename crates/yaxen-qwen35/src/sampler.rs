@@ -41,6 +41,24 @@ impl SamplerConfig {
     }
 }
 
+/// A drafted token and the distribution it was drawn from (`q`: tokens with probabilities that
+/// add up to 1; a draft taken as the most likely token is one-hot).
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub token: u32,
+    pub q: Vec<(u32, f32)>,
+}
+
+impl Draft {
+    pub fn one_hot(token: u32) -> Self {
+        Draft { token, q: vec![(token, 1.0)] }
+    }
+
+    fn q_of(&self, t: u32) -> f32 {
+        self.q.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1)
+    }
+}
+
 pub struct Sampler {
     cfg: SamplerConfig,
     state: u64,
@@ -84,35 +102,57 @@ impl Sampler {
         }
     }
 
-    /// The next token when a draft model proposed `draft` (as its most likely token): the
-    /// draft is kept with the probability this sampler gives it, and otherwise a token is
-    /// drawn from the rest of the distribution, so that the tokens are distributed as with
-    /// [`Sampler::sample`] (speculative sampling with a one-hot draft). Returns the token
-    /// and whether it is the draft.
-    pub fn sample_draft(&mut self, logits: &[f32], seen: &[u32], draft: u32) -> (u32, bool) {
+    /// A draft from a draft model's logits: drawn as [`Sampler::sample`] would (greedy: the
+    /// most likely token, one-hot), with the distribution it came from.
+    pub fn draft(&mut self, logits: &[f32], seen: &[u32]) -> Draft {
         match self.distribution(logits, seen) {
-            Dist::One(t) => (t, t == draft),
+            Dist::One(t) => Draft::one_hot(t),
             Dist::Probs { idx, p } => {
                 let norm: f32 = p.iter().sum();
-                let pd = idx.iter().position(|&t| t == draft).map_or(0.0, |i| p[i] / norm);
-                if self.uniform() < pd {
-                    return (draft, true);
-                }
-                let rest = norm - pd * norm;
-                let mut r = self.uniform() * rest;
-                let mut last = None;
+                let mut r = self.uniform() * norm;
+                let mut token = idx[p.len() - 1];
                 for (i, &x) in p.iter().enumerate() {
-                    if idx[i] == draft {
-                        continue;
-                    }
-                    last = Some(idx[i]);
                     r -= x;
                     if r < 0.0 {
+                        token = idx[i];
+                        break;
+                    }
+                }
+                Draft { token, q: idx.into_iter().zip(p.into_iter().map(|x| x / norm)).collect() }
+            }
+        }
+    }
+
+    /// The next token when a draft model proposed `draft`: the draft is kept with probability
+    /// `min(1, p / q)` of it (`p` this sampler's, `q` the draft's), and otherwise a token is
+    /// drawn from `max(0, p - q)`, so that the tokens are distributed as with
+    /// [`Sampler::sample`] (speculative sampling). Returns the token and whether it is the draft.
+    pub fn sample_draft(&mut self, logits: &[f32], seen: &[u32], draft: &Draft) -> (u32, bool) {
+        match self.distribution(logits, seen) {
+            Dist::One(t) => (t, t == draft.token),
+            Dist::Probs { idx, p } => {
+                let norm: f32 = p.iter().sum();
+                let pd = idx.iter().position(|&t| t == draft.token).map_or(0.0, |i| p[i] / norm);
+                let qd = draft.q_of(draft.token);
+                if self.uniform() * qd < pd {
+                    return (draft.token, true);
+                }
+                let rest: Vec<f32> = idx.iter().zip(&p).map(|(&t, &x)| (x / norm - draft.q_of(t)).max(0.0)).collect();
+                let total: f32 = rest.iter().sum();
+                if total <= 0.0 {
+                    // (p and q the same up to rounding, and the draft lost: draw from p)
+                    let t = self.sample(logits, seen);
+                    return (t, t == draft.token);
+                }
+                let mut r = self.uniform() * total;
+                for (i, &x) in rest.iter().enumerate() {
+                    r -= x;
+                    if r < 0.0 && x > 0.0 {
                         return (idx[i], false);
                     }
                 }
-                // (the draft held all of it, and lost: only by rounding)
-                (last.unwrap_or(draft), last.is_none())
+                let last = rest.iter().rposition(|&x| x > 0.0).expect("some of the rest is left");
+                (idx[last], false)
             }
         }
     }
@@ -254,7 +294,7 @@ mod tests {
             });
             let (mut n, mut kept) = ([0usize; 3], 0);
             for _ in 0..30_000 {
-                let (t, k) = s.sample_draft(&l, &[], draft);
+                let (t, k) = s.sample_draft(&l, &[], &Draft::one_hot(draft));
                 n[t as usize] += 1;
                 kept += k as usize;
                 assert_eq!(k, t == draft);
@@ -267,8 +307,36 @@ mod tests {
         }
         // Greedy: the draft is kept when it is the largest.
         let mut g = Sampler::new(SamplerConfig::greedy());
-        assert_eq!(g.sample_draft(&l, &[], 2), (2, true));
-        assert_eq!(g.sample_draft(&l, &[], 1), (2, false));
+        assert_eq!(g.sample_draft(&l, &[], &Draft::one_hot(2)), (2, true));
+        assert_eq!(g.sample_draft(&l, &[], &Draft::one_hot(1)), (2, false));
+    }
+
+    /// Drafts drawn from another distribution `q`: the tokens still follow `p`, and a draft is
+    /// kept as often as `sum min(p, q)`.
+    #[test]
+    fn sampled_drafts_keep_the_distribution() {
+        let p = [0.1f32, 0.2, 0.7];
+        let l = p.map(f32::ln);
+        let q = [0.5f32, 0.3, 0.2];
+        let ql = q.map(f32::ln);
+        let mut s = cfg(|c| {
+            c.top_k = 0;
+            c.top_p = 1.0;
+        });
+        let (mut n, mut kept) = ([0usize; 3], 0);
+        let runs = 40_000;
+        for _ in 0..runs {
+            let d = s.draft(&ql, &[]);
+            let (t, k) = s.sample_draft(&l, &[], &d);
+            assert_eq!(k, t == d.token);
+            n[t as usize] += 1;
+            kept += k as usize;
+        }
+        for (got, want) in n.iter().zip(p) {
+            assert!((*got as f64 / runs as f64 - want as f64).abs() < 0.012, "{n:?}");
+        }
+        let want: f32 = p.iter().zip(q).map(|(a, b)| a.min(b)).sum();
+        assert!((kept as f64 / runs as f64 - want as f64).abs() < 0.012, "kept {kept}");
     }
 
     #[test]

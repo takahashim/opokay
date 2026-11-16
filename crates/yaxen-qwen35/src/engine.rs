@@ -19,7 +19,7 @@ use anyhow::Result;
 
 use crate::backend::{MAX_CHECKPOINTS, QwenOps};
 use crate::model::{Model, Pending, State};
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::sampler::{Draft, Sampler, SamplerConfig};
 
 pub struct Request {
     pub prompt: Vec<u32>,
@@ -103,6 +103,31 @@ pub struct Engine<B: QwenOps> {
     /// Choose the drafts of each round by the sequence's recent acceptance ([`best_drafts`]);
     /// otherwise always `drafts`.
     pub adaptive: bool,
+    /// Draw the drafts from the head's distribution (by the request's sampler) rather than take
+    /// its most likely token: more of them are kept with a temperature (HISTORY 8.25).
+    pub sampled_drafts: bool,
+}
+
+/// A sequence's sampler in a speculative round.
+struct Spec<'a> {
+    sampler: &'a mut Sampler,
+    seen: Vec<u32>,
+    sampled: bool,
+}
+
+impl crate::model::Speculate for Spec<'_> {
+    fn draft(&mut self, logits: &[f32]) -> Draft {
+        if self.sampled { self.sampler.draft(logits, &self.seen) } else { Draft::one_hot(crate::argmax(logits)) }
+    }
+
+    fn choose(&mut self, logits: &[f32], draft: Option<&Draft>) -> (u32, bool) {
+        let r = match draft {
+            Some(d) => self.sampler.sample_draft(logits, &self.seen, d),
+            None => (self.sampler.sample(logits, &self.seen), false),
+        };
+        self.seen.push(r.0);
+        r
+    }
 }
 
 impl<B: QwenOps> Engine<B> {
@@ -115,6 +140,7 @@ impl<B: QwenOps> Engine<B> {
             max_active: max_active.max(1),
             drafts: 3,
             adaptive: true,
+            sampled_drafts: true,
         }
     }
 
@@ -279,16 +305,8 @@ impl<B: QwenOps> Engine<B> {
         let k = if self.adaptive { best_drafts(a.kept / a.tried, self.model.draft_cost(), max) } else { max };
         let k = k.min(a.req.max_new.saturating_sub(a.out.len())).max(1);
         let new = {
-            let (sampler, mut seen) = (&mut a.sampler, a.out.clone());
-            let mut choose = |l: &[f32], d: Option<u32>| {
-                let r = match d {
-                    Some(d) => sampler.sample_draft(l, &seen, d),
-                    None => (sampler.sample(l, &seen), false),
-                };
-                seen.push(r.0);
-                r
-            };
-            self.model.spec_round(&mut a.st, &mut pend, k, &mut choose)?
+            let mut sp = Spec { sampler: &mut a.sampler, seen: a.out.clone(), sampled: self.sampled_drafts };
+            self.model.spec_round(&mut a.st, &mut pend, k, &mut sp)?
         };
         // (drafts kept: all but the last token; tried: up to the first not kept)
         let kept = new.len() - 1;

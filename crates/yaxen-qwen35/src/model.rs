@@ -18,6 +18,7 @@ use yaxen_model::{KvCache, PAGE, SeqId, TensorRef, Weights, gguf::Gguf};
 use crate::backend::{DeltaNetWeights, MAX_CHECKPOINTS, Pass, QwenOps};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
+use crate::sampler::Draft;
 
 enum Mixer<W> {
     Linear {
@@ -153,8 +154,14 @@ pub struct Forward {
 /// (and the final norm's output), and with `keep_h` the final-normed hidden states.
 type PassOut<T> = (Vec<f32>, Vec<Vec<f32>>, Option<T>);
 
-/// Picks the token of a verified position: `(logits, draft)` to `(token, it is the draft)`.
-pub type Choose<'a> = dyn FnMut(&[f32], Option<u32>) -> (u32, bool) + 'a;
+/// What a speculative round ([`Model::spec_round`]) asks of the sampler.
+pub trait Speculate {
+    /// A draft from the MTP head's logits (with the distribution it was drawn from).
+    fn draft(&mut self, logits: &[f32]) -> Draft;
+    /// The token at a verified position and whether it is `draft` (see
+    /// `Sampler::sample_draft`); `draft` is `None` after every draft was kept.
+    fn choose(&mut self, logits: &[f32], draft: Option<&Draft>) -> (u32, bool);
+}
 
 /// What a speculative round continues from: hidden states of the main model (final-normed)
 /// at positions `first_pos - 1..`, each paired with the token after it (`next`, whose last one
@@ -575,16 +582,14 @@ impl<B: QwenOps> Model<B> {
 
     /// One round of speculative decoding with the MTP head: drafts `k` tokens (at most
     /// `MAX_CHECKPOINTS`), verifies them with the token chosen last in one pass, and keeps
-    /// those `choose` accepts. `choose(logits, draft)` returns the token for a position and
-    /// whether it is the draft (see `Sampler::sample_draft`); with `draft` `None` (after every
-    /// draft was accepted) it just picks one. Returns the new tokens (the accepted drafts and
-    /// one more), which `pend` (updated) has as the next round's input.
+    /// those `sp` accepts ([`Speculate`]). Returns the new tokens (the accepted drafts and one
+    /// more), which `pend` (updated) has as the next round's input.
     pub fn spec_round(
         &mut self,
         st: &mut State,
         pend: &mut Pending<B::Tensor>,
         k: usize,
-        choose: &mut Choose<'_>,
+        sp: &mut dyn Speculate,
     ) -> Result<Vec<u32>> {
         let k = k.clamp(1, MAX_CHECKPOINTS);
         let vocab = self.cfg.vocab_size;
@@ -594,21 +599,22 @@ impl<B: QwenOps> Model<B> {
         let mut drafts = Vec::with_capacity(k);
         let mut pos = pend.first_pos + pend.next.len();
         loop {
-            let d = crate::argmax(&logits);
+            let d = sp.draft(&logits);
+            let t = d.token;
             drafts.push(d);
             if drafts.len() == k {
                 break;
             }
-            (logits, hm) = self.mtp(st, &hm, &[d], pos)?;
+            (logits, hm) = self.mtp(st, &hm, &[t], pos)?;
             pos += 1;
         }
         let z_pos = st.pos;
         let mut ids = vec![z];
-        ids.extend(&drafts);
+        ids.extend(drafts.iter().map(|d| d.token));
         let (logits, h) = self.verify(st, &ids)?;
         let mut out = Vec::with_capacity(k + 1);
         for i in 0..=k {
-            let (tok, kept) = choose(&logits[i * vocab..(i + 1) * vocab], drafts.get(i).copied());
+            let (tok, kept) = sp.choose(&logits[i * vocab..(i + 1) * vocab], drafts.get(i));
             out.push(tok);
             if i == k || !kept {
                 break;

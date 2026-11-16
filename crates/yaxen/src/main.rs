@@ -68,6 +68,9 @@ pub struct LoadArgs {
     /// Always draft `--drafts` tokens.
     #[arg(long)]
     pub fixed_drafts: bool,
+    /// Draft the MTP head's most likely token instead of drawing from its distribution.
+    #[arg(long)]
+    pub argmax_drafts: bool,
     /// Keep the output matrix in another format (`q4k`: Q4_K, quantized at load; read at every
     /// step and by every draft, it gets lighter at a small cost in accuracy).
     #[arg(long)]

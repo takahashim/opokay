@@ -68,11 +68,7 @@ fn main() -> anyhow::Result<()> {
             let (mut drafted, mut kept) = (0, 0);
             let t = Instant::now();
             while out.len() < n && *out.last().unwrap() != stop {
-                let mut choose = |l: &[f32], d: Option<u32>| {
-                    let t = argmax(l);
-                    (t, Some(t) == d)
-                };
-                let new = model.spec_round(&mut st, &mut pend, k, &mut choose)?;
+                let new = model.spec_round(&mut st, &mut pend, k, &mut Greedy)?;
                 drafted += k;
                 kept += new.len() - 1;
                 out.extend(new);
@@ -92,4 +88,18 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Greedy drafts and choices.
+struct Greedy;
+
+impl yaxen_qwen35::Speculate for Greedy {
+    fn draft(&mut self, logits: &[f32]) -> yaxen_qwen35::Draft {
+        yaxen_qwen35::Draft::one_hot(argmax(logits))
+    }
+
+    fn choose(&mut self, logits: &[f32], draft: Option<&yaxen_qwen35::Draft>) -> (u32, bool) {
+        let t = argmax(logits);
+        (t, draft.is_some_and(|d| d.token == t))
+    }
 }

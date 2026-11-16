@@ -22,7 +22,9 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - KV の既定は f16 (ユーザーの決定、`--kv-f32` で f32)。
 - 出力行列の粗い写し (Q2_K) で MTP の下書きと 2 段の出力 (HISTORY 8.24、`--exact-head` で切る)。9B の MTP つきで日本語 19〜21、
   コード 31〜34、thinking 25 tok/s。
-- 次の候補 (DESIGN §9): 下書きのサンプリング、n-gram の下書き、thinking の量の制御、16k のプリフィルの残りの差など。
+- 下書きは MTP の分布から引く (投機的サンプリング、HISTORY 8.25、`--argmax-drafts` で argmax)。温度 1.0 の 9B で日本語 20〜22、
+  コード 30〜32、thinking 31 tok/s。
+- 次の候補 (DESIGN §9): n-gram の下書き、thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
 ## コマンド
