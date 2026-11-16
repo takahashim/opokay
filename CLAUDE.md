@@ -20,7 +20,9 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 9B と 27B が GPU で動き、llama.cpp と greedy の答えが一字一句同じ、perplexity も揃う。デコードは互角、プリフィルは 4k まで
   同等以上で 16k では 1〜2 割遅い。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
 - KV の既定は f16 (ユーザーの決定、`--kv-f32` で f32)。
-- 次の候補 (DESIGN §9): 16k のプリフィルの残りの差、並んで生成する系列の投機など。
+- 出力行列の粗い写し (Q2_K) で MTP の下書きと 2 段の出力 (HISTORY 8.24、`--exact-head` で切る)。9B の MTP つきで日本語 19〜21、
+  コード 31〜34、thinking 25 tok/s。
+- 次の候補 (DESIGN §9): 下書きのサンプリング、n-gram の下書き、thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
 ## コマンド

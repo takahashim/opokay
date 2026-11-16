@@ -391,3 +391,43 @@ fn mtp_drafts_are_mostly_right() {
 /// The floor of `mtp_drafts_are_mostly_right` (0.8B, f32: 68% measured; 1% with the halves of
 /// `fc` swapped, 0% with the norms read without their `1 +`; HISTORY 8.20).
 const MTP_FLOOR: f64 = 0.5;
+
+/// The two-stage head (a coarse copy picks the candidates, whose logits are exact): the top 20 of
+/// every row are candidates, even for a prompt of random tokens (a flat distribution, harder for
+/// the coarse copy than text), and greedy decoding gives the same tokens.
+#[test]
+#[ignore]
+fn two_stage_head_keeps_the_top() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let vocab = g.cfg.vocab_size;
+    let ids = prompt(40);
+    let run = |g: &mut Model<QwenGpu>| {
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, &ids, true, false).unwrap();
+        g.free_state(st);
+        f.logits
+    };
+    let full = run(&mut g);
+    g.enable_two_stage_head().unwrap();
+    let two = run(&mut g);
+    let mut worst = 0f32;
+    for (a, b) in full.chunks(vocab).zip(two.chunks(vocab)) {
+        let mut top: Vec<usize> = (0..vocab).collect();
+        top.sort_by(|&i, &j| a[j].total_cmp(&a[i]));
+        for &i in &top[..20] {
+            assert!(b[i].is_finite(), "a top-20 token is not a candidate");
+            worst = worst.max((a[i] - b[i]).abs() / a[top[0]].abs().max(1.0));
+        }
+        assert_eq!(argmax(a), argmax(b));
+    }
+    eprintln!("two-stage head: top 20 of 40 rows are candidates, logits within {worst:.1e}");
+    assert!(worst < 1e-3, "{worst:.1e}");
+    let short = prompt(20);
+    let a = g.generate(&short, 16).unwrap();
+    g.set_two_stage_head(false);
+    let b = g.generate(&short, 16).unwrap();
+    assert_eq!(a, b);
+}

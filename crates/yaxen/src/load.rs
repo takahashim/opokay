@@ -21,6 +21,9 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
     if let Some(mtp) = &a.mtp {
         model.load_mtp(mtp)?;
     }
+    if !a.cpu && !a.exact_head {
+        model.enable_two_stage_head()?;
+    }
     eprintln!(
         "[{} loaded in {:.1} s{}]",
         model.backend.name(),

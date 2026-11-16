@@ -94,6 +94,7 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
   1 パスで検証し、受理したものと 1 つ多くを返す。検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`、最大
   `MAX_CHECKPOINTS` = 3 行)、外れたら受理した行の後の状態をスロットに写し (`Model::rollback`)、KV は `truncate` する。本体を
   流し直すことはない。次のラウンドの MTP は、検証で得た本物の隠れ状態から始める (`Pending`)。
+- MTP の下書きの logits は出力行列の粗い写し (Q2_K、3.4) で出す。
 - 受理は `Sampler::sample_draft`: 下書きをそのトークンの確率で残し、外れたら下書きを除いた分布から引く (下書きは argmax なので
   これで分布が変わらない)。greedy では一致するかどうか。
 - 下書きの数は系列ごとに選ぶ (`engine::best_drafts`): 受理の割合 `a` を減衰つきで数え、`(1 + a + … + a^k) / (1 + c k)` が最大の
@@ -102,7 +103,14 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 - MTP の読み方 (`fc` の半分の順、norm の `1 + w`) を間違えても出力は正しいまま受理率だけが落ちるので、0.8B での下書きの一致に
   しきい値 (50%、実測 68%) を置いたテストで固定している (HISTORY 8.20)。
 
-### 3.4 エンジン (`engine.rs`)
+### 3.4 2 段の出力 (`Model::enable_two_stage_head`)
+
+出力行列 (語彙 248,320 行) は毎ステップ全部読まれ、9B ではデコードの 14% を占める。読み込み時に Q2_K に量子化し直した写しを持ち、
+写しで各行の上位 512 個 (`CANDIDATES`) を選んで、その行だけをホスト側でファイルの行から正確に計算する (他は `-inf`)。既定の
+サンプラーは上位 20 個しか使わないので、それが候補に入っていれば出力は変わらない (分布の平らなランダムな入力でも 0.8B と 4B で
+漏れなし、HISTORY 8.24)。`yaxen` では GPU で既定で使い、`--exact-head` で切る。perplexity や CPU との比較は使わない。
+
+### 3.5 エンジン (`engine.rs`)
 
 - 要求 (`Request`: プロンプトのトークン、サンプラー、`max_new`、停止トークン) を受け付け、イベント (`Token`、`Done`、`Error`) を
   sink に送る。sink が `false` を返すと打ち切る。
@@ -111,7 +119,7 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 - プロンプトの終わりと、停止トークンで終わった答えの終わりでスナップショットを取る (ラウンドの途中で停止したときは、状態が
   答えより先まで進んでいるので取らない)。
 
-### 3.5 トークナイザ、チャットテンプレート、サンプラー
+### 3.6 トークナイザ、チャットテンプレート、サンプラー
 
 - トークナイザ (`tokenizer.rs`): 追加トークンを最左最長で切り出し、NFC、`tokenizer.json` と同じ正規表現で分割、GPT-2 のバイト表で
   BPE。HF の 3.5 と 3.8 のトークナイザ、GGUF の語彙と一致する (36 のテキスト、ランダムな Unicode 40,000 件、実ファイル 372 断片。
@@ -122,7 +130,7 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 - サンプラー (`sampler.rs`): 繰り返し・presence のペナルティ、温度、top-k、top-p、min-p。既定は Qwen の `generation_config.json`
   (温度 1.0、top-k 20、top-p 0.95)。温度 0 は greedy。seed で再現する (投機をすると、同じ seed でも投機なしとは別の出力になる)。
 
-### 3.6 CPU 参照 (`Cpu`)
+### 3.7 CPU 参照 (`Cpu`)
 
 f32 の素直なループで `QwenOps` を実装したもの。HF transformers と一致する (0.8B と 4B の safetensors で隠れ状態 < 2e-6、
 上位 20 logits < 2e-5、全位置の argmax と greedy 32 トークン)。bf16 の重みは mmap から借り、それ以外は f32 に展開するので
@@ -178,7 +186,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 
 - `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
-  `--fixed-drafts`、`--output-quant q4k`、`--kv-f32`。
+  `--fixed-drafts`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と
   `chat_template_kwargs.enable_thinking`)。推論は `reasoning_content` で返す。`usage.prompt_tokens_details.cached_tokens` は
@@ -204,7 +212,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 | 27B プリフィル 512 / 4,096 / 16,384 | 86.6 / 83.6 / 76.9 | 91.5 / 88.4 / 68.0 |
 | 27B デコード (文脈 512 / 4k / 16k) | 4.53 / 4.58 / 4.36 | 4.7 / 4.6 / 4.1 |
 | 27B、MTP の投機、greedy (日本語 / コード、200 トークン) | 6.3 / 10.7 | 8.4〜8.7 / 14.2 |
-| 9B、MTP の投機、greedy (日本語 / コード) | (GGUF に MTP 層が無い) | 21.5 / 29.2 |
+| 9B、MTP の投機、greedy (日本語 / コード) | (GGUF に MTP 層が無い) | 21.2 / 33.7 (2 段の出力つき) |
 
 - デコードは互角 (どちらも帯域で頭打ち)。表の yaxen は f32 の KV のときの値 (f16 の KV ではプリフィル 16k が 9B 233.4、27B 72.2)。
 - 16k のプリフィルは 1〜2 割遅い (attention が q ヘッドごとに K を読み直す)。
@@ -224,9 +232,8 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 
 **残課題**
 
-- さらに速くする案 (HISTORY 8.23。デコードは機械の上限にほぼ達している): 下書きの出力行列を軽くする (下書きのコスト 0.24 → 約 0.13 の
-  見積もり)、下書きをサンプリングにする (温度つきの日本語で受理 +5〜8 ポイント)、本体の出力行列の 2 段化 (約 10%)、文脈からの
-  下書き (n-gram)、Q3_K 級の量子化、thinking の量の制御。
+- さらに速くする案 (HISTORY 8.23。デコードは機械の上限にほぼ達している): 下書きをサンプリングにする (温度つきの日本語で受理
+  +5〜8 ポイント)、文脈からの下書き (n-gram)、Q3_K 級の量子化、thinking の量の制御。下書きの写しと 2 段の出力は済 (8.24)。
 - 16k のプリフィルの残りの差 (同じ KV ヘッドの q ヘッドをまとめて K の読み出しを減らす)。
 - 並んで生成する系列の投機、プリフィルとデコードを同じパスに混ぜること。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K の MSL (Metal) の読み方。

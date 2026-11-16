@@ -88,6 +88,40 @@ impl TensorRef {
         Ok((part(0..left, at), part(left..row, k - at)))
     }
 
+    /// The matrix quantized again to `to` (Q2_K or Q4_K), a few thousand rows at a time (the
+    /// whole of a large one as f32 would take gigabytes).
+    pub fn requantize(&self, to: GgmlType) -> Result<TensorRef> {
+        let &[n, k] = &self.shape[..] else { bail!("requantizing needs a matrix") };
+        ensure!(k.is_multiple_of(256), "{to:?} needs rows of whole blocks of 256 ({k} columns)");
+        let quantize: fn(&[f32]) -> Vec<u8> = match to {
+            GgmlType::Q2K => crate::quant::quantize_q2_k,
+            GgmlType::Q4K => crate::quant::quantize_q4_k,
+            _ => bail!("requantizing to {to:?} is not supported"),
+        };
+        let row = self.dtype.bytes_for(k);
+        let mut out = Vec::with_capacity(n * to.bytes_for(k));
+        for r0 in (0..n).step_by(4096) {
+            let r1 = (r0 + 4096).min(n);
+            let mut x = crate::ggml::dequantize(self.dtype, &self.bytes()[r0 * row..r1 * row], (r1 - r0) * k);
+            if self.minus != 0.0 {
+                x.iter_mut().for_each(|v| *v -= self.minus);
+            }
+            out.extend(quantize(&x));
+        }
+        Ok(Self::from_bytes(vec![n, k], to, out))
+    }
+
+    /// Row `r` of a matrix as f32.
+    pub fn row_f32(&self, r: usize) -> Vec<f32> {
+        let k = self.shape[1];
+        let row = self.dtype.bytes_for(k);
+        let mut x = crate::ggml::dequantize(self.dtype, &self.bytes()[r * row..(r + 1) * row], k);
+        if self.minus != 0.0 {
+            x.iter_mut().for_each(|v| *v -= self.minus);
+        }
+        x
+    }
+
     /// A tensor of bf16 values held in memory.
     pub fn from_bf16(shape: Vec<usize>, data: Vec<u16>) -> TensorRef {
         assert_eq!(shape.iter().product::<usize>(), data.len());

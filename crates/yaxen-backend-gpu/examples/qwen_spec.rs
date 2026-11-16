@@ -1,7 +1,7 @@
 //! Greedy decoding with MTP drafts against plain greedy decoding: the same tokens, and how
 //! much faster.
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors [N]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage]`
 
 use std::time::Instant;
 
@@ -13,11 +13,14 @@ use yaxen_qwen35::{Model, Options, argmax, repl};
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (model_path, mtp_path) = (std::path::PathBuf::from(&args[0]), std::path::PathBuf::from(&args[1]));
-    let n: usize = args.get(2).map_or(200, |s| s.parse().unwrap());
+    let n: usize = args.get(2).filter(|a| !a.starts_with("--")).map_or(200, |s| s.parse().unwrap());
     let tok = repl::tokenizer(&model_path)?;
     let gpu = QwenGpu::new(GpuBackend::new()?, Quant::Auto);
     let mut model = Model::load(&model_path, gpu, Options { kv_tokens: 4096, slots: 1, snapshots: 0 })?;
     model.load_mtp(&mtp_path)?;
+    if args.iter().any(|a| a == "--two-stage") {
+        model.enable_two_stage_head()?;
+    }
     model.backend.gpu.precompile();
     let stop = tok.token_id("<|im_end|>").unwrap();
     let prompts = [

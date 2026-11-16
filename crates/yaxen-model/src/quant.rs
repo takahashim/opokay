@@ -83,10 +83,12 @@ fn nearest(x: f32) -> i32 {
 }
 
 /// llama.cpp's `make_qkx2_quants`: levels `0..=nmax` with a scale and a min (`x ≈ scale * l -
-/// min`) for the values `x`, chosen to minimise the weighted squared error over a few scales
-/// around the plain one. Returns `(scale, min)` and the levels in `l`.
-fn qkx2(x: &[f32], w: &[f32], nmax: i32, l: &mut [u8]) -> (f32, f32) {
-    let (rmin, rdelta, nstep) = (-1.0f32, 0.1f32, 20);
+/// min`) for the values `x`, chosen to minimise the weighted error (squared, or absolute with
+/// `mad`) over `nstep + 1` scales around the plain one. Returns `(scale, min)` and the levels in
+/// `l`.
+#[allow(clippy::too_many_arguments)]
+fn qkx2(x: &[f32], w: &[f32], nmax: i32, l: &mut [u8], rmin: f32, rdelta: f32, nstep: i32, mad: bool) -> (f32, f32) {
+    let err = |d: f32| if mad { d.abs() } else { d * d };
     let (mut min, mut max) = (x[0], x[0]);
     let (mut sum_w, mut sum_x) = (w[0], w[0] * x[0]);
     for i in 1..x.len() {
@@ -107,8 +109,7 @@ fn qkx2(x: &[f32], w: &[f32], nmax: i32, l: &mut [u8]) -> (f32, f32) {
     let mut best = 0.0;
     for i in 0..x.len() {
         l[i] = nearest(iscale * (x[i] - min)).clamp(0, nmax) as u8;
-        let d = scale * l[i] as f32 + min - x[i];
-        best += w[i] * d * d;
+        best += w[i] * err(scale * l[i] as f32 + min - x[i]);
     }
     let mut aux = [0u8; 32];
     for is in 0..=nstep {
@@ -130,14 +131,13 @@ fn qkx2(x: &[f32], w: &[f32], nmax: i32, l: &mut [u8]) -> (f32, f32) {
                 this_min = 0.0;
                 this_scale = sxl / sl2;
             }
-            let mut err = 0.0;
+            let mut cur = 0.0;
             for i in 0..x.len() {
-                let d = this_scale * aux[i] as f32 + this_min - x[i];
-                err += w[i] * d * d;
+                cur += w[i] * err(this_scale * aux[i] as f32 + this_min - x[i]);
             }
-            if err < best {
+            if cur < best {
                 l.copy_from_slice(&aux[..x.len()]);
-                best = err;
+                best = cur;
                 scale = this_scale;
                 min = this_min;
             }
@@ -160,7 +160,7 @@ pub fn quantize_q4_k(x: &[f32]) -> Vec<u8> {
             let xs = &x[32 * j..32 * j + 32];
             let av = (xs.iter().map(|v| v * v).sum::<f32>() / 32.0).sqrt();
             let w: Vec<f32> = xs.iter().map(|v| av + v.abs()).collect();
-            (scales[j], mins[j]) = qkx2(xs, &w, 15, &mut l[32 * j..32 * j + 32]);
+            (scales[j], mins[j]) = qkx2(xs, &w, 15, &mut l[32 * j..32 * j + 32], -1.0, 0.1, 20, false);
             max_scale = max_scale.max(scales[j]);
             max_min = max_min.max(mins[j]);
         }
@@ -243,6 +243,64 @@ pub struct Q3Data {
     pub scales16: Vec<f16>,
 }
 
+/// GGUF Q2_K blocks (84 bytes per 256 values: 16 bytes of 4-bit scales and mins per 16
+/// values, 64 bytes of 2-bit values, then f16 `d` and `dmin`) for rows of `x`, as llama.cpp's
+/// `quantize_row_q2_K_ref` makes them. `x.len()` must be a multiple of 256.
+pub fn quantize_q2_k(x: &[f32]) -> Vec<u8> {
+    assert!(x.len().is_multiple_of(256), "Q2_K needs blocks of 256 values");
+    let mut out = vec![0u8; x.len() / 256 * 84];
+    out.par_chunks_mut(84).zip(x.par_chunks(256)).for_each(|(y, x)| {
+        let mut l = [0u8; 256];
+        let (mut scales, mut mins) = ([0f32; 16], [0f32; 16]);
+        let (mut max_scale, mut max_min) = (0f32, 0f32);
+        for j in 0..16 {
+            let xs = &x[16 * j..16 * j + 16];
+            let w: Vec<f32> = xs.iter().map(|v| v.abs()).collect();
+            (scales[j], mins[j]) = qkx2(xs, &w, 3, &mut l[16 * j..16 * j + 16], -0.5, 0.1, 15, true);
+            max_scale = max_scale.max(scales[j]);
+            max_min = max_min.max(mins[j]);
+        }
+        let mut sc = [0u8; 16];
+        let d = if max_scale > 0.0 {
+            let is = 15.0 / max_scale;
+            for j in 0..16 {
+                sc[j] = nearest(is * scales[j]) as u8;
+            }
+            f16::from_f32(max_scale / 15.0)
+        } else {
+            f16::ZERO
+        };
+        let dmin = if max_min > 0.0 {
+            let is = 15.0 / max_min;
+            for j in 0..16 {
+                sc[j] |= (nearest(is * mins[j]) as u8) << 4;
+            }
+            f16::from_f32(max_min / 15.0)
+        } else {
+            f16::ZERO
+        };
+        for j in 0..16 {
+            let dj = d.to_f32() * (sc[j] & 0xF) as f32;
+            if dj == 0.0 {
+                continue;
+            }
+            let dm = dmin.to_f32() * (sc[j] >> 4) as f32;
+            for ii in 0..16 {
+                l[16 * j + ii] = nearest((x[16 * j + ii] + dm) / dj).clamp(0, 3) as u8;
+            }
+        }
+        y[0..16].copy_from_slice(&sc);
+        for (c, j) in (0..256).step_by(128).enumerate() {
+            for i in 0..32 {
+                y[16 + 32 * c + i] = l[j + i] | (l[j + i + 32] << 2) | (l[j + i + 64] << 4) | (l[j + i + 96] << 6);
+            }
+        }
+        y[80..82].copy_from_slice(&d.to_le_bytes());
+        y[82..84].copy_from_slice(&dmin.to_le_bytes());
+    });
+    out
+}
+
 #[cfg(test)]
 mod q4k_tests {
     use super::quantize_q4_k;
@@ -274,5 +332,26 @@ mod q4k_tests {
         let drift: f32 = y.iter().zip(&again).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         let scale = y.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(drift <= 0.02 * scale, "drift {drift} of {scale}");
+    }
+
+    #[test]
+    fn q2_k_round_trips_within_its_error() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let x: Vec<f32> = (0..256 * 64)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+            })
+            .collect();
+        let q = super::quantize_q2_k(&x);
+        assert_eq!(q.len(), x.len() / 256 * 84);
+        let y = dequantize(GgmlType::Q2K, &q, x.len());
+        let num: f64 = x.iter().zip(&y).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let den: f64 = x.iter().map(|a| (*a as f64).powi(2)).sum();
+        let rel = (num / den).sqrt();
+        // (2.6 bits per value, uniform values: about a quarter)
+        assert!(rel < 0.35, "relative error {rel}");
     }
 }

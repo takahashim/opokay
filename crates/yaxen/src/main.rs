@@ -76,6 +76,10 @@ pub struct LoadArgs {
     /// between the two).
     #[arg(long)]
     pub kv_f32: bool,
+    /// Compute every logit with the output matrix (by default, on the GPU, a coarse copy picks
+    /// 128 candidates per token and only theirs are computed exactly: HISTORY 8.24).
+    #[arg(long)]
+    pub exact_head: bool,
 }
 
 fn main() -> anyhow::Result<()> {
