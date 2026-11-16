@@ -22,8 +22,8 @@ pub struct QwenGpu {
     /// How the output matrix is stored, if not as `quant` says (it is read at every step, and
     /// by every MTP draft: a lighter format makes both faster).
     pub output_quant: Option<Quant>,
-    /// Keep the KV cache in f16 (half the memory and the reads of long contexts; set before
-    /// loading).
+    /// Keep the KV cache in f16 (the default: half the memory, and long prompts 6-8% faster;
+    /// the logits move by about 5e-4 against f32, HISTORY 8.21). Set before loading.
     pub kv_f16: bool,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
     runs: usize,
@@ -52,7 +52,7 @@ pub struct QwenStore {
 
 impl QwenGpu {
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
-        QwenGpu { gpu, quant, output_quant: None, kv_f16: false, runs: 0, ckrows: 0 }
+        QwenGpu { gpu, quant, output_quant: None, kv_f16: true, runs: 0, ckrows: 0 }
     }
 }
 

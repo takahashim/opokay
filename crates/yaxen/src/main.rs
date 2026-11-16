@@ -72,9 +72,10 @@ pub struct LoadArgs {
     /// step and by every draft, it gets lighter at a small cost in accuracy).
     #[arg(long)]
     pub output_quant: Option<yaxen_model::Quant>,
-    /// Keep the KV cache in f16 (half its memory and reads; the logits move by about 1e-3).
+    /// Keep the KV cache in f32 instead of f16 (twice the memory; the logits move by about 5e-4
+    /// between the two).
     #[arg(long)]
-    pub kv_f16: bool,
+    pub kv_f32: bool,
 }
 
 fn main() -> anyhow::Result<()> {

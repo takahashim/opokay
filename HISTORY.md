@@ -690,3 +690,9 @@ llama.cpp の KV の既定は f16 (`common.h` の `cache_type_k/v = GGML_TYPE_F1
   効く。f16 の K を 1 要素ずつ取り出していたのを 2 要素ずつに直したが、16k で 1 ms ほどしか縮まない (1 トークン 8 層で約 1.6 ms)。
 - メモリは KV が半分 (27B の 32k で 4 GiB → 2 GiB)。
 
+### 8.22 KV の既定を f16 に (2026-11-17)
+
+ユーザーの決定。`QwenGpu::new` の既定を `kv_f16 = true` にし、`yaxen` は `--kv-f16` をやめて `--kv-f32` にした。`qwen_timing`・
+`qwen_ppl` も既定は f16 で、`--f32` (CPU 参照と比べる経路) と `--kv-f32` のときだけ f32。GPU と CPU の一致テスト (`qwen_vs_cpu`)
+は f32 の KV のまま (`YAXEN_KV_F16=1` で f16)。
+

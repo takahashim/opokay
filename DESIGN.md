@@ -76,8 +76,9 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 ### 3.2 系列の状態
 
 - **KV:** full attention 層ごとのアリーナに、128 位置のページ単位 (`KvCache`)。系列のフォークはページを共有し、書くときに写す。
-  既定は f32 (トークンあたり 27B で 128 KB、9B で 64 KB。MTP があれば 1 層分増える)。`QwenGpu::kv_f16` (`--kv-f16`) で f16
-  (2 値を u32 に詰める) にでき、メモリが半分、16k のプリフィルが 6〜8% 速く、CPU との差は 5e-4 程度 (HISTORY 8.21)。
+  既定は f16 (2 値を u32 に詰める。トークンあたり 27B で 64 KB、9B で 32 KB。MTP があれば 1 層分増える)。f32 より
+  メモリが半分、16k のプリフィルが 6〜8% 速く、CPU との差は 5e-4 程度で PPL は変わらない (HISTORY 8.21)。`--kv-f32`
+  (`QwenGpu::kv_f16 = false`) で f32、CPU 参照との比較 (f32 の経路) も f32。
 - **DeltaNet:** 状態スロット (conv の窓と再帰行列、27B で 1 スロット約 150 MB、9B で約 50 MB)。`Options::slots` (同時の系列) と
   `Options::snapshots` の合計だけ確保する。
 - **スナップショット:** `Model::snapshot` が状態を写して残し (スロットの複写と KV のフォーク)、`Model::resume(prompt)` が
@@ -161,7 +162,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 
 ### 4.4 メモリ (27B、見積もり)
 
-重み 15.8 GB、KV 128 KB/トークン (32k で 4 GiB、MTP で 1 層分増える)、DeltaNet のスロット 約 150 MB × (slots + snapshots)、
+重み 15.8 GB、KV 64 KB/トークン (f16、32k で 2 GiB、MTP で 1 層分増える)、DeltaNet のスロット 約 150 MB × (slots + snapshots)、
 検証のチェックポイント 約 0.45 GB、活性 1 GB 未満。GTT の上限 (約 31 GiB) に収まる。
 
 ## 5. 精度と再現性
@@ -177,7 +178,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 
 - `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
-  `--fixed-drafts`、`--output-quant q4k`、`--kv-f16`。
+  `--fixed-drafts`、`--output-quant q4k`、`--kv-f32`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と
   `chat_template_kwargs.enable_thinking`)。推論は `reasoning_content` で返す。`usage.prompt_tokens_details.cached_tokens` は
@@ -205,7 +206,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 | 27B、MTP の投機、greedy (日本語 / コード、200 トークン) | 6.3 / 10.7 | 8.4〜8.7 / 14.2 |
 | 9B、MTP の投機、greedy (日本語 / コード) | (GGUF に MTP 層が無い) | 21.5 / 29.2 |
 
-- デコードは互角 (どちらも帯域で頭打ち)。長い文脈で yaxen が遅いのは f32 の KV を読む分。
+- デコードは互角 (どちらも帯域で頭打ち)。表の yaxen は f32 の KV のときの値 (f16 の KV ではプリフィル 16k が 9B 233.4、27B 72.2)。
 - 16k のプリフィルは 1〜2 割遅い (attention が q ヘッドごとに K を読み直す)。
 - 温度 1.0 の投機は日本語で 1.1〜1.2 倍に下がる (下書きが本体の確率でしか残らない)、コードでは 2 倍前後。
 
@@ -218,11 +219,11 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 - 用途は汎用チャット、サーバは OpenAI 互換。
 - 開発の中心は Qwen3.5-9B の Q4_K_M。
 - プリフィルの GEMM の既定は int8。
+- KV の既定は f16 (llama.cpp と同じ)。
 - 語彙を削る案は後回し (中国語の語彙を落としても約 1%、日本語と英語以外を全部落として約 4% と見積もり、HISTORY 8.14)。
 
 **残課題**
 
-- KV の既定を f16 にするか (オプションは済。PPL は変わらず、16k のプリフィルが 6〜8% 速く、メモリが半分。HISTORY 8.21)。
 - 16k のプリフィルの残りの差 (同じ KV ヘッドの q ヘッドをまとめて K の読み出しを減らす)。
 - 並んで生成する系列の投機、プリフィルとデコードを同じパスに混ぜること。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K の MSL (Metal) の読み方。
