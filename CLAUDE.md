@@ -60,7 +60,7 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - モデル (HF キャッシュ `~/.cache/huggingface/hub`): Qwen/Qwen3.5-0.8B、Qwen/Qwen3.5-4B (safetensors)、
   Qwen/Qwen3.8-27B (トークナイザと設定だけ、重みなし)、lmstudio-community/Qwen3.8-27B-GGUF の Q4_K_M
   (yaxen の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので yaxen では読めない)、
-  unsloth/Qwen3.5-0.8B-GGUF の BF16、lmstudio-community/Qwen3.5-2B-GGUF と 4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (開発の中心)。
+  unsloth/Qwen3.5-0.8B-GGUF の BF16、unsloth/Qwen3.5-9B-GGUF の Q4_K_S、IQ4_XS、UD-IQ3_XXS (HISTORY 8.27)、lmstudio-community/Qwen3.5-2B-GGUF と 4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (開発の中心)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
 - 9B の MTP 層: `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。
 - HF の参照実装用 Python: `~/.venvs/yaxen-ref/bin/python` (torch 2.15 CPU、transformers 5.23)。

@@ -1236,6 +1236,118 @@ fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec
 }
 "#;
 
+/// Helpers of the IQ4 formats (the kernels declare `wsc` and `p` before them).
+macro_rules! iq4_helpers {
+    () => {
+        r#"
+// IQ4_XS's 16 values (`ggml::IQ4_VALUES`) as int8, four to a u32.
+const IQ4T0: u32 = 0xbfad9881u;
+const IQ4T1: u32 = 0xf6eaddcfu;
+const IQ4T2: u32 = 0x26190d01u;
+const IQ4T3: u32 = 0x71594535u;
+// The values (int8) of the indices in the low nibbles of the four bytes of `x`, by selects
+// (Mesa makes a table indexed in registers a chain of compares, HISTORY 8.1).
+fn iq4lut(x: u32) -> u32 {
+    let n = (vec4<u32>(x) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(15u);
+    let b2 = (n & vec4<u32>(4u)) != vec4<u32>(0u);
+    let lo = select(vec4<u32>(IQ4T0), vec4<u32>(IQ4T1), b2);
+    let hi = select(vec4<u32>(IQ4T2), vec4<u32>(IQ4T3), b2);
+    let w = select(lo, hi, (n & vec4<u32>(8u)) != vec4<u32>(0u));
+    let b = (w >> ((n & vec4<u32>(3u)) * 8u)) & vec4<u32>(255u);
+    return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+}
+// The scale of 32-block `sub` of a row: 2 u32 per 256 values (d and scales_h, scales_l).
+fn iq4s(row: u32, sub: u32) -> f32 {
+    let m = (row * (p.k / 256u) + sub / 8u) * 2u;
+    let h = wsc[m];
+    let j = sub % 8u;
+    let ls = ((wsc[m + 1u] >> (4u * j)) & 15u) | (((h >> (16u + 2u * j)) & 3u) << 4u);
+    return unpack2x16float(h).x * f32(i32(ls) - 32);
+}
+// Four nibbles (the low 16 bits of `u`) to the low nibbles of four bytes.
+fn nib4(u: u32) -> u32 { return (u & 15u) | ((u & 0xf0u) << 4u) | ((u & 0xf00u) << 8u) | ((u & 0xf000u) << 12u); }
+fn i8x4(e: u32) -> vec4<f32> {
+    let s = bitcast<i32>(e);
+    return vec4<f32>(f32(extractBits(s, 0u, 8u)), f32(extractBits(s, 8u, 8u)), f32(extractBits(s, 16u, 8u)), f32(extractBits(s, 24u, 8u)));
+}
+"#
+    };
+}
+
+pub(crate) use iq4_helpers;
+
+/// The table of `lut8` for the integer kernels, which fill it first ([`IQ4_TABLE_INIT`], every
+/// lane of a workgroup of 256, then a barrier).
+macro_rules! iq4_table {
+    () => {
+        r#"
+// The values of the bytes of indices (bytes 0 and 2: the values of the low and the high
+// nibble), 16 copies interleaved: lane `l` reads copy `l % 16`, which keeps the 32 lanes of a
+// wave from piling onto the same banks (one copy: decode 66.4 ms/token on the 9B, 16: 61.5;
+// HISTORY 8.27).
+var<workgroup> iq4t: array<u32, 4096>;
+var<private> tl: u32;
+// The values (int8) of the 8 indices of `v` (byte j: elements 2 j and 2 j + 1), the even
+// elements then the odd ones.
+fn lut8(v: u32) -> vec2<u32> {
+    let x = iq4t[(v & 255u) * 16u + tl] | (iq4t[((v >> 8u) & 255u) * 16u + tl] << 8u);
+    let y = iq4t[((v >> 16u) & 255u) * 16u + tl] | (iq4t[(v >> 24u) * 16u + tl] << 8u);
+    return vec2<u32>((x & 0xffffu) | (y << 16u), (x >> 16u) | (y & 0xffff0000u));
+}
+"#
+    };
+}
+pub(crate) use iq4_table;
+
+pub const IQ4_TABLE_INIT: &str = "tl = li % 16u; for (var e = li; e < 4096u; e += 256u) { let b = e / 16u; iq4t[e] = iq4lut((b & 15u) | ((b >> 4u) << 16u)) & 0x00ff00ffu; }";
+
+/// Weight access for `[N, K]` IQ4 matrices (`ggml::iq4_from_iq4_xs`): `wq` the indices, 32
+/// u32 per 256 values in element order, `wsc` the scales, 2 u32 per 256 values.
+pub const W_IQ4: &str = concat!(
+    r#"
+@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+"#,
+    iq4_helpers!(),
+    r#"
+fn load4(row: u32, i: u32) -> vec4<f32> {
+    let u = wq[(row * (p.k / 256u) + i / 64u) * 32u + (i % 64u) / 2u] >> (16u * (i & 1u));
+    return i8x4(iq4lut(nib4(u))) * iq4s(row, i / 8u);
+}
+"#
+);
+
+/// [`W_IQ4`] with the table of byte values in workgroup memory (`lut8`), for kernels that fill
+/// it first (the integer GEMM).
+pub const W_IQ4_TABLE: &str = concat!(
+    r#"
+@group(0) @binding(2) var<storage, read> wq: array<u32>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+"#,
+    iq4_helpers!(),
+    iq4_table!()
+);
+
+pub const W_IQ4_16: &str = concat!(
+    r#"
+@group(0) @binding(2) var<storage, read> wq: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+"#,
+    iq4_helpers!(),
+    r#"
+fn load16(row: u32, j: u32) -> array<vec4<f32>, 4> {
+    let u = wq[(row * (p.k / 256u) + j / 16u) * 16u + j % 16u];
+    let s = iq4s(row, j / 2u);
+    return array<vec4<f32>, 4>(i8x4(iq4lut(nib4(u.x))) * s, i8x4(iq4lut(nib4(u.x >> 16u))) * s,
+        i8x4(iq4lut(nib4(u.y))) * s, i8x4(iq4lut(nib4(u.y >> 16u))) * s);
+}
+fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> f32 {
+    let w = load16(row, j);
+    return dot(w[0], x0) + dot(w[1], x1) + dot(w[2], x2) + dot(w[3], x3);
+}
+"#
+);
+
 /// Weight access for `[N, K]` Q5K matrices (`ggml::q5k_from_q5_k`): 44 u32 per 256 values,
 /// the Q4_K header (4), the nibbles in element order (32), then the fifth bits (8).
 pub const W_Q5K: &str = r#"

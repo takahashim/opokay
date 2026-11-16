@@ -29,6 +29,8 @@ pub struct IntFmt {
     has_min: bool,
     /// Order of the 8 activations of a u32 pair: 0 as stored, 1 even elements then odd.
     pub xmode: u32,
+    /// WGSL every lane runs first (then a barrier): a table into workgroup memory.
+    init: &'static str,
 }
 
 const SSTRIDE: &str = "fn sstride(blocks: u32) -> u32 { return blocks + select(0u, {SPAD}u, blocks % 256u == 0u); }
@@ -52,7 +54,7 @@ const META_SCALE: &str = "fn mscale(row: u32, blk: u32) -> f32 {
 }
 ";
 
-pub const FORMATS: [IntFmt; 7] = [
+pub const FORMATS: [IntFmt; 8] = [
     IntFmt {
         format: Format::Q4K,
         decl: "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
@@ -80,6 +82,7 @@ fn q4k_sm(row: u32, sub: u32) -> vec2<f32> {
         ks: 1,
         has_min: true,
         xmode: 1,
+        init: "",
     },
     // 11 vec4 per block: the Q4_K header, 8 of nibbles, 2 of fifth bits (see `W_Q5K`).
     IntFmt {
@@ -116,6 +119,31 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         ks: 1,
         has_min: true,
         xmode: 1,
+        init: "",
+    },
+    // 8 vec4 of indices per block, the scales apart (see `W_IQ4`).
+    IntFmt {
+        format: Format::Iq4,
+        decl: concat!(
+            "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> wsc: array<u32>;
+",
+            crate::shaders::iq4_helpers!(),
+            crate::shaders::iq4_table!()
+        ),
+        load: "let v = wq[(r * (p.k / 256u) + kb / 8u) * 8u + kb % 8u];
+        let l0 = lut8(v.x);
+        let l1 = lut8(v.y);
+        let l2 = lut8(v.z);
+        let l3 = lut8(v.w);
+        let ea = vec4<u32>(l0.x, l1.x, l2.x, l3.x);
+        let eb = vec4<u32>(l0.y, l1.y, l2.y, l3.y);",
+        interleave: true,
+        scale: "vec2<f32>(iq4s(r, kb), 0.0)",
+        ks: 1,
+        has_min: false,
+        xmode: 1,
+        init: crate::shaders::IQ4_TABLE_INIT,
     },
     IntFmt {
         format: Format::Q4,
@@ -130,6 +158,7 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         ks: 1,
         has_min: false,
         xmode: 1,
+        init: "",
     },
     IntFmt {
         format: Format::Q8,
@@ -143,6 +172,7 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         ks: 1,
         has_min: false,
         xmode: 0,
+        init: "",
     },
     // 6 u32 per block: 4 of low nibbles, 2 of high 2-bit fields (see `W_Q6`).
     IntFmt {
@@ -163,6 +193,7 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         ks: 2,
         has_min: false,
         xmode: 1,
+        init: "",
     },
     // 3 u32 per block: 2 of low 2-bit fields, 1 of high bits (see `W_Q3`).
     IntFmt {
@@ -183,6 +214,7 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         ks: 2,
         has_min: false,
         xmode: 0,
+        init: "",
     },
     // 2 u32 per block, scales and mins as in the file (see `W_Q2_16`).
     IntFmt {
@@ -206,6 +238,7 @@ fn q2sm(row: u32, blk: u32) -> vec2<f32> {
         ks: 2,
         has_min: true,
         xmode: 0,
+        init: "",
     },
 ];
 
@@ -302,6 +335,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
 "
     )
     .unwrap();
+    if !f.init.is_empty() {
+        writeln!(w, "    {}\n    workgroupBarrier();", f.init).unwrap();
+    }
     // Rows past the end compute a copy of the last row and do not store it.
     if glu {
         writeln!(w, "    let row0 = (group * 4u + (grp % 4u)) * {rw}u;").unwrap();

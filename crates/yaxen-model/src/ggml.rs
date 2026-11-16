@@ -25,6 +25,7 @@ pub enum GgmlType {
     Q4K,
     Q5K,
     Q6K,
+    Iq4Xs,
 }
 
 impl GgmlType {
@@ -42,6 +43,7 @@ impl GgmlType {
             12 => GgmlType::Q4K,
             13 => GgmlType::Q5K,
             14 => GgmlType::Q6K,
+            23 => GgmlType::Iq4Xs,
             30 => GgmlType::Bf16,
             other => bail!("GGML tensor type {other} is not supported"),
         })
@@ -63,6 +65,7 @@ impl GgmlType {
             GgmlType::Q4K => "Q4_K",
             GgmlType::Q5K => "Q5_K",
             GgmlType::Q6K => "Q6_K",
+            GgmlType::Iq4Xs => "IQ4_XS",
         }
     }
 
@@ -81,6 +84,7 @@ impl GgmlType {
             GgmlType::Q4K => (256, 144),
             GgmlType::Q5K => (256, 176),
             GgmlType::Q6K => (256, 210),
+            GgmlType::Iq4Xs => (256, 136),
         }
     }
 
@@ -224,7 +228,45 @@ fn dequant_block(t: GgmlType, b: &[u8], y: &mut [f32]) {
                 y[i] = s * q as f32;
             }
         }
+        GgmlType::Iq4Xs => {
+            // (as ggml's dequantize_row_iq4_xs)
+            let d = h(b, 0);
+            let sh = u16::from_le_bytes([b[2], b[3]]) as i32;
+            let (sl, qs) = (&b[4..8], &b[8..136]);
+            for ib in 0..8 {
+                let ls = ((sl[ib / 2] as i32 >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+                let dl = d * (ls - 32) as f32;
+                for j in 0..16 {
+                    let q = qs[16 * ib + j];
+                    y[32 * ib + j] = dl * IQ4_VALUES[(q & 0xF) as usize] as f32;
+                    y[32 * ib + j + 16] = dl * IQ4_VALUES[(q >> 4) as usize] as f32;
+                }
+            }
+        }
     }
+}
+
+/// The 16 values of IQ4_NL and IQ4_XS (ggml's `kvalues_iq4nl`).
+pub const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// IQ4_XS in the GPU's layout: the indices (128 bytes per block of 256 values, element `e`
+/// in nibble `e % 2` of byte `e / 2`, as [`q4k_from_q4_k`] orders Q4_K's), and the scales
+/// apart (8 bytes per block: `d` as f16, the high scale bits `scales_h` as u16, then the
+/// four bytes of low bits `scales_l`, as in the file).
+pub fn iq4_from_iq4_xs(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let blocks = bytes.len() / 136;
+    let (mut q, mut s) = (vec![0u8; blocks * 128], vec![0u8; blocks * 8]);
+    q.par_chunks_mut(128).zip(s.par_chunks_mut(8)).zip(bytes.par_chunks(136)).for_each(|((q, s), b)| {
+        s.copy_from_slice(&b[0..8]);
+        let qs = &b[8..136];
+        for e in 0..256 {
+            let (ib, l) = (e / 32, e % 32);
+            let byte = qs[16 * ib + l % 16];
+            let nib = if l < 16 { byte & 0xF } else { byte >> 4 };
+            q[e / 2] |= nib << (4 * (e % 2));
+        }
+    });
+    (q, s)
 }
 
 /// The 256 `(q - 32, d * scale)` pairs of a Q6_K block, in element order. Element `i`
@@ -458,6 +500,29 @@ mod tests {
         b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
         b[2..4].copy_from_slice(&f16::from_f32(0.003).to_le_bytes());
         b
+    }
+
+    #[test]
+    fn iq4_layout_matches_dequant() {
+        let b: Vec<u8> = (0..4u32)
+            .flat_map(|blk| {
+                let mut b: Vec<u8> =
+                    (0..136u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(blk * 977) >> 13) as u8).collect();
+                b[0..2].copy_from_slice(&f16::from_f32(0.0007).to_le_bytes());
+                b
+            })
+            .collect();
+        let want = dequantize(GgmlType::Iq4Xs, &b, 1024);
+        let (q, s) = iq4_from_iq4_xs(&b);
+        for (e, &w) in want.iter().enumerate() {
+            let (blk, i) = (e / 256, e % 256);
+            let n = (q[blk * 128 + i / 2] >> (4 * (i % 2))) & 0xF;
+            let sc = &s[blk * 8..][..8];
+            let (sh, sl) = (u16::from_le_bytes([sc[2], sc[3]]) as i32, sc[4 + i / 64] as i32);
+            let ib = i / 32;
+            let ls = ((sl >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+            assert_eq!(h(sc, 0) * (ls - 32) as f32 * IQ4_VALUES[n as usize] as f32, w, "{e}");
+        }
     }
 
     #[test]

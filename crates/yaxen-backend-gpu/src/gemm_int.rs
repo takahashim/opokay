@@ -32,6 +32,8 @@ pub struct IntFmt {
     has_min: bool,
     /// Order of the 8 activations of a u32 pair: 0 as stored, 1 even elements then odd.
     pub xmode: u32,
+    /// WGSL every lane runs first (then a barrier): a table into workgroup memory.
+    init: &'static str,
 }
 
 /// 2-bit fields `0..4` of `v` spread to the low bits of four bytes.
@@ -40,7 +42,7 @@ const SPREAD2: &str = "fn spread2(v: u32) -> u32 {
 }
 ";
 
-pub const FORMATS: [IntFmt; 7] = [
+pub const FORMATS: [IntFmt; 8] = [
     // 6-bit values as signed bytes: `((q | 0x80) - 32) ^ 0x80` per byte is `q - 32`. The
     // unsigned formats (`q * scale - min`) are centered the same way, with `min` reduced
     // to match: the rounding error of the activations then multiplies values around zero
@@ -55,6 +57,7 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 1,
         has_min: true,
         xmode: 1,
+        init: "",
     },
     // (the fifth bits of weights 8 c .. 8 c + 8: bits 8 c .. of the block's u32 `kb % 8`)
     IntFmt {
@@ -71,6 +74,20 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 1,
         has_min: true,
         xmode: 1,
+        init: "",
+    },
+    IntFmt {
+        format: Format::Iq4,
+        loader: crate::shaders::W_IQ4_TABLE,
+        stage: "let v = wq[(wrow * (p.k / 256u) + kb / 8u) * 32u + (kb % 8u) * 4u + c];
+        let l = lut8(v);
+        let e0 = l.x;
+        let e1 = l.y;",
+        scale: "vec2<f32>(iq4s(wr, kb), 0.0)",
+        ks: 1,
+        has_min: false,
+        xmode: 1,
+        init: crate::shaders::IQ4_TABLE_INIT,
     },
     IntFmt {
         format: Format::Q4,
@@ -82,6 +99,7 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 1,
         has_min: false,
         xmode: 1,
+        init: "",
     },
     IntFmt {
         format: Format::Q8,
@@ -93,6 +111,7 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 1,
         has_min: false,
         xmode: 0,
+        init: "",
     },
     IntFmt {
         format: Format::Q6,
@@ -107,6 +126,7 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 2,
         has_min: false,
         xmode: 1,
+        init: "",
     },
     IntFmt {
         format: Format::Q3,
@@ -120,6 +140,7 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 2,
         has_min: false,
         xmode: 0,
+        init: "",
     },
     IntFmt {
         format: Format::Q2,
@@ -131,6 +152,7 @@ pub const FORMATS: [IntFmt; 7] = [
         ks: 2,
         has_min: true,
         xmode: 0,
+        init: "",
     },
 ];
 
@@ -198,6 +220,7 @@ var<workgroup> wsl: array<vec2<f32>, {wslen}>;  // [sub-block][64 outputs]
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+    {init}
     let n0 = wg.x * 64u;
     let t0 = p.r0 + wg.y * {nt}u;
     let sn = li % 16u;  // the lane's 4 outputs
@@ -215,6 +238,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         loader = f.loader.replace("fn load4", "fn load4_unused"),
         stage = f.stage,
         wslen = 64 * ks,
+        init = if f.init.is_empty() { String::new() } else { format!("{}\n    workgroupBarrier();", f.init) },
     )
     .unwrap();
     for i in 0..4 {

@@ -198,6 +198,7 @@ fn ggml_blocks(t: GgmlType, n: usize, k: usize, seed: u64) -> Vec<u8> {
                 blk[2..4].copy_from_slice(&f16b(0.001));
             }
             GgmlType::Q6K => blk[208..210].copy_from_slice(&f16b(0.0005)),
+            GgmlType::Iq4Xs => blk[0..2].copy_from_slice(&f16b(0.0002)),
             GgmlType::Q3K => blk[108..110].copy_from_slice(&f16b(0.0015)),
             GgmlType::Q2K => {
                 blk[80..82].copy_from_slice(&f16b(0.003));
@@ -218,8 +219,16 @@ fn ggml_matmul_kernels_match_host() {
     // K a multiple of 256 (K-quant super-blocks); K = 4096 and 8192 pad the per-16 scale
     // rows, K = 8192 and 16384 the Q4_K header rows.
     for (n, k) in [(256, 1536), (200, 1536), (128, 8192), (64, 4096), (64, 16384)] {
-        let types =
-            [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q4_0];
+        let types = [
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Iq4Xs,
+            GgmlType::Q6K,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+        ];
         for dtype in types {
             let bytes = ggml_blocks(dtype, n, k, 3);
             let wd = yaxen_model::ggml::dequantize(dtype, &bytes, n * k);
