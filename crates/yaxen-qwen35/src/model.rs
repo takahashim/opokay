@@ -120,9 +120,6 @@ pub struct Model<B: QwenOps> {
     clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
-    /// Bytes of the output matrix and of the MTP head's matrices (for `draft_cost`).
-    lm_head_bytes: usize,
-    mtp_bytes: usize,
 }
 
 /// A sequence: its KV pages and its DeltaNet state slot. Give it back with
@@ -229,7 +226,6 @@ impl<B: QwenOps> Model<B> {
         ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
         let embed = b.load_embedding(embed_t)?;
         let head_t = if cfg.tie_embeddings { embed_t } else { s.get("lm_head.weight", "output.weight")? };
-        let lm_head_bytes = head_t.bytes().len();
         count(head_t);
         let lm_head = b.load_output(head_t)?;
         let final_norm = b.load_vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
@@ -327,8 +323,6 @@ impl<B: QwenOps> Model<B> {
             ckpt_next: false,
             clock: 0,
             weight_bytes: weight_bytes.get(),
-            lm_head_bytes,
-            mtp_bytes: 0,
         })
     }
 
@@ -418,7 +412,6 @@ impl<B: QwenOps> Model<B> {
             norm: vector(b, norm("mtp.norm.weight", &format!("{g}nextn.shared_head_norm.weight"))?)?,
         };
         self.mtp = Some(mtp);
-        self.mtp_bytes = fc.bytes().len() + mats.iter().map(|t| t.bytes().len()).sum::<usize>();
         self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let slots = self.free_slots.len();
         self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;
@@ -426,10 +419,23 @@ impl<B: QwenOps> Model<B> {
     }
 
     /// What one more draft costs, as a share of a decode step (estimated: decoding reads the
-    /// weights, so it goes by their bytes): the MTP head reads its matrices and the output
-    /// matrix, and the verification has one more row (about 4% of a step, measured on the 9B).
+    /// weights, so it goes by the bytes the backend keeps them in): the MTP head reads its
+    /// matrices and the output matrix, and the verification has one more row (about 4% of a
+    /// step, measured on the 9B).
     pub fn draft_cost(&self) -> f64 {
-        (self.mtp_bytes + self.lm_head_bytes) as f64 / self.weight_bytes.max(1) as f64 + 0.04
+        let b = &self.backend;
+        let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
+        let mut main = size(&[&self.lm_head]);
+        for l in &self.layers {
+            main += size(&[&l.gate_up, &l.down]);
+            main += match &l.mixer {
+                Mixer::Linear { qkv, z, ba, out, .. } => size(&[qkv, z, ba, out]),
+                Mixer::Full { q, k, v, o, .. } => size(&[q, k, v, o]),
+            };
+        }
+        let head =
+            self.mtp.as_ref().map_or(0, |m| size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]));
+        (head + size(&[&self.lm_head])) as f64 / main.max(1) as f64 + 0.04
     }
 
     /// Whether the MTP head is loaded.

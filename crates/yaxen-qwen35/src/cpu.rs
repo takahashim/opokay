@@ -104,6 +104,13 @@ impl QwenOps for Cpu {
         self.load_matrix(t)
     }
 
+    fn stored_bytes(&self, w: &Weight) -> usize {
+        match w {
+            Weight::Matrix(m) => m.bytes(),
+            Weight::Vector(v) => v.len() * 4,
+        }
+    }
+
     fn load_vector(&mut self, v: &[f32]) -> Result<Weight> {
         Ok(Weight::Vector(v.to_vec()))
     }

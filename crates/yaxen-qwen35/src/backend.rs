@@ -81,6 +81,8 @@ pub trait QwenOps {
     }
     /// The embedding table `[vocab, hidden]`, whose rows [`QwenOps::embed`] looks up.
     fn load_embedding(&mut self, t: &TensorRef) -> Result<Self::Weight>;
+    /// Bytes a loaded weight takes on the backend (in the format it keeps it in).
+    fn stored_bytes(&self, w: &Self::Weight) -> usize;
     /// A vector (norm weights and the like), already as the layers use it.
     fn load_vector(&mut self, v: &[f32]) -> Result<Self::Weight>;
 

@@ -75,6 +75,13 @@ pub struct Matrix {
 }
 
 impl Matrix {
+    /// Bytes of its buffers (Q4K and Q5K read one buffer through two bindings).
+    pub(crate) fn stored_bytes(&self) -> usize {
+        let shared = matches!(self.fmt, Format::Q4K | Format::Q5K);
+        let s = if shared { 0 } else { self.s.as_ref().map_or(0, |b| b.size()) };
+        (self.q.size() + s + self.s16.as_ref().map_or(0, |b| b.size())) as usize
+    }
+
     /// The weight bindings of a kernel that reads `layout`: the values, then the scales
     /// (for the prefill GEMMs the per-16 scales where there are some).
     pub(crate) fn bufs(&self, layout: Layout) -> impl Iterator<Item = &Buf> {

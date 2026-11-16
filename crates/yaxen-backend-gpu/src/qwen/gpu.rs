@@ -105,6 +105,13 @@ impl QwenOps for QwenGpu {
         self.gpu.load_embedding(t)
     }
 
+    fn stored_bytes(&self, w: &Weight) -> usize {
+        match w {
+            Weight::Matrix(m) => m.stored_bytes(),
+            Weight::Vector(b) | Weight::Embedding { table: b, .. } => b.size() as usize,
+        }
+    }
+
     fn load_vector(&mut self, v: &[f32]) -> Result<Weight> {
         self.gpu.load(|g| Ok(Weight::Vector(g.upload_weight("vector", bytemuck::cast_slice(v)))))
     }

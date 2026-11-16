@@ -327,3 +327,60 @@ fn mtp_drafts_and_speculation_match() {
     check("gpu", g, &ids);
     check("cpu", c, &ids);
 }
+
+/// How often the MTP head's draft is the token greedy decoding then picks, over a few chat
+/// prompts. The conventions of reading the head (the halves of `fc`, the norms' `1 + w`, the
+/// positions of its rows) leave the output right when they are wrong, through verification,
+/// and only lower this: so a floor on it pins them down.
+fn draft_accuracy<B: QwenOps>(m: &mut Model<B>, tok: &yaxen_qwen35::Tokenizer, n: usize) -> (usize, usize) {
+    use yaxen_qwen35::chat::{ChatOptions, Message, render};
+    let prompts = [
+        "東京の特徴を三つ、簡潔に挙げてください。",
+        "Explain the difference between TCP and UDP in a few sentences.",
+        "日本の四季について、それぞれ一文ずつ説明してください。",
+        "Write a Python function that reverses a string.",
+    ];
+    let opts = ChatOptions { enable_thinking: false, ..Default::default() };
+    let (mut hit, mut all) = (0, 0);
+    for p in prompts {
+        let ids = tok.encode(&render(&[Message::user(p)], &opts).unwrap());
+        let mut st = m.new_state().unwrap();
+        let (logits, pend) = m.prefill_mtp(&mut st, &ids).unwrap();
+        let mut next = argmax(&logits);
+        let pend = pend.then(next);
+        let mut draft = argmax(&m.mtp(&st, &pend.h, &pend.next, pend.first_pos).unwrap().0);
+        for _ in 0..n {
+            let (logits, h) = m.forward_hidden(&mut st, &[next], &[0]).unwrap();
+            next = argmax(&logits);
+            hit += (draft == next) as usize;
+            all += 1;
+            draft = argmax(&m.mtp(&st, &h, &[next], st.pos).unwrap().0);
+        }
+        m.free_state(st);
+    }
+    (hit, all)
+}
+
+#[test]
+#[ignore]
+fn mtp_drafts_are_mostly_right() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let path = model_path().unwrap();
+    if !path.is_dir() {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+        return;
+    }
+    g.load_mtp(&path).unwrap();
+    let tok = yaxen_qwen35::repl::tokenizer(&path).unwrap();
+    let (hit, all) = draft_accuracy(&mut g, &tok, 64);
+    let rate = hit as f64 / all as f64;
+    eprintln!("MTP drafts right: {hit}/{all} ({:.0}%)", 100.0 * rate);
+    assert!(rate >= MTP_FLOOR, "MTP drafts right only {:.0}% of the time", 100.0 * rate);
+}
+
+/// The floor of `mtp_drafts_are_mostly_right` (0.8B, f32: 68% measured; 1% with the halves of
+/// `fc` swapped, 0% with the norms read without their `1 +`; HISTORY 8.20).
+const MTP_FLOOR: f64 = 0.5;
