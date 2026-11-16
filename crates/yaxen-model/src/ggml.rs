@@ -327,12 +327,18 @@ pub const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 1
 /// (64 grid indices, then 8 u32 of four 7-bit sign indices and a 4-bit scale), and the `d`
 /// (f16) apart, padded to whole u32.
 pub fn iq3x_from_iq3_xxs(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let blocks = bytes.len() / 98;
-    let mut q = Vec::with_capacity(blocks * 96);
+    split_d(bytes, 98)
+}
+
+/// Blocks of `bsz` bytes that start with an f16 `d` (IQ3_XXS, IQ3_S, IQ2_S): the rest of each
+/// block as in the file, and the `d` apart, padded to whole u32.
+pub fn split_d(bytes: &[u8], bsz: usize) -> (Vec<u8>, Vec<u8>) {
+    let blocks = bytes.len() / bsz;
+    let mut q = Vec::with_capacity(blocks * (bsz - 2));
     let mut d = Vec::with_capacity(blocks * 2 + 2);
-    for b in bytes.chunks(98) {
+    for b in bytes.chunks(bsz) {
         d.extend_from_slice(&b[0..2]);
-        q.extend_from_slice(&b[2..98]);
+        q.extend_from_slice(&b[2..bsz]);
     }
     d.resize(d.len().div_ceil(4) * 4, 0);
     (q, d)

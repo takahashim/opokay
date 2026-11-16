@@ -26,6 +26,9 @@ pub enum Format {
     /// GGUF IQ3_XXS: grid indices, signs and scales as in the file, `d` apart
     /// (`ggml::iq3x_from_iq3_xxs`).
     Iq3x,
+    /// GGUF IQ3_S and IQ2_S: the blocks after `d` as in the file, `d` apart (`ggml::split_d`).
+    Iq3s,
+    Iq2s,
     /// 6-bit values (GGUF Q6_K).
     Q6,
     /// 3-bit values (GGUF Q3_K).
@@ -37,13 +40,15 @@ pub enum Format {
 
 impl Format {
     /// Every format.
-    pub(crate) const ALL: [Format; 10] = [
+    pub(crate) const ALL: [Format; 12] = [
         Format::Q8,
         Format::Q4,
         Format::Q4K,
         Format::Q5K,
         Format::Iq4,
         Format::Iq3x,
+        Format::Iq3s,
+        Format::Iq2s,
         Format::Q6,
         Format::Q3,
         Format::Q2,
@@ -59,6 +64,8 @@ impl Format {
             Format::Q5K => "q5k",
             Format::Iq4 => "iq4",
             Format::Iq3x => "iq3x",
+            Format::Iq3s => "iq3s",
+            Format::Iq2s => "iq2s",
             Format::Q6 => "q6",
             Format::Q3 => "q3",
             Format::Q2 => "q2",
@@ -190,6 +197,8 @@ pub(crate) fn ggml_largest_buffer(dtype: yaxen_model::ggml::GgmlType, n: usize, 
         GgmlType::Q5K => n * (k / 256) * 176,
         GgmlType::Iq4Xs => n * (k / 256) * 128,
         GgmlType::Iq3Xxs => n * (k / 256) * 96,
+        GgmlType::Iq3S => n * (k / 256) * 108,
+        GgmlType::Iq2S => n * (k / 256) * 80,
         GgmlType::Q6K => (n * 3 * k / 4).max(n * q6_meta_stride(k)).max(scales(k / 16, 1)),
         GgmlType::Q3K => (n * 3 * k / 8).max(n * q6_meta_stride(k)).max(scales(k / 16, 1)),
         GgmlType::Q2K => (n * k / 4).max(n * 20 * (k / 256)).max(scales(k / 16, 2)),
@@ -368,7 +377,9 @@ impl Gpu {
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq4Xs
-            | GgmlType::Iq3Xxs => 256,
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+            | GgmlType::Iq2S => 256,
             _ => return Ok(None),
         };
         anyhow::ensure!(
@@ -394,6 +405,14 @@ impl Gpu {
                 // One buffer, read through two bindings (nibbles and headers).
                 let qb = self.upload_weight("q4k", &ggml::q4k_from_q4_k(b).data);
                 Matrix { fmt: Format::Q4K, n, k, q: qb.clone(), s: Some(qb), s16: None }
+            }
+            GgmlType::Iq3S | GgmlType::Iq2S => {
+                let (fmt, bsz, name) =
+                    if dtype == GgmlType::Iq3S { (Format::Iq3s, 110, "iq3s") } else { (Format::Iq2s, 82, "iq2s") };
+                let (q, d) = ggml::split_d(b, bsz);
+                let qb = self.upload_weight(name, &q);
+                let sb = self.upload_weight("iq-d", &d);
+                Matrix { fmt, n, k, q: qb, s: Some(sb), s16: None }
             }
             GgmlType::Iq3Xxs => {
                 let (q, d) = ggml::iq3x_from_iq3_xxs(b);

@@ -200,6 +200,8 @@ fn ggml_blocks(t: GgmlType, n: usize, k: usize, seed: u64) -> Vec<u8> {
             GgmlType::Q6K => blk[208..210].copy_from_slice(&f16b(0.0005)),
             GgmlType::Iq4Xs => blk[0..2].copy_from_slice(&f16b(0.0002)),
             GgmlType::Iq3Xxs => blk[0..2].copy_from_slice(&f16b(0.0004)),
+            GgmlType::Iq3S => blk[0..2].copy_from_slice(&f16b(0.0004)),
+            GgmlType::Iq2S => blk[0..2].copy_from_slice(&f16b(0.0006)),
             GgmlType::Q3K => blk[108..110].copy_from_slice(&f16b(0.0015)),
             GgmlType::Q2K => {
                 blk[80..82].copy_from_slice(&f16b(0.003));
@@ -227,6 +229,8 @@ fn ggml_matmul_kernels_match_host() {
             GgmlType::Q5K,
             GgmlType::Iq4Xs,
             GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
+            GgmlType::Iq2S,
             GgmlType::Q6K,
             GgmlType::Q8_0,
             GgmlType::Q4_0,

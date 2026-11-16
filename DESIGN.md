@@ -30,7 +30,7 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 - **開発の中心は Qwen3.5-9B の Q4_K_S** (`unsloth/Qwen3.5-9B-GGUF`、imatrix つき、ユーザーの決定。lmstudio の Q4_K_M より
   速く perplexity も低い、HISTORY 8.27)。27B は節目の検証に使う。
 - 読めるファイル: HF のチェックポイント (bf16 の safetensors のディレクトリ) と GGUF (F32、F16、BF16、Q4_0、Q4_1、Q5_0、
-  Q5_1、Q8_0、Q2_K〜Q6_K、IQ4_XS。ほかの IQ 系は読めない)。トークナイザは `tokenizer.json` か GGUF の語彙から作る。
+  Q5_1、Q8_0、Q2_K〜Q6_K、IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S。ほかの IQ 系は読めない)。トークナイザは `tokenizer.json` か GGUF の語彙から作る。
 - GGUF の約束事 (llama.cpp の変換器): `block_count` は MTP 層を含む (`nextn_predict_layers` を引く)、`linear_attn.norm` 以外の
   norm の重みに +1 が足してある (読み込みで引く)、`ssm_a` は `-exp(A_log)` 済み、V ヘッドは tiled 順 (HF は grouped 順)。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
@@ -155,7 +155,8 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 
 ### 4.2 重みの形式
 
-- 行列は既定 (`Quant::Auto`) でファイルの形式のまま GPU 用に並べ替える: Q8_0、Q4_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_XS。bf16 の
+- 行列は既定 (`Quant::Auto`) でファイルの形式のまま GPU 用に並べ替える: Q8_0、Q4_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_XS、
+  IQ3_XXS、IQ3_S、IQ2_S。bf16 の
   行列 (HF のチェックポイント、MTP 層) は Q8 に変換する。f32 の経路 (`Quant::Bf16`) は bf16 のまま。
 - Q5_K は Q4_K のヘッダと nibble に 5 ビット目の面を足した並び (44 u32 / 256 値、`ggml::q5k_from_q5_k`)。
 - IQ4_XS (`Format::Iq4`、`ggml::iq4_from_iq4_xs`): 16 個の非線形の値 (int8) の 4 ビットの番号を Q4_K と同じ要素順で 32 u32 /
@@ -163,6 +164,11 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
   (256 個) をワークグループのメモリに置いて引く (`lut8`)。表は 16 部を交互に並べ、レーン `l` が `l % 16` 番目を読む (1 部だと
   同じ wave のレーンが同じバンクに重なり、9B のデコードが 66.4 ms、16 部で 61.5〜62 ms)。f32 の経路は select で表を引く
   (`iq4lut`)。
+- IQ3_XXS、IQ3_S、IQ2_S (`Format::Iq3x`、`Iq3s`、`Iq2s`、`ggml::split_d`): ブロックの `d` (f16) の後をファイルのまま
+  (24 / 27 / 20 u32 / 256 値) に、`d` は別のバッファに。格子 (ggml の `iq3xxs_grid` 256 個、`iq3s_grid` 512 個、`iq2s_grid`
+  1024 個 × 8 バイト) の 1 項目が 4 値 (IQ2_S は 8 値) のバイトで、整数のカーネルはワークグループのメモリ (IQ3_XXS は 4 部を
+  交互に、ほかは 1 部) から引く。符号はバイトごとに反転して 1 足す (格子の値は 0 にならないので繰り上がらない、`sgn4`)。
+  IQ3_XXS の符号は 7 ビットの番号とその偶奇 (ggml の `ksigns_iq2xs` と同じ)。表は `yaxen_model::iq_tables` (ggml から、MIT)。
 - 出力行列だけ別の形式にできる (`QwenGpu::output_quant`、`yaxen --output-quant q4k`: 読み込み時に Q4_K に量子化し直す)。既定は
   ファイルのまま (HISTORY 8.16: 9B で 4〜8% 速くなるが PPL +0.38%、読み込みが 6 s 遅い)。
 
