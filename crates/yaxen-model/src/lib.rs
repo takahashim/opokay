@@ -4,6 +4,7 @@
 pub mod ggml;
 pub mod gguf;
 pub mod hub;
+pub mod iq_tables;
 pub mod kv;
 pub mod quant;
 pub mod weights;

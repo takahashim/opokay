@@ -8,6 +8,8 @@ use anyhow::{Result, bail};
 use half::f16;
 use rayon::prelude::*;
 
+use crate::iq_tables::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
+
 use crate::quant::{Q2Data, Q3Data, Q4Data, Q4KData, Q6Data, Q8Data};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,6 +28,9 @@ pub enum GgmlType {
     Q5K,
     Q6K,
     Iq4Xs,
+    Iq3Xxs,
+    Iq3S,
+    Iq2S,
 }
 
 impl GgmlType {
@@ -43,6 +48,9 @@ impl GgmlType {
             12 => GgmlType::Q4K,
             13 => GgmlType::Q5K,
             14 => GgmlType::Q6K,
+            18 => GgmlType::Iq3Xxs,
+            21 => GgmlType::Iq3S,
+            22 => GgmlType::Iq2S,
             23 => GgmlType::Iq4Xs,
             30 => GgmlType::Bf16,
             other => bail!("GGML tensor type {other} is not supported"),
@@ -66,6 +74,9 @@ impl GgmlType {
             GgmlType::Q5K => "Q5_K",
             GgmlType::Q6K => "Q6_K",
             GgmlType::Iq4Xs => "IQ4_XS",
+            GgmlType::Iq3Xxs => "IQ3_XXS",
+            GgmlType::Iq3S => "IQ3_S",
+            GgmlType::Iq2S => "IQ2_S",
         }
     }
 
@@ -85,6 +96,9 @@ impl GgmlType {
             GgmlType::Q5K => (256, 176),
             GgmlType::Q6K => (256, 210),
             GgmlType::Iq4Xs => (256, 136),
+            GgmlType::Iq3Xxs => (256, 98),
+            GgmlType::Iq3S => (256, 110),
+            GgmlType::Iq2S => (256, 82),
         }
     }
 
@@ -228,6 +242,61 @@ fn dequant_block(t: GgmlType, b: &[u8], y: &mut [f32]) {
                 y[i] = s * q as f32;
             }
         }
+        GgmlType::Iq3Xxs => {
+            // (as ggml's dequantize_row_iq3_xxs)
+            let d = h(b, 0);
+            let (qs, ss) = (&b[2..66], &b[66..98]);
+            for ib in 0..8 {
+                let aux = u32::from_le_bytes(ss[4 * ib..4 * ib + 4].try_into().unwrap());
+                let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                for l in 0..4 {
+                    let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                    let g1 = IQ3XXS_GRID[qs[8 * ib + 2 * l] as usize].to_le_bytes();
+                    let g2 = IQ3XXS_GRID[qs[8 * ib + 2 * l + 1] as usize].to_le_bytes();
+                    let o = 32 * ib + 8 * l;
+                    for j in 0..4 {
+                        y[o + j] = db * signed(g1[j], j, signs);
+                        y[o + j + 4] = db * signed(g2[j], j + 4, signs);
+                    }
+                }
+            }
+        }
+        GgmlType::Iq3S => {
+            // (as ggml's dequantize_row_iq3_s)
+            let d = h(b, 0);
+            let (qs, qh, sg, sc) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+            for ib in 0..8 {
+                let db = d * (1 + 2 * ((sc[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32) as f32;
+                for l in 0..4 {
+                    let (q0, q1) = (qs[8 * ib + 2 * l] as usize, qs[8 * ib + 2 * l + 1] as usize);
+                    let h = qh[ib] as usize;
+                    let g1 = IQ3S_GRID[q0 | ((h << (8 - 2 * l)) & 256)].to_le_bytes();
+                    let g2 = IQ3S_GRID[q1 | ((h << (7 - 2 * l)) & 256)].to_le_bytes();
+                    let s = sg[4 * ib + l];
+                    let o = 32 * ib + 8 * l;
+                    for j in 0..4 {
+                        y[o + j] = db * signed(g1[j], j, s);
+                        y[o + j + 4] = db * signed(g2[j], j + 4, s);
+                    }
+                }
+            }
+        }
+        GgmlType::Iq2S => {
+            // (as ggml's dequantize_row_iq2_s)
+            let d = h(b, 0);
+            let (qs, sg, qh, sc) = (&b[2..34], &b[34..66], &b[66..74], &b[74..82]);
+            for ib in 0..8 {
+                let db = [d * (0.5 + (sc[ib] & 0xF) as f32) * 0.25, d * (0.5 + (sc[ib] >> 4) as f32) * 0.25];
+                for l in 0..4 {
+                    let g =
+                        IQ2S_GRID[qs[4 * ib + l] as usize | (((qh[ib] as usize) << (8 - 2 * l)) & 0x300)].to_le_bytes();
+                    let s = sg[4 * ib + l];
+                    for j in 0..8 {
+                        y[32 * ib + 8 * l + j] = db[l / 2] * signed(g[j], j, s);
+                    }
+                }
+            }
+        }
         GgmlType::Iq4Xs => {
             // (as ggml's dequantize_row_iq4_xs)
             let d = h(b, 0);
@@ -244,6 +313,11 @@ fn dequant_block(t: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
     }
+}
+
+/// `v`, negated when bit `j` of `signs` is set.
+fn signed(v: u8, j: usize, signs: u8) -> f32 {
+    if signs & KMASK_IQ2XS[j] != 0 { -(v as f32) } else { v as f32 }
 }
 
 /// The 16 values of IQ4_NL and IQ4_XS (ggml's `kvalues_iq4nl`).
