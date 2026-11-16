@@ -76,7 +76,8 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 ### 3.2 系列の状態
 
 - **KV:** full attention 層ごとのアリーナに、128 位置のページ単位 (`KvCache`)。系列のフォークはページを共有し、書くときに写す。
-  f32 (トークンあたり 27B で 128 KB、9B で 64 KB。MTP があれば 1 層分増える)。
+  既定は f32 (トークンあたり 27B で 128 KB、9B で 64 KB。MTP があれば 1 層分増える)。`QwenGpu::kv_f16` (`--kv-f16`) で f16
+  (2 値を u32 に詰める) にでき、メモリが半分、16k のプリフィルが 6〜8% 速く、CPU との差は 5e-4 程度 (HISTORY 8.21)。
 - **DeltaNet:** 状態スロット (conv の窓と再帰行列、27B で 1 スロット約 150 MB、9B で約 50 MB)。`Options::slots` (同時の系列) と
   `Options::snapshots` の合計だけ確保する。
 - **スナップショット:** `Model::snapshot` が状態を写して残し (スロットの複写と KV のフォーク)、`Model::resume(prompt)` が
@@ -151,7 +152,7 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 | `qw_l2norm`、`qw_gates` | q と k の L2 正規化、`exp(g)` と `beta` |
 | `qw_recurrence` | delta rule。(V ヘッド, run) ごとに 1 ワークグループ、128×128 の状態をレジスタに持ち run の行を順に処理。レジスタ配列の添字を定数にするためループは展開 (HISTORY 8.1 の 2)。検証のパスでは行ごとの状態を控える |
 | `qw_gated_norm` | ゲート付き RMSNorm |
-| `qw_qk_prep` | q/k の RMSNorm、部分 RoPE、K と V を KV の slot に書く |
+| `qw_qk_prep` | q/k の RMSNorm、部分 RoPE、K と V を KV の slot に書く (KV を読み書きする 3 つは f16 の KV 用の `_kvh` 版もある) |
 | `qw_attention_g{G}_d256` + `qw_attn_combine` | 16 行以下のパス (デコード、検証): (行, KV ヘッド) ごとに G 個の q ヘッドをまとめ、キーを 256 以上ずつワークグループに分けて (約 256 ワークグループになるまで) 後で合わせる |
 | `qw_attn_tile_d256` | 17 行以上のパス (プリフィル): (最大 32 行のタイル, q ヘッド) ごとに、K を 32 キーずつワークグループのメモリに載せてタイルの全行で使う。部分の内積は同じ行の 8 レーンで subgroup のシャッフルで足し、V は arena から読む。レーンは 8 vec4 おきに受け持つ (連続させると 8 重のバンク衝突、HISTORY 8.19)。subgroup が無ければ前の行のカーネル |
 
@@ -176,7 +177,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 
 - `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
-  `--fixed-drafts`、`--output-quant q4k`。
+  `--fixed-drafts`、`--output-quant q4k`、`--kv-f16`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と
   `chat_template_kwargs.enable_thinking`)。推論は `reasoning_content` で返す。`usage.prompt_tokens_details.cached_tokens` は
@@ -221,7 +222,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 
 **残課題**
 
-- KV の f16 化 (llama.cpp の既定は f16。yaxus では精度を理由に取り消した、yaxus 11.20)。
+- KV の既定を f16 にするか (オプションは済。PPL は変わらず、16k のプリフィルが 6〜8% 速く、メモリが半分。HISTORY 8.21)。
 - 16k のプリフィルの残りの差 (同じ KV ヘッドの q ヘッドをまとめて K の読み出しを減らす)。
 - 並んで生成する系列の投機、プリフィルとデコードを同じパスに混ぜること。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K の MSL (Metal) の読み方。
