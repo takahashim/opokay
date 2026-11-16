@@ -16,7 +16,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 
 ## 現状 (2026-11-16 時点)
 
-- **開発の中心は Qwen3.5-9B の Q4_K_M** (`lmstudio-community/Qwen3.5-9B-GGUF`、ユーザーの決定)。27B は節目の検証用。
+- **開発の中心は Qwen3.5-9B の Q4_K_S** (`unsloth/Qwen3.5-9B-GGUF`、ユーザーの決定、2026-11-17 に lmstudio の Q4_K_M から
+  切り替え。速く perplexity も低い、HISTORY 8.27)。27B は節目の検証用。
 - 9B と 27B が GPU で動き、llama.cpp と greedy の答えが一字一句同じ、perplexity も揃う。デコードは互角、プリフィルは 4k まで
   同等以上で 16k では 1〜2 割遅い。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
 - KV の既定は f16 (ユーザーの決定、`--kv-f32` で f32)。
@@ -60,7 +61,8 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - モデル (HF キャッシュ `~/.cache/huggingface/hub`): Qwen/Qwen3.5-0.8B、Qwen/Qwen3.5-4B (safetensors)、
   Qwen/Qwen3.8-27B (トークナイザと設定だけ、重みなし)、lmstudio-community/Qwen3.8-27B-GGUF の Q4_K_M
   (yaxen の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので yaxen では読めない)、
-  unsloth/Qwen3.5-0.8B-GGUF の BF16、unsloth/Qwen3.5-9B-GGUF の Q4_K_S、IQ4_XS、UD-IQ3_XXS (HISTORY 8.27)、lmstudio-community/Qwen3.5-2B-GGUF と 4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (開発の中心)。
+  unsloth/Qwen3.5-0.8B-GGUF の BF16、unsloth/Qwen3.5-9B-GGUF の Q4_K_S (開発の中心)、IQ4_XS、UD-IQ3_XXS (HISTORY 8.27)、lmstudio-community/Qwen3.5-2B-GGUF と
+  4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (前の開発の中心、llama.cpp との一字一句の比較の記録はこれ)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
 - 9B の MTP 層: `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。
 - HF の参照実装用 Python: `~/.venvs/yaxen-ref/bin/python` (torch 2.15 CPU、transformers 5.23)。

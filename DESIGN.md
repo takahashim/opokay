@@ -27,7 +27,8 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命�
 | 語彙 | 248,320 (0.8B、2B、4B は出力行列と埋め込みを共有、9B は共有しない) | 248,320 (共有しない) |
 | MTP 層 | 1 (HF の safetensors に `mtp.*`) | 1 (GGUF の `blk.64.nextn`) |
 
-- **開発の中心は Qwen3.5-9B の Q4_K_M** (`lmstudio-community/Qwen3.5-9B-GGUF`、ユーザーの決定)。27B は節目の検証に使う。
+- **開発の中心は Qwen3.5-9B の Q4_K_S** (`unsloth/Qwen3.5-9B-GGUF`、imatrix つき、ユーザーの決定。lmstudio の Q4_K_M より
+  速く perplexity も低い、HISTORY 8.27)。27B は節目の検証に使う。
 - 読めるファイル: HF のチェックポイント (bf16 の safetensors のディレクトリ) と GGUF (F32、F16、BF16、Q4_0、Q4_1、Q5_0、
   Q5_1、Q8_0、Q2_K〜Q6_K、IQ4_XS。ほかの IQ 系は読めない)。トークナイザは `tokenizer.json` か GGUF の語彙から作る。
 - GGUF の約束事 (llama.cpp の変換器): `block_count` は MTP 層を含む (`nextn_predict_layers` を引く)、`linear_attn.norm` 以外の
@@ -237,7 +238,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 - PLaMo の経路は持たない (当面は無視する)。
 - 投機的デコードでは seed の再現性は要らない。
 - 用途は汎用チャット、サーバは OpenAI 互換。
-- 開発の中心は Qwen3.5-9B の Q4_K_M。
+- 開発の中心は Qwen3.5-9B の Q4_K_S (unsloth、2026-11-17 に Q4_K_M から切り替え)。
 - プリフィルの GEMM の既定は int8。
 - KV の既定は f16 (llama.cpp と同じ)。
 - 語彙を削る案は後回し (中国語の語彙を落としても約 1%、日本語と英語以外を全部落として約 4% と見積もり、HISTORY 8.14)。
