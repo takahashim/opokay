@@ -94,11 +94,13 @@ impl Drop for Tensor {
     }
 }
 
-/// Paged KV storage of one model: slot `s` of a layer holds `kv_dim` floats at `s * kv_dim`.
+/// Paged KV storage of one model: slot `s` of a layer holds `kv_dim` values at `s * kv_dim`,
+/// as f32 or (`f16`) as f16 pairs packed in u32.
 pub struct Kv {
     k: Vec<Buf>,
     v: Vec<Buf>,
     kv_dim: usize,
+    f16: bool,
     /// One page of scratch: wgpu (native too, not only WebGPU) rejects a copy within one
     /// buffer, so pages move through it. (Metal could copy directly; one path is simpler.)
     scratch: Buf,
@@ -377,9 +379,9 @@ impl GpuBackend {
     pub fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
         self.load(|g| g.load_checked("loading the embedding table", |g| g.load_embedding(t)))
     }
-    /// The KV arena: `layers` layers of `pages` pages, `kv_dim` floats per slot.
-    pub fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize) -> Result<Kv> {
-        self.g().checked("allocating the KV cache", |g| g.new_kv(layers, kv_dim, pages))
+    /// The KV arena: `layers` layers of `pages` pages, `kv_dim` values per slot, in f32 or f16.
+    pub fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize, f16: bool) -> Result<Kv> {
+        self.g().checked("allocating the KV cache", |g| g.new_kv(layers, kv_dim, pages, f16))
     }
     /// Copies page `src` of every layer to page `dst` (copy on write of a shared page).
     pub fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {

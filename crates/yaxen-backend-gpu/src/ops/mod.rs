@@ -26,17 +26,19 @@ impl Gpu {
         format!("{}: {}", self.caps.api, self.caps.name)
     }
 
-    pub(crate) fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize) -> Result<Kv> {
-        let size = (pages * PAGE * kv_dim * 4) as u64;
+    pub(crate) fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize, f16: bool) -> Result<Kv> {
+        anyhow::ensure!(!f16 || kv_dim.is_multiple_of(2), "an f16 KV needs an even kv_dim");
+        let elem = if f16 { 2 } else { 4 };
+        let size = (pages * PAGE * kv_dim * elem) as u64;
         anyhow::ensure!(size <= self.rec.dev.max_binding(), "KV arena too large per layer");
         let k = (0..layers).map(|_| self.rec.dev.storage("k", size)).collect();
         let v = (0..layers).map(|_| self.rec.dev.storage("v", size)).collect();
-        let scratch = self.rec.dev.storage("kv-page-scratch", (PAGE * kv_dim * 4) as u64);
-        Ok(Kv { k, v, kv_dim, scratch })
+        let scratch = self.rec.dev.storage("kv-page-scratch", (PAGE * kv_dim * elem) as u64);
+        Ok(Kv { k, v, kv_dim, f16, scratch })
     }
 
     pub(crate) fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {
-        let bytes = (PAGE * kv.kv_dim * 4) as u64;
+        let bytes = (PAGE * kv.kv_dim * if kv.f16 { 2 } else { 4 }) as u64;
         for b in kv.k.iter().chain(&kv.v) {
             self.rec.dev.copy(b, src as u64 * bytes, &kv.scratch, 0, bytes);
             self.rec.dev.copy(&kv.scratch, 0, b, dst as u64 * bytes, bytes);

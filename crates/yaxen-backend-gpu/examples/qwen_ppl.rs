@@ -2,7 +2,7 @@
 //! it: the tokens in chunks of `--ctx` (default 512), each chunk from an empty state, and the
 //! second half of every chunk scored (`ctx / 2 - 1` predictions per chunk).
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND] [--output q4|q8]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND] [--output q4|q8] [--kv-f16]`
 
 use std::time::Instant;
 
@@ -21,6 +21,7 @@ fn main() -> Result<()> {
             "--ctx" => ctx = args.next().context("--ctx N")?.parse()?,
             "--chunks" => max_chunks = args.next().context("--chunks N")?.parse()?,
             "--f32" => f32_path = true,
+            "--kv-f16" => {}
             "--output" => output = Some(args.next().context("--output q4|q8")?.parse::<Quant>()?),
             "--gemm" => gemm = Some(args.next().context("--gemm KIND")?.parse::<GemmKind>()?),
             _ => anyhow::bail!("unknown option {a}"),
@@ -41,6 +42,7 @@ fn main() -> Result<()> {
     }
     let mut backend = QwenGpu::new(gpu, quant);
     backend.output_quant = output;
+    backend.kv_f16 = std::env::args().any(|a| a == "--kv-f16");
     let mut model = Model::load(&model_path, backend, Options { kv_tokens: ctx, slots: 1, snapshots: 0 })?;
     model.backend.gpu.precompile();
     let vocab = model.cfg.vocab_size;

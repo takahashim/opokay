@@ -263,8 +263,8 @@ pub fn recurrence() -> String {
 /// Per-head RMSNorm (`1 + w`) and half-split RoPE on the leading `2 * half` dimensions, for
 /// the q heads (from rows `[q, gate]` per head) and the k heads; writes q to `qo` and the
 /// row's K and V to its KV slot. One workgroup per (head, row), `head_dim <= 256`. The RoPE
-/// table is `[cos | sin][max_pos][half]`.
-pub const QK_PREP: &str = r#"
+/// table is `[cos | sin][max_pos][half]`. See [`qk_prep`] for the KV in f16.
+const QK_PREP: &str = r#"
 struct P { nh: u32, nkv: u32, hd: u32, eps: f32, half: u32, max_pos: u32, _a: u32, _b: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> qo: array<f32>;
@@ -279,6 +279,7 @@ var<immediate> p: P;
 @group(0) @binding(9) var<storage, read> rmeta: array<vec4<u32>>;
 var<workgroup> red: array<f32, 256>;
 var<workgroup> row: array<f32, 256>;
+KV_SHARED
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -323,13 +324,42 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         if (is_q) {
             qo[(r * p.nh + hh) * p.hd + i] = out;
         } else {
-            let at = m.y * kvd + kh * p.hd + i;
-            kc[at] = out;
-            vc[at] = va[src + i];
+            KV_WRITE
         }
     }
+    KV_PACK
 }
 "#;
+
+/// [`QK_PREP`] with the KV arena in f32, or with `f16` in pairs of f16 per u32 (each lane writes
+/// one pair, from workgroup memory: two lanes writing halves of a u32 would race).
+pub fn qk_prep(f16: bool) -> String {
+    if !f16 {
+        return QK_PREP
+            .replace("KV_SHARED", "")
+            .replace(
+                "KV_WRITE",
+                "let at = m.y * kvd + kh * p.hd + i;\n            kc[at] = out;\n            vc[at] = va[src + i];",
+            )
+            .replace("KV_PACK", "");
+    }
+    QK_PREP
+        .replace("var<storage, read_write> kc: array<f32>;", "var<storage, read_write> kc: array<u32>;")
+        .replace("var<storage, read_write> vc: array<f32>;", "var<storage, read_write> vc: array<u32>;")
+        .replace("KV_SHARED", "var<workgroup> kout: array<f32, 256>;\nvar<workgroup> vout: array<f32, 256>;")
+        .replace("KV_WRITE", "kout[i] = out;\n            vout[i] = va[src + i];")
+        .replace(
+            "KV_PACK",
+            "workgroupBarrier();
+    if (!is_q) {
+        let base = (m.y * kvd + kh * p.hd) / 2u;
+        for (var i = li; i < p.hd / 2u; i += 256u) {
+            kc[base + i] = pack2x16float(vec2<f32>(kout[2u * i], kout[2u * i + 1u]));
+            vc[base + i] = pack2x16float(vec2<f32>(vout[2u * i], vout[2u * i + 1u]));
+        }
+    }",
+        )
+}
 
 /// Causal GQA attention of each (KV head, row) for the `G` query heads that share the KV
 /// head, over the row's sequence in the paged arena, `KC` keys per step with an online
@@ -392,10 +422,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         if (c0 + key < k1) {
             let at = slots[key] * kvd + koff + sl * SL;
             DOT_DECL
-            for (var i = 0u; i < SL; i++) {
-                let kv = kc[at + i];
-                DOT_ACC
-            }
+            KLOOP
             DOT_STORE
         }
         workgroupBarrier();
@@ -431,7 +458,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             ACC_SCALE
             let cnt = min(KC, k1 - c0);
             for (var k = 0u; k < cnt; k++) {
-                let vv = vc[slots[k] * kvd + koff + li];
+                let vi = slots[k] * kvd + koff + li;
+                let vv = VREAD;
                 ACC_ADD
             }
         }
@@ -515,7 +543,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         // (lane li loads the vec4 sub, sub + 8, .. of key li / 8)
         if (c0 + row < len) {
             let at = slots[row] * kvd4 + koff4;
-            for (var e = 0u; e < 8u; e++) { ks[row * 64u + e * 8u + sub] = kc[at + e * 8u]; }
+            for (var e = 0u; e < 8u; e++) { ks[row * 64u + e * 8u + sub] = kv4(kc[at + e * 8u]); }
         }
         workgroupBarrier();
         SCORES
@@ -536,9 +564,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 "#;
 
 /// [`ATTN_TILE`] for head size `hd` (256), the loops over a lane's 8 vec4 and over the 32
-/// keys of a step written out (scores and accumulators stay in registers).
-pub fn attn_tile(hd: usize) -> String {
+/// keys of a step written out (scores and accumulators stay in registers), with the KV arena
+/// in f32 or f16 pairs (a vec4 of values as a `vec2<u32>`).
+pub fn attn_tile(hd: usize, f16: bool) -> String {
     assert_eq!(hd, 256, "the tiled attention is written for head_dim 256");
+    let (decl, kv4) = if f16 {
+        (
+            "array<vec2<u32>>",
+            "fn kv4(u: vec2<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(u.x), unpack2x16float(u.y)); }",
+        )
+    } else {
+        ("array<vec4<f32>>", "fn kv4(u: vec4<f32>) -> vec4<f32> { return u; }")
+    };
     let ind = |n: usize| " ".repeat(n);
     let join = |v: Vec<String>, n: usize| v.join(&format!("\n{}", ind(n)));
     let mut scores = Vec::new();
@@ -560,7 +597,7 @@ pub fn attn_tile(hd: usize) -> String {
         pv.push("    l += pk;".to_string());
         pv.push(format!("    let vb = slots[{k}u] * kvd4 + koff4;"));
         for i in 0..8 {
-            pv.push(format!("    a{i} += pk * vc[vb + {}u];", i * 8));
+            pv.push(format!("    a{i} += pk * kv4(vc[vb + {}u]);", i * 8));
         }
         pv.push("}".to_string());
     }
@@ -573,6 +610,8 @@ pub fn attn_tile(hd: usize) -> String {
         })
         .collect();
     ATTN_TILE
+        .replace("var<storage, read> kc: array<vec4<f32>>;", &format!("var<storage, read> kc: {decl};\n{kv4}"))
+        .replace("var<storage, read> vc: array<vec4<f32>>;", &format!("var<storage, read> vc: {decl};"))
         .replace(
             "QLOAD",
             &join((0..8).map(|i| format!("let q{i} = select(vec4<f32>(0.0), q[qb + {}u], live);", i * 8)).collect(), 4),
@@ -619,11 +658,32 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 "#;
 
 /// [`ATTENTION`] for `g` query heads per KV head and head size `hd` (a multiple of 8, at
-/// most 256), the loops over the heads written out.
-pub fn attention(g: usize, hd: usize) -> String {
+/// most 256), the loops over the heads written out, with the KV arena in f32 or f16 pairs.
+pub fn attention(g: usize, hd: usize, f16: bool) -> String {
     assert!(hd <= 256 && hd.is_multiple_of(8));
+    let (decl, vread) =
+        if f16 { ("array<u32>", "unpack2x16float(vc[vi / 2u])[vi & 1u]") } else { ("array<f32>", "vc[vi]") };
     let each = |f: &dyn Fn(usize) -> String, sep: &str| (0..g).map(f).collect::<Vec<_>>().join(sep);
+    // The dot products over a lane's SL dimensions of its key; in f16 a u32 at a time (`at` is
+    // even: the slot, the head and `sl * SL` all are).
+    let kloop = if f16 {
+        format!(
+            "for (var i = 0u; i < SL; i += 2u) {{\n                let kp = unpack2x16float(kc[(at + i) / 2u]);\n                {}\n            }}",
+            each(
+                &|h| format!("d{h} += qs[{h}u * HD + sl * SL + i] * kp.x + qs[{h}u * HD + sl * SL + i + 1u] * kp.y;"),
+                "\n                "
+            )
+        )
+    } else {
+        format!(
+            "for (var i = 0u; i < SL; i++) {{\n                let kv = kc[at + i];\n                {}\n            }}",
+            each(&|h| format!("d{h} += qs[{h}u * HD + sl * SL + i] * kv;"), "\n                ")
+        )
+    };
     ATTENTION
+        .replace("var<storage, read> kc: array<f32>;", &format!("var<storage, read> kc: {decl};"))
+        .replace("var<storage, read> vc: array<f32>;", &format!("var<storage, read> vc: {decl};"))
+        .replace("VREAD", vread)
         .replace("{GHD}", &(g * hd).to_string())
         .replace("{G256}", &(g * 256).to_string())
         .replace("{GKC}", &(g * 32).to_string())
@@ -632,7 +692,7 @@ pub fn attention(g: usize, hd: usize) -> String {
         .replace("{SL}", &(hd / 8).to_string())
         .replace("ACC_DECL", &each(&|h| format!("var acc{h} = 0.0;"), "\n    "))
         .replace("DOT_DECL", &each(&|h| format!("var d{h} = 0.0;"), "\n            "))
-        .replace("DOT_ACC", &each(&|h| format!("d{h} += qs[{h}u * HD + sl * SL + i] * kv;"), "\n                "))
+        .replace("KLOOP", &kloop)
         .replace("DOT_STORE", &each(&|h| format!("part[li * G + {h}u] = d{h};"), "\n            "))
         .replace("ACC_SCALE", &each(&|h| format!("acc{h} = acc{h} * corr[{h}u];"), "\n            "))
         .replace("ACC_ADD", &each(&|h| format!("acc{h} += pw[{h}u * KC + k] * vv;"), "\n                "))

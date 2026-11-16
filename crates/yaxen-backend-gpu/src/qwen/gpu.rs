@@ -22,6 +22,9 @@ pub struct QwenGpu {
     /// How the output matrix is stored, if not as `quant` says (it is read at every step, and
     /// by every MTP draft: a lighter format makes both faster).
     pub output_quant: Option<Quant>,
+    /// Keep the KV cache in f16 (half the memory and the reads of long contexts; set before
+    /// loading).
+    pub kv_f16: bool,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
     runs: usize,
     /// Rows of the pass whose state is kept (`Pass::ckpt`).
@@ -49,7 +52,7 @@ pub struct QwenStore {
 
 impl QwenGpu {
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
-        QwenGpu { gpu, quant, output_quant: None, runs: 0, ckrows: 0 }
+        QwenGpu { gpu, quant, output_quant: None, kv_f16: false, runs: 0, ckrows: 0 }
     }
 }
 
@@ -125,7 +128,7 @@ impl QwenOps for QwenGpu {
         ensure!(cfg.lin_k_dim == 128 && cfg.lin_v_dim == 128, "the recurrence is written for 128x128 states");
         let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
-        let kv = self.gpu.new_kv(full, cfg.num_kv_heads * cfg.head_dim, kv_pages)?;
+        let kv = self.gpu.new_kv(full, cfg.num_kv_heads * cfg.head_dim, kv_pages, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
         let conv_bytes = (slots * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4) as u64;
         let rec_bytes = (slots * cfg.lin_v_heads * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
@@ -316,7 +319,7 @@ impl QwenOps for QwenGpu {
         let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
         let qo = g.tensor(t, nh * hd);
         g.dispatch(
-            KernelId::QwQkPrep,
+            KernelId::QwQkPrep { f16: store.kv.f16 },
             &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.buf(), vector(q_norm), vector(k_norm), &store.rope, &rows],
             &[
                 nh as u32,
@@ -334,7 +337,7 @@ impl QwenOps for QwenGpu {
         if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && g.caps.max_workgroup_storage >= ATTN_TILE_BYTES {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             g.dispatch(
-                KernelId::QwAttnTile { hd },
+                KernelId::QwAttnTile { hd, f16: store.kv.f16 },
                 &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles],
                 &[nh as u32, nkv as u32, first_key as u32, scale.to_bits()],
                 (n_tiles, nh as u32),
@@ -355,7 +358,7 @@ impl QwenOps for QwenGpu {
             (g.tensor(1, 1), g.tensor(1, 1))
         };
         g.dispatch(
-            KernelId::QwAttention { g: nh / nkv, hd },
+            KernelId::QwAttention { g: nh / nkv, hd, f16: store.kv.f16 },
             &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf()],
             &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32, first_key as u32],
             ((nkv * nsplit) as u32, t as u32),

@@ -1,7 +1,7 @@
 //! Times a qwen35 prefill and decode on the GPU, and prints the greedy continuation of a
 //! short prompt so that the output can be eyeballed.
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4] [--kv-f16]`
 //!
 //! By default the matrices keep a GGUF file's format (a checkpoint's bf16 becomes Q8) and
 //! the device's tuned kernels run; `--f32` keeps bf16 and runs the f32 GEMM and GEMV, as
@@ -40,6 +40,7 @@ fn main() {
     let t = Instant::now();
     let mut backend = QwenGpu::new(gpu, quant);
     backend.output_quant = output;
+    backend.kv_f16 = std::env::args().any(|a| a == "--kv-f16");
     let mut model =
         Model::load(&path, backend, Options { kv_tokens: n.max(1024) + 64, slots: 1, snapshots: 0 }).unwrap();
     model.backend.gpu.precompile();

@@ -30,6 +30,11 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
+/// `YAXEN_KV_F16=1`: the GPU keeps its KV cache in f16 (compared loosely, as lossy).
+fn kv_f16() -> bool {
+    std::env::var("YAXEN_KV_F16").is_ok_and(|v| v == "1")
+}
+
 fn tuned() -> bool {
     std::env::var("YAXEN_GPU_TUNED").is_ok_and(|v| v == "1")
 }
@@ -48,10 +53,12 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
         if gguf { Quant::Auto } else { Quant::Bf16 }
     };
     let opts = Options { kv_tokens: 2048, slots: 2, snapshots: 2 };
-    let g = Model::load(&path, QwenGpu::new(gpu, quant), opts).unwrap();
+    let mut backend = QwenGpu::new(gpu, quant);
+    backend.kv_f16 = kv_f16();
+    let g = Model::load(&path, backend, opts).unwrap();
     let c = Model::load(&path, Cpu::new(), opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
-    Some((g, c, gguf || tuned()))
+    Some((g, c, gguf || tuned() || kv_f16()))
 }
 
 fn prompt(n: usize) -> Vec<u32> {

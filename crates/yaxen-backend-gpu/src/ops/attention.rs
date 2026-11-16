@@ -29,6 +29,7 @@ impl Gpu {
     ) -> Tensor {
         let t = q.rows;
         assert_eq!(t, self.pass.rows, "attention rows differ from the pass");
+        assert!(!kv.f16, "the per-row attention reads an f32 KV");
         assert_eq!(
             (q.cols, kv.kv_dim),
             (hq * HEAD_DIM, hkv * HEAD_DIM),

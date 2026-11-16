@@ -112,15 +112,19 @@ pub(crate) enum KernelId {
     QwGatedNorm,
     /// qwen35: q/k norm, RoPE and the KV write; the gated attention for `g` query heads per
     /// KV head and head size `hd`.
-    QwQkPrep,
+    QwQkPrep {
+        f16: bool,
+    },
     QwAttention {
         g: usize,
         hd: usize,
+        f16: bool,
     },
     QwAttnCombine,
     /// qwen35: the tiled attention of prefill passes, for head size `hd`.
     QwAttnTile {
         hd: usize,
+        f16: bool,
     },
 }
 
@@ -128,6 +132,7 @@ impl KernelId {
     /// Its name, for the compile log, the profile and the device's labels.
     pub(crate) fn name(self) -> String {
         use KernelId::*;
+        let kv = |f16: bool| if f16 { "_kvh" } else { "" };
         let gl = |glu: bool| if glu { "g" } else { "" };
         match self {
             Gemv1(f) => format!("gemv1_{}", f.suffix()),
@@ -169,10 +174,10 @@ impl KernelId {
             QwGates => "qw_gates".into(),
             QwRecurrence => "qw_recurrence".into(),
             QwGatedNorm => "qw_gated_norm".into(),
-            QwQkPrep => "qw_qk_prep".into(),
-            QwAttention { g, hd } => format!("qw_attention_g{g}_d{hd}"),
+            QwQkPrep { f16 } => format!("qw_qk_prep{}", kv(f16)),
+            QwAttention { g, hd, f16 } => format!("qw_attention_g{g}_d{hd}{}", kv(f16)),
             QwAttnCombine => "qw_attn_combine".into(),
-            QwAttnTile { hd } => format!("qw_attn_tile_d{hd}"),
+            QwAttnTile { hd, f16 } => format!("qw_attn_tile_d{hd}{}", kv(f16)),
         }
     }
 
@@ -200,7 +205,7 @@ impl KernelId {
             QwL2Norm => &[false, true],
             QwGates | QwGatedNorm => &[false, true, true, true],
             QwRecurrence => &[false, false, true, true, true, true, false],
-            QwQkPrep => &[false, false, false, true, true, true, true, true, true, true],
+            QwQkPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
             QwAttention { .. } => &[false, true, true, true, true, true, true, false, false],
             QwAttnCombine => &[false, true, true, true],
             QwAttnTile { .. } => &[false, true, true, true, true, true, true, true],
@@ -274,10 +279,10 @@ impl KernelId {
             QwGates => crate::qwen::shaders::GATES.into(),
             QwRecurrence => crate::qwen::shaders::recurrence(),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
-            QwQkPrep => crate::qwen::shaders::QK_PREP.into(),
-            QwAttention { g, hd } => crate::qwen::shaders::attention(g, hd),
+            QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
+            QwAttention { g, hd, f16 } => crate::qwen::shaders::attention(g, hd, f16),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
-            QwAttnTile { hd } => crate::qwen::shaders::attn_tile(hd),
+            QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -362,11 +367,14 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
     }
     out.extend([Swiglu, Add]);
-    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwQkPrep, QwAttnCombine]);
+    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwAttnCombine]);
     // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
-    out.extend([4, 6].map(|g| QwAttention { g, hd: 256 }));
-    if caps.subgroups && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_TILE_BYTES {
-        out.push(QwAttnTile { hd: 256 });
+    for f16 in [false, true] {
+        out.push(QwQkPrep { f16 });
+        out.extend([4, 6].map(|g| QwAttention { g, hd: 256, f16 }));
+        if caps.subgroups && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_TILE_BYTES {
+            out.push(QwAttnTile { hd: 256, f16 });
+        }
     }
     out
 }
@@ -746,8 +754,11 @@ mod tests {
     #[test]
     fn qwen_kernels_parse_and_validate() {
         let srcs = [
-            crate::qwen::shaders::attn_tile(256),
-            crate::qwen::shaders::attention(6, 256),
+            crate::qwen::shaders::attn_tile(256, false),
+            crate::qwen::shaders::attn_tile(256, true),
+            crate::qwen::shaders::attention(6, 256, false),
+            crate::qwen::shaders::attention(6, 256, true),
+            crate::qwen::shaders::qk_prep(true),
             crate::qwen::shaders::recurrence(),
         ];
         for src in &srcs {
