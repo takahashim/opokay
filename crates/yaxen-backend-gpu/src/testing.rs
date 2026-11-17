@@ -17,6 +17,53 @@ impl Gpu {
 }
 
 impl GpuBackend {
+    /// Test hook: the GPU time of `reps` dispatches of the WGSL `src` (bindings: zeroed
+    /// buffers of `sizes` bytes, read-only as `read_only` says), in seconds per dispatch.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn debug_time_wgsl(
+        &mut self,
+        src: &str,
+        read_only: &[bool],
+        sizes: &[u64],
+        imm: &[u32],
+        groups: (u32, u32),
+        reps: usize,
+    ) -> f64 {
+        let mut g = self.g();
+        let settings = g.kernels.settings();
+        let mut k = g.rec.dev.compiler(settings).compile("debug", src, read_only);
+        // (a number of its own: bind groups are cached by it)
+        k.id = usize::MAX / 2;
+        let bufs: Vec<crate::Buf> = sizes.iter().map(|&n| g.rec.dev.storage("debug", n)).collect();
+        let refs: Vec<&crate::Buf> = bufs.iter().collect();
+        let mut im = [0u32; 8];
+        im[..imm.len()].copy_from_slice(imm);
+        g.rec.dev.dispatch(&k, &refs, &im, groups, None);
+        g.rec.dev.read(refs[0], 0, 4);
+        let t = web_time::Instant::now();
+        for _ in 0..reps {
+            g.rec.dev.dispatch(&k, &refs, &im, groups, None);
+        }
+        g.rec.dev.read(refs[0], 0, 4);
+        t.elapsed().as_secs_f64() / reps as f64
+    }
+
+    /// Test hook: one dispatch of the WGSL `src` on buffers holding `data` (read-only as
+    /// `read_only` says); returns buffer 0 afterwards.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn debug_run_wgsl(&mut self, src: &str, read_only: &[bool], data: &[Vec<u8>], groups: (u32, u32)) -> Vec<u8> {
+        let mut g = self.g();
+        let settings = g.kernels.settings();
+        let mut k = g.rec.dev.compiler(settings).compile("debug", src, read_only);
+        k.id = usize::MAX / 2 + 1;
+        let bufs: Vec<crate::Buf> = data.iter().map(|d| g.rec.dev.upload("debug", d)).collect();
+        let refs: Vec<&crate::Buf> = bufs.iter().collect();
+        g.rec.dev.dispatch(&k, &refs, &[0; 8], groups, None);
+        g.rec.dev.read(refs[0], 0, data[0].len() as u64)
+    }
+
     /// For tests: the attention of passes with more than 16 rows uses the tiled kernel,
     /// splitting keys until about `target_wgs` workgroups run (default 384), or the
     /// per-row kernel when `target_wgs` is 0.

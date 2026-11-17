@@ -5,13 +5,20 @@ use anyhow::{Result, ensure};
 use yaxen_model::{PAGE, Quant, TensorRef};
 use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder};
 
-use super::shaders::ATTN_TILE_BYTES;
+use super::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES};
 use crate::kernels::KernelId;
 use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
 
 /// Passes of more rows than this take the tiled attention (`shaders::attn_tile`); fewer
 /// (decode, verification) the per-row one, with its keys split over workgroups.
 const TILE_MIN_ROWS: usize = 16;
+
+/// Whether the prefill attention runs on cooperative matrices (`shaders::attn_coop`).
+fn attn_coop(caps: &crate::DeviceCaps) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("YAXEN_ATTN_COOP").is_ok_and(|v| v == "0"));
+    caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES && !off
+}
 
 /// A GPU context running qwen35 models, with the format its matrices are kept in.
 pub struct QwenGpu {
@@ -342,7 +349,28 @@ impl QwenOps for QwenGpu {
         );
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
-        // Prefill passes: tiles of rows share the keys' loads.
+        // Prefill passes: tiles of rows share the keys' loads, on cooperative matrices where
+        // there are 16x16 ones and the KV is f16 (`YAXEN_ATTN_COOP=0`: the f32 tile kernel).
+        if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && store.kv.f16 && attn_coop(&g.caps) {
+            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
+            // (the queries in f16, 32 rows per tile; the heads of a tile are dispatched side by
+            // side: those of a KV head read the same keys at about the same time)
+            let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
+            let runs = g.meta_buf(MetaBuf::QwRuns);
+            g.dispatch(
+                KernelId::QwVTail,
+                &[&vc, &rows, &runs, &pages],
+                &[(nkv * hd / 2) as u32, first_key as u32],
+                (self.runs as u32, 1),
+            );
+            g.dispatch(
+                KernelId::QwAttnCoop,
+                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles, qh.buf()],
+                &[nh as u32, nkv as u32, first_key as u32, scale.to_bits()],
+                (nh as u32, n_tiles),
+            );
+            return o;
+        }
         if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && g.caps.max_workgroup_storage >= ATTN_TILE_BYTES {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             g.dispatch(

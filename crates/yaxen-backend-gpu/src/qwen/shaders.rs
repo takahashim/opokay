@@ -712,3 +712,273 @@ pub fn attention(g: usize, hd: usize, f16: bool) -> String {
             ),
         )
 }
+
+/// Workgroup memory of [`attn_coop`]: the scores (f32) of the tile's 32 rows and 32 keys, one
+/// plane per subgroup (up to 4; also the output tiles at the end), their probabilities (f16),
+/// and per row its sum and position.
+pub const ATTN_COOP_BYTES: u32 = 4 * 32 * 32 * 4 + 32 * 32 * 2 + 2 * 32 * 4 + 4;
+
+/// The prefill attention of [`ATTN_TILE`] (a tile of up to 32 rows of one sequence, one query
+/// head, f16 KV of head size 256) on 16x16x16 cooperative matrices (f16 operands, f32
+/// accumulators): `S = Q Kᵀ` and `O += P V` over blocks of 32 keys (HISTORY 8.33).
+///
+/// - Q goes to `qh` in f16 (binding 8, 32 rows per tile) and is loaded from there as
+///   matrices; K and V are loaded as matrices straight from the arena (16 keys of a block are
+///   16 consecutive slots of one page: blocks start at multiples of 32, a page holds 128).
+///   S and P go through workgroup memory.
+/// - The accumulators of `O` stay in the subgroups' registers, which cannot be rescaled row by
+///   row as an online softmax would: a first pass over the keys finds each row's maximum score
+///   (`S` alone), and the second takes `P = exp(S - max)` against it, so nothing is rescaled
+///   (`S` is computed twice).
+/// - The loads of the operands, not the products, bound it (a wave64 operand is 32 bytes a
+///   lane): each matrix loaded serves two products. The 4 tiles of `S` (2 strips of 16 rows
+///   x 2 halves of the keys) are computed by every subgroup over its share of the dimensions
+///   (`16 / nsub` chunks of 16, `num_subgroups`: 2 of 64 lanes or 4 of 32 in 128 lanes) into
+///   a plane of its own, which the softmax sums; the tiles of `O` go by chunks of 16
+///   dimensions, `sg + nsub i` to subgroup `sg`, for both strips.
+///
+/// Rows past the tile's are zero and not stored; keys before `first` (the MTP head's
+/// position 0), past the row's position or past the tile's last row are masked (the arena's
+/// values there are read, finite, and weighted 0).
+pub fn attn_coop() -> String {
+    let mut s = String::from(
+        r#"enable f16;
+enable wgpu_cooperative_matrix;
+struct P { nh: u32, nkv: u32, first: u32, scale: f32 }
+var<immediate> p: P;
+const HD: u32 = 256u;
+const QS: u32 = 264u;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> kc: array<f16>;
+@group(0) @binding(3) var<storage, read> vc: array<f16>;
+@group(0) @binding(4) var<storage, read> qa: array<f32>;
+@group(0) @binding(5) var<storage, read> rmeta: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read> pages: array<u32>;
+@group(0) @binding(7) var<storage, read> tiles: array<vec4<u32>>;
+@group(0) @binding(8) var<storage, read_write> qh: array<f16>;
+var<workgroup> sb: array<f32, 4096>;  // [subgroup's share of the dimensions][32 rows][32 keys]
+var<workgroup> pb: array<f16, 1024>;  // [32 rows][32 keys]
+var<workgroup> lrow: array<f32, 32>;
+var<workgroup> rpos: array<u32, 32>;
+var<workgroup> nsub_s: u32;
+
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32,
+        @builtin(subgroup_id) sg: u32, @builtin(num_subgroups) ns: u32,
+        @builtin(subgroup_invocation_id) sl: u32, @builtin(subgroup_size) ssz: u32) {
+    if (li == 0u) { nsub_s = ns; }
+    let nsub = workgroupUniformLoad(&nsub_s);
+    let tile = tiles[wg.y];
+    let h = wg.x;
+    let n = tile.y;
+    let kvh = h / (p.nh / p.nkv);
+    let kvd = p.nkv * HD;
+    let koff = kvh * HD;
+    let pt = rmeta[tile.x].z;
+    let len = rmeta[tile.x + n - 1u].x + 1u;
+    let start = (p.first / 32u) * 32u;
+    // (the tile's queries in f16 in its own 32 rows of `qh`, rows past the tile's zero)
+    let qb = (wg.y * 32u * p.nh + h) * HD;
+    let qstride = p.nh * HD;
+    for (var i = li; i < 8192u; i += 128u) {
+        let r = i / HD;
+        var v = 0.0;
+        if (r < n) { v = q[((tile.x + r) * p.nh + h) * HD + i % HD]; }
+        qh[qb + r * qstride + i % HD] = f16(v);
+    }
+    if (li < 32u) { rpos[li] = select(0u, rmeta[tile.x + li].x, li < n); }
+    storageBarrier();
+    // (lanes 4 r .. 4 r + 4 take row r of the scores, 8 keys each)
+    let row = li / 4u;
+    let part = li % 4u;
+    var m = -3.0e38;
+    var l = 0.0;
+    workgroupBarrier();
+"#,
+    );
+    // The scores of the block's keys into `sb`: tile `u` (strip u / 2, keys 16 (u % 2)) to
+    // subgroup u % nsub.
+    // The scores of the block: subgroup `sg` takes the dimensions `16 (sg dn ..)` (`dn = 16 /
+    // nsub` chunks of 16) for all 4 tiles (2 strips x 2 halves of the keys), each matrix of Q
+    // serving both halves and each of K both strips, into its own plane of `sb`.
+    let mut scores = String::from(
+        r#"
+        let dn = 16u / nsub;
+        let ja = c0;
+        let jb = c0 + 16u;
+        let kba = (pages[pt + ja / 128u] * 128u + ja % 128u) * kvd + koff;
+        let kbb = (pages[pt + jb / 128u] * 128u + jb % 128u) * kvd + koff;
+        var s00 = coop_mat16x16<f32, C>();
+        var s01 = coop_mat16x16<f32, C>();
+        var s10 = coop_mat16x16<f32, C>();
+        var s11 = coop_mat16x16<f32, C>();
+        for (var dd = 0u; dd < dn; dd++) {
+            let d = (sg * dn + dd) * 16u;
+            let q0i = qb + d;
+            let q1i = qb + 16u * qstride + d;
+            let kai = kba + d;
+            let kbi = kbb + d;
+            let a0 = coopLoadT<coop_mat16x16<f16, A>>(&qh[q0i], qstride);
+            let a1 = coopLoadT<coop_mat16x16<f16, A>>(&qh[q1i], qstride);
+            let b0 = coopLoad<coop_mat16x16<f16, B>>(&kc[kai], kvd);
+            let b1 = coopLoad<coop_mat16x16<f16, B>>(&kc[kbi], kvd);
+            s00 = coopMultiplyAdd(a0, b0, s00);
+            s01 = coopMultiplyAdd(a0, b1, s01);
+            s10 = coopMultiplyAdd(a1, b0, s10);
+            s11 = coopMultiplyAdd(a1, b1, s11);
+        }
+        let pl = sg * 1024u;"#,
+    );
+    for (name, off) in [("s00", 0), ("s01", 16), ("s10", 512), ("s11", 528)] {
+        scores.push_str(&format!(
+            r#"
+        {{
+            let si = pl + {off}u;
+            let cc = {name};
+            coopStoreT(cc, &sb[si], 32u);
+        }}"#
+        ));
+    }
+    scores.push_str("\n        workgroupBarrier();");
+    // Whether key `c0 + k` counts for `row`, and its scaled score.
+    let score = r#"let k = part * 8u + e;
+            let key = c0 + k;
+            let ok = row < n && key >= p.first && key < len && key <= rpos[row];
+            var sv = 0.0;
+            for (var pl = 0u; pl < nsub; pl++) {{ sv += sb[pl * 1024u + row * 32u + k]; }}
+            sv *= p.scale;"#;
+    // Pass 1: the rows' maxima.
+    s.push_str("    for (var c0 = start; c0 < len; c0 += 32u) {");
+    s.push_str(&scores);
+    s.push_str(&format!(
+        r#"
+        for (var e = 0u; e < 8u; e++) {{
+            {score}
+            if (ok) {{ m = max(m, sv); }}
+        }}
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        workgroupBarrier();
+    }}
+"#
+    ));
+    // Pass 2: P against the maxima, O += P V.
+    for i in 0..8 {
+        s.push_str(&format!("    var o0_{i} = coop_mat16x16<f32, C>();\n    var o1_{i} = coop_mat16x16<f32, C>();\n"));
+    }
+    s.push_str("    for (var c0 = start; c0 < len; c0 += 32u) {");
+    s.push_str(&scores);
+    s.push_str(&format!(
+        r#"
+        for (var e = 0u; e < 8u; e++) {{
+            {score}
+            var pv = 0.0;
+            if (ok) {{ pv = exp(sv - m); }}
+            l += pv;
+            pb[row * 32u + k] = f16(pv);
+        }}
+        workgroupBarrier();
+"#
+    ));
+    // O: the subgroup's chunks of 16 dimensions `dc = sg + nsub i`, for both strips (tiles
+    // `o{strip}_{i}`), each matrix of V serving both; P's 4 matrices loaded once a block.
+    s.push_str(
+        r#"        let va = (pages[pt + ja / 128u] * 128u + ja % 128u) * kvd + koff;
+        let vb = (pages[pt + jb / 128u] * 128u + jb % 128u) * kvd + koff;
+        let p00i = 0u;
+        let p01i = 16u;
+        let p10i = 512u;
+        let p11i = 528u;
+        let p00 = coopLoadT<coop_mat16x16<f16, A>>(&pb[p00i], 32u);
+        let p01 = coopLoadT<coop_mat16x16<f16, A>>(&pb[p01i], 32u);
+        let p10 = coopLoadT<coop_mat16x16<f16, A>>(&pb[p10i], 32u);
+        let p11 = coopLoadT<coop_mat16x16<f16, A>>(&pb[p11i], 32u);
+"#,
+    );
+    for i in 0..8 {
+        s.push_str(&format!(
+            r#"        if ({i}u < 16u / nsub) {{
+            let dc = (sg + nsub * {i}u) * 16u;
+            let via = va + dc;
+            let vib = vb + dc;
+            let bva = coopLoadT<coop_mat16x16<f16, B>>(&vc[via], kvd);
+            let bvb = coopLoadT<coop_mat16x16<f16, B>>(&vc[vib], kvd);
+            o0_{i} = coopMultiplyAdd(p00, bva, o0_{i});
+            o0_{i} = coopMultiplyAdd(p01, bvb, o0_{i});
+            o1_{i} = coopMultiplyAdd(p10, bva, o1_{i});
+            o1_{i} = coopMultiplyAdd(p11, bvb, o1_{i});
+        }}
+"#
+        ));
+    }
+    s.push_str(
+        r#"        workgroupBarrier();
+    }
+    l += subgroupShuffleXor(l, 1u);
+    l += subgroupShuffleXor(l, 2u);
+    if (part == 0u) { lrow[row] = l; }
+    workgroupBarrier();
+"#,
+    );
+    // The output: each subgroup's tiles through its 256 floats of `sb`, normalised and gated.
+    for i in 0..8 {
+        for st in 0..2 {
+            s.push_str(&format!(
+                r#"    if ({i}u < 16u / nsub) {{
+        let oi = sg * 256u;
+        let oc = o{st}_{i};
+        coopStoreT(oc, &sb[oi], 16u);
+    }}
+    workgroupBarrier();
+    if ({i}u < 16u / nsub) {{
+        let dc = (sg + nsub * {i}u) * 16u;
+        // (subgroups of at least 32 lanes)
+        for (var c = 0u; c < 8u; c++) {{
+            let e = sl + c * ssz;
+            let r = {st}u * 16u + e / 16u;
+            let d = dc + e % 16u;
+            if (e < 256u && r < n) {{
+                let at = (tile.x + r) * p.nh + h;
+                let g = qa[at * 2u * HD + HD + d];
+                o[at * HD + d] = sb[sg * 256u + e] / lrow[r] * (1.0 / (1.0 + exp(-g)));
+            }}
+        }}
+    }}
+    workgroupBarrier();
+"#
+            ));
+        }
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// Zeroes the V of a pass's sequences where [`attn_coop`] reads it without a key there: past
+/// each sequence's last row up to a multiple of 32 positions, and the positions before
+/// `first` (the MTP head's position 0, never written). Products by zero probabilities do not
+/// give exactly zero on the 780M's matrix cores (HISTORY 8.33), so whatever such slots held
+/// (another sequence's keys in a page used again, drafts rolled back) would reach the
+/// result. The slots past a sequence's end are in its own page (the pass's writes made it so),
+/// those before `first` are never a key. One workgroup per run (`MetaBuf::QwRuns`).
+pub const V_TAIL: &str = r#"
+struct P { kvd2: u32, first: u32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> vc: array<u32>;
+@group(0) @binding(1) var<storage, read> rmeta: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> runs: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> pages: array<u32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let run = runs[wg.x];
+    let m = rmeta[run.x + run.y - 1u];
+    let len = m.x + 1u;
+    let tail = (len + 31u) / 32u * 32u - len;
+    for (var i = li; i < (tail + p.first) * p.kvd2; i += 256u) {
+        let s = i / p.kvd2;
+        let j = select(len + s - p.first, s, s < p.first);
+        vc[(pages[m.z + j / 128u] * 128u + j % 128u) * p.kvd2 + i % p.kvd2] = 0u;
+    }
+}
+"#;

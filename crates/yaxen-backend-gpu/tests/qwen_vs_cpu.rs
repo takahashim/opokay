@@ -137,7 +137,8 @@ fn gpu_matches_cpu() {
 }
 
 /// Two sequences in one pass (two runs with their own state slots and pages) give what each
-/// gives alone.
+/// gives alone, and a sequence gives the same again in pages another one used (what their
+/// slots past its end hold does not reach it, HISTORY 8.33).
 #[test]
 #[ignore]
 fn two_sequences_in_one_pass_match_alone() {
@@ -153,6 +154,9 @@ fn two_sequences_in_one_pass_match_alone() {
         f.logits
     };
     let (la, lb) = (alone(&mut g, &a), alone(&mut g, &b));
+    let again = rel(&alone(&mut g, &a), &la);
+    eprintln!("alone again: {again:.2e}");
+    assert!(again < 1e-5);
     let (mut s1, mut s2) = (g.new_state().unwrap(), g.new_state().unwrap());
     let both = g.forward_batch(&mut [(&mut s1, &a[..]), (&mut s2, &b[..])]).unwrap();
     g.free_state(s1);

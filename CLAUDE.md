@@ -18,8 +18,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 
 - **開発の中心は Qwen3.5-9B の Q4_K_S** (`unsloth/Qwen3.5-9B-GGUF`、ユーザーの決定、2026-11-17 に lmstudio の Q4_K_M から
   切り替え。速く perplexity も低い、HISTORY 8.27)。27B は節目の検証用。
-- 9B と 27B が GPU で動き、llama.cpp と greedy の答えが一字一句同じ、perplexity も揃う。デコードは互角、プリフィルは 4k まで
-  同等以上で 16k では 1〜2 割遅い。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
+- 9B と 27B が GPU で動き、llama.cpp と greedy の答えが一字一句同じ、perplexity も揃う。デコードは互角、プリフィルは 16k まで
+  llama.cpp より速い (長い文脈は行列コアの attention、HISTORY 8.33)。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
 - KV の既定は f16 (ユーザーの決定、`--kv-f32` で f32)。
 - 出力行列の粗い写し (Q2_K) で MTP の下書きと 2 段の出力 (HISTORY 8.24、`--exact-head` で切る)。9B の MTP つきで日本語 19〜21、
   コード 31〜34、thinking 25 tok/s。
@@ -29,7 +29,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - MTP 層を Q4_K にする `--mtp-q4k` (HISTORY 8.29): greedy で 0〜6% 速いが受理率が少し下がり、既定は Q8 のまま。
 - Q4_K_S 以外の量子化 (HISTORY 8.27、8.28): IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S も GPU で読める。UD-IQ3_XXS はデコード 1.15 倍、
   perplexity 23% 悪い。
-- MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30): perplexity が llama.cpp と揃い、デコード 24.7 tok/s、プリフィル 370 tok/s。
+- MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30〜8.33): perplexity が llama.cpp と揃い、デコード 25 tok/s、プリフィル
+  4k で 412、12k で 371 tok/s (llama.cpp 372、339)。
   長い文書の要約向け。MTP 層はまだ読まない。
 - 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
@@ -86,6 +87,9 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - example を変えたら `cargo build --release --examples` してから `./target/release/examples/...` を動かす (古いバイナリで測った失敗がある)。
 - WGSL の予約語 (`meta`、`active` など) は naga で弾かれる。新しいカーネルは `kernels::qwen_kernels_parse_and_validate` に足す。
 - ワークグループのメモリで、同じ wave のレーンが 128 バイトおきに読むと 8 重のバンク衝突になる (HISTORY 8.19)。
+- 行列コア (WGSL の cooperative matrix) の演算は、ワークグループで一様な制御の流れの中でしか naga が通さない。780M の行列コアは
+  0 との積でも B の値で丸めが変わる (マスクした位置の古い値が漏れる、HISTORY 8.33)。ISA は `RADV_DEBUG=shaders,shaderstats` で見られる。
+- `YAXEN_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方

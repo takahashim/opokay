@@ -143,6 +143,10 @@ pub(crate) enum KernelId {
         hd: usize,
         f16: bool,
     },
+    /// qwen35: the prefill attention on cooperative matrices (head size 256, f16 KV), and the
+    /// zeroing of the V it reads past the sequences' ends.
+    QwAttnCoop,
+    QwVTail,
 }
 
 impl KernelId {
@@ -201,6 +205,8 @@ impl KernelId {
             QwAttention { g, hd, f16 } => format!("qw_attention_g{g}_d{hd}{}", kv(f16)),
             QwAttnCombine => "qw_attn_combine".into(),
             QwAttnTile { hd, f16 } => format!("qw_attn_tile_d{hd}{}", kv(f16)),
+            QwAttnCoop => "qw_attn_coop".into(),
+            QwVTail => "qw_v_tail".into(),
         }
     }
 
@@ -239,6 +245,9 @@ impl KernelId {
             QwAttention { .. } => &[false, true, true, true, true, true, true, false, false],
             QwAttnCombine => &[false, true, true, true],
             QwAttnTile { .. } => &[false, true, true, true, true, true, true, true],
+            // (and the queries in f16)
+            QwAttnCoop => &[false, true, true, true, true, true, true, true, false],
+            QwVTail => &[false, true, true, true],
         }
     }
 
@@ -329,6 +338,8 @@ impl KernelId {
             QwAttention { g, hd, f16 } => crate::qwen::shaders::attention(g, hd, f16),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
+            QwAttnCoop => crate::qwen::shaders::attn_coop(),
+            QwVTail => crate::qwen::shaders::V_TAIL.into(),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -430,6 +441,9 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
             out.push(QwAttnTile { hd: 256, f16 });
         }
     }
+    if caps.subgroups && caps.coop_size == 16 && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_COOP_BYTES {
+        out.extend([QwAttnCoop, QwVTail]);
+    }
     out
 }
 
@@ -481,6 +495,12 @@ pub(crate) struct KernelCache {
 impl KernelCache {
     pub(crate) fn new(settings: CompileSettings, log: bool) -> Self {
         KernelCache { kernels: HashMap::new(), settings, log }
+    }
+
+    /// The settings kernels compile with.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn settings(&self) -> CompileSettings {
+        self.settings
     }
 
     /// Compiles those of `ids` that are not yet, on all cores (a cold shader cache makes a
@@ -814,6 +834,8 @@ mod tests {
             crate::qwen::shaders::attention(6, 256, true),
             crate::qwen::shaders::qk_prep(true),
             crate::qwen::shaders::recurrence(),
+            crate::qwen::shaders::attn_coop(),
+            crate::qwen::shaders::V_TAIL.to_string(),
         ];
         // (the mixture of experts' kernels: the routing, the sum, the expert GEMVs)
         let tiles = shaders::MOE_TILES.replace("{T1}", "7").replace("{T2}", "9").replace("{T}", "8");
