@@ -3,7 +3,9 @@
 
 use anyhow::{Result, ensure};
 use yaxen_model::{PAGE, Quant, TensorRef};
-use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder};
+use yaxen_qwen35::{
+    Act, AttnSpec, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
+};
 
 use super::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES};
 use crate::kernels::KernelId;
@@ -248,8 +250,35 @@ impl QwenOps for QwenGpu {
         self.gpu.select_rows(x, rows)
     }
 
-    fn moe(&mut self, x: &Tensor, w: &MoeWeights<Weight>, shared: &Tensor) -> Tensor {
-        self.gpu.moe(x, &w.router, &w.gate_up, &w.down, w.experts, w.used, shared)
+    fn moe(&mut self, x: &Tensor, router_x: &Tensor, w: &MoeWeights<Weight>, shared: Option<&Tensor>) -> Tensor {
+        assert!(
+            w.act == Act::Silu && w.expert_scale.is_none() && w.shared_gate && std::ptr::eq(x, router_x),
+            "Gemma 4's experts are not on the GPU yet"
+        );
+        self.gpu.moe(x, &w.router, &w.gate_up, &w.down, w.experts, w.used, shared.expect("a shared expert"))
+    }
+
+    fn matmul_glu_act(&mut self, x: &Tensor, w: &Weight, act: Act) -> Tensor {
+        assert_eq!(act, Act::Silu, "GELU is not on the GPU yet");
+        self.gpu.matmul_glu(x, w)
+    }
+
+    fn scale(&mut self, _x: &mut Tensor, _s: f32) {
+        unimplemented!("scaling is not on the GPU yet")
+    }
+
+    fn attention(
+        &mut self,
+        _store: &mut QwenStore,
+        _layer: usize,
+        _spec: &AttnSpec,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: Option<&Tensor>,
+        _q_norm: &Weight,
+        _k_norm: &Weight,
+    ) -> Tensor {
+        unimplemented!("Gemma 4's attention is not on the GPU yet")
     }
 
     fn deltanet(

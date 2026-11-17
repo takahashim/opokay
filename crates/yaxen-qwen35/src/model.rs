@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use yaxen_model::{KvCache, PAGE, SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
+use crate::backend::{Act, AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
@@ -33,6 +33,17 @@ enum Mixer<W> {
         q: W,
         k: W,
         v: W,
+        o: W,
+        q_norm: W,
+        k_norm: W,
+    },
+    /// Gemma 4's attention (`QwenOps::attention`): no output gate; `v` absent in its global
+    /// layers (the keys' projection serves).
+    Attn {
+        spec: AttnSpec,
+        q: W,
+        k: W,
+        v: Option<W>,
         o: W,
         q_norm: W,
         k_norm: W,
@@ -75,13 +86,23 @@ enum Ffn<W> {
         gate_up: W,
         down: W,
     },
+    /// Gemma 4's: an MLP and the experts side by side, each normed before and after, their
+    /// sum normed again. The router reads the layer's input normed by `router_norm` (`1 +
+    /// router_norm` = its scale over `sqrt(hidden)`), the experts read it normed by `pre_moe`.
+    Gemma { gate_up: W, down: W, post_mlp: W, experts: MoeWeights<W>, router_norm: W, pre_moe: W, post_moe: W, post: W },
 }
 
 struct Layer<W> {
     in_norm: W,
+    /// After the mixer (qwen35: with the residual, before the FFN; Gemma 4: on the mixer's
+    /// output, before the residual).
     post_norm: W,
     mixer: Mixer<W>,
     ffn: Ffn<W>,
+    /// Gemma 4: the norm before the MLP (`ffn_norm`).
+    ffn_norm: Option<W>,
+    /// A factor on the layer's output (Gemma 4's `layer_output_scale`, else 1).
+    out_scale: f32,
 }
 
 /// How much sequence state a model keeps.
@@ -142,6 +163,8 @@ pub struct Model<B: QwenOps> {
     clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
+    /// A factor on the embeddings (Gemma 4: `sqrt(hidden)`, else 1).
+    embed_scale: f32,
 }
 
 /// A sequence: its KV pages and its DeltaNet state slot. Give it back with
@@ -259,7 +282,86 @@ impl<B: QwenOps> Model<B> {
         let head_t = head_t.clone();
         let final_norm = b.load_vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
         let mut layers = Vec::new();
-        for (i, kind) in cfg.layers.iter().enumerate() {
+        if let Some(gm) = &cfg.gemma {
+            for i in 0..cfg.num_layers() {
+                let g = format!("blk.{i}.");
+                let get = |n: &str| s.get("", &format!("{g}{n}"));
+                let vec = |n: &str| s.vec("", &format!("{g}{n}"));
+                let norm = |n: &str| s.norm("", &format!("{g}{n}"));
+                let (kv_heads, head_dim, window) = cfg.attention_of(i);
+                let spec = AttnSpec {
+                    heads: cfg.num_heads,
+                    kv_heads,
+                    head_dim,
+                    window,
+                    global_rope: !gm.sliding[i],
+                    scale: 1.0,
+                };
+                let v = match s.map.get(&format!("{g}attn_v.weight")) {
+                    Some(t) => Some(mat(&mut b, t)?),
+                    None => None,
+                };
+                let mixer = Mixer::Attn {
+                    spec,
+                    q: mat(&mut b, get("attn_q.weight")?)?,
+                    k: mat(&mut b, get("attn_k.weight")?)?,
+                    v,
+                    o: mat(&mut b, get("attn_output.weight")?)?,
+                    q_norm: b.load_vector(&norm("attn_q_norm.weight")?)?,
+                    k_norm: b.load_vector(&norm("attn_k_norm.weight")?)?,
+                };
+                let moe = cfg.moe.context("Gemma 4 without experts")?;
+                let h = cfg.hidden_size;
+                let gate_up = get("ffn_gate_up_exps.weight")?;
+                ensure!(
+                    gate_up.shape == [moe.experts, 2 * moe.expert_ff, h],
+                    "layer {i}: ffn_gate_up_exps {:?}",
+                    gate_up.shape
+                );
+                let gate_up = gate_up.reshaped(vec![moe.experts * 2 * moe.expert_ff, h])?;
+                let down = get("ffn_down_exps.weight")?.reshaped(vec![moe.experts * h, moe.expert_ff])?;
+                let router = get("ffn_gate_inp.weight")?;
+                count(router);
+                count(&gate_up);
+                count(&down);
+                let experts = MoeWeights {
+                    router: b.load_router(router)?,
+                    gate_up: b.load_matrix(&gate_up)?,
+                    down: b.load_matrix(&down)?,
+                    experts: moe.experts,
+                    used: moe.used,
+                    act: Act::Gelu,
+                    expert_scale: Some(b.load_vector(&vec("ffn_down_exps.scale")?)?),
+                    shared_gate: false,
+                };
+                let r = (h as f32).sqrt();
+                let router_norm: Vec<f32> = vec("ffn_gate_inp.scale")?.iter().map(|v| v / r - 1.0).collect();
+                let ffn = Ffn::Gemma {
+                    gate_up: {
+                        let parts = [get("ffn_gate.weight")?, get("ffn_up.weight")?];
+                        parts.iter().for_each(|t| count(t));
+                        b.load_stacked(&parts)?
+                    },
+                    down: mat(&mut b, get("ffn_down.weight")?)?,
+                    post_mlp: b.load_vector(&norm("post_ffw_norm_1.weight")?)?,
+                    experts,
+                    router_norm: b.load_vector(&router_norm)?,
+                    pre_moe: b.load_vector(&norm("pre_ffw_norm_2.weight")?)?,
+                    post_moe: b.load_vector(&norm("post_ffw_norm_2.weight")?)?,
+                    post: b.load_vector(&norm("post_ffw_norm.weight")?)?,
+                };
+                let out_scale = s.map.get(&format!("{g}layer_output_scale.weight")).map_or(1.0, |t| t.to_f32_vec()[0]);
+                layers.push(Layer {
+                    in_norm: b.load_vector(&norm("attn_norm.weight")?)?,
+                    post_norm: b.load_vector(&norm("post_attention_norm.weight")?)?,
+                    mixer,
+                    ffn,
+                    ffn_norm: Some(b.load_vector(&norm("ffn_norm.weight")?)?),
+                    out_scale,
+                });
+            }
+        }
+        for (i, kind) in cfg.layers.iter().enumerate().filter(|_| cfg.gemma.is_none()) {
             let (p, g) = (format!("{hf}layers.{i}."), format!("blk.{i}."));
             let get = |a: &str, n: &str| s.get(&format!("{p}{a}"), &format!("{g}{n}"));
             let vec = |a: &str, n: &str| s.vec(&format!("{p}{a}"), &format!("{g}{n}"));
@@ -342,6 +444,9 @@ impl<B: QwenOps> Model<B> {
                         down: b.load_matrix(&down)?,
                         experts: moe.experts,
                         used: moe.used,
+                        act: Act::Silu,
+                        expert_scale: None,
+                        shared_gate: true,
                     };
                     Ffn::Moe {
                         experts,
@@ -358,8 +463,11 @@ impl<B: QwenOps> Model<B> {
                 post_norm: b.load_vector(&norm("post_attention_layernorm.weight", "post_attention_norm.weight")?)?,
                 mixer,
                 ffn,
+                ffn_norm: None,
+                out_scale: 1.0,
             });
         }
+        let embed_scale = if cfg.gemma.is_some() { (cfg.hidden_size as f32).sqrt() } else { 1.0 };
         let kv_pages = opts.kv_tokens.div_ceil(PAGE);
         let slots = opts.slots + opts.snapshots;
         let store = b.new_store(&cfg, kv_pages, slots)?;
@@ -388,6 +496,7 @@ impl<B: QwenOps> Model<B> {
             ckpt_next: false,
             clock: 0,
             weight_bytes: weight_bytes.get(),
+            embed_scale,
         })
     }
 
@@ -526,13 +635,14 @@ impl<B: QwenOps> Model<B> {
             main += match &l.ffn {
                 Ffn::Dense { gate_up, down } => size(&[gate_up, down]),
                 // (a token reads the router, the shared expert and `used` of the experts)
-                Ffn::Moe { experts: e, gate_up, down } => {
+                Ffn::Moe { experts: e, gate_up, down } | Ffn::Gemma { experts: e, gate_up, down, .. } => {
                     size(&[&e.router, gate_up, down]) + size(&[&e.gate_up, &e.down]) * e.used / e.experts
                 }
             };
             main += match &l.mixer {
                 Mixer::Linear { qkv, z, ba, out, .. } => size(&[qkv, z, ba, out]),
                 Mixer::Full { q, k, v, o, .. } => size(&[q, k, v, o]),
+                Mixer::Attn { q, k, v, o, .. } => size(&[q, k, o]) + v.as_ref().map_or(0, |v| size(&[v])),
             };
         }
         let head =
@@ -926,42 +1036,51 @@ impl<B: QwenOps> Model<B> {
         b.begin_pass(&Pass { meta: rows.meta, slot, ckpt: self.ckpt_next });
 
         let mut x = b.embed(&self.embed);
+        if self.embed_scale != 1.0 {
+            b.scale(&mut x, self.embed_scale);
+        }
         let mut hidden = Vec::new();
-        let mut n = b.rmsnorm(&x, &self.layers[0].in_norm, eps);
-        let (mut lin, mut full) = (0, 0);
-        for (li, layer) in self.layers.iter().enumerate() {
-            if trace {
-                hidden.push(b.to_host(&x));
-            }
-            let y = match &layer.mixer {
-                Mixer::Linear { qkv, z, ba, out, small } => {
-                    let (qkv, z, ba) = (b.matmul(&n, qkv), b.matmul(&n, z), b.matmul(&n, ba));
-                    let core = b.deltanet(&mut self.store, lin, &qkv, &z, &ba, small);
-                    lin += 1;
-                    b.matmul(&core, out)
+        if self.cfg.gemma.is_some() {
+            gemma_layers(b, &mut self.store, &self.layers, eps, &mut x, trace.then_some(&mut hidden));
+        } else {
+            let mut n = b.rmsnorm(&x, &self.layers[0].in_norm, eps);
+            let (mut lin, mut full) = (0, 0);
+            for (li, layer) in self.layers.iter().enumerate() {
+                if trace {
+                    hidden.push(b.to_host(&x));
                 }
-                Mixer::Full { q, k, v, o, q_norm, k_norm } => {
-                    let (q, k, v) = (b.matmul(&n, q), b.matmul(&n, k), b.matmul(&n, v));
-                    let att = b.gated_attention(&mut self.store, full, 0, &q, &k, &v, q_norm, k_norm);
-                    full += 1;
-                    b.matmul(&att, o)
+                let y = match &layer.mixer {
+                    Mixer::Linear { qkv, z, ba, out, small } => {
+                        let (qkv, z, ba) = (b.matmul(&n, qkv), b.matmul(&n, z), b.matmul(&n, ba));
+                        let core = b.deltanet(&mut self.store, lin, &qkv, &z, &ba, small);
+                        lin += 1;
+                        b.matmul(&core, out)
+                    }
+                    Mixer::Full { q, k, v, o, q_norm, k_norm } => {
+                        let (q, k, v) = (b.matmul(&n, q), b.matmul(&n, k), b.matmul(&n, v));
+                        let att = b.gated_attention(&mut self.store, full, 0, &q, &k, &v, q_norm, k_norm);
+                        full += 1;
+                        b.matmul(&att, o)
+                    }
+                    Mixer::Attn { .. } => unreachable!("Gemma 4's layers run in `gemma_layers`"),
+                };
+                let n2 = b.add_rmsnorm(&mut x, &y, &layer.post_norm, eps);
+                let d = match &layer.ffn {
+                    Ffn::Dense { gate_up, down } => {
+                        let act = b.matmul_glu(&n2, gate_up);
+                        b.matmul(&act, down)
+                    }
+                    Ffn::Moe { experts, gate_up, down } => {
+                        let act = b.matmul_glu(&n2, gate_up);
+                        let shared = b.matmul(&act, down);
+                        b.moe(&n2, &n2, experts, Some(&shared))
+                    }
+                    Ffn::Gemma { .. } => unreachable!("Gemma 4's layers run in `gemma_layers`"),
+                };
+                match self.layers.get(li + 1) {
+                    Some(next) => n = b.add_rmsnorm(&mut x, &d, &next.in_norm, eps),
+                    None => b.add_assign(&mut x, &d),
                 }
-            };
-            let n2 = b.add_rmsnorm(&mut x, &y, &layer.post_norm, eps);
-            let d = match &layer.ffn {
-                Ffn::Dense { gate_up, down } => {
-                    let act = b.matmul_glu(&n2, gate_up);
-                    b.matmul(&act, down)
-                }
-                Ffn::Moe { experts, gate_up, down } => {
-                    let act = b.matmul_glu(&n2, gate_up);
-                    let shared = b.matmul(&act, down);
-                    b.moe(&n2, experts, &shared)
-                }
-            };
-            match self.layers.get(li + 1) {
-                Some(next) => n = b.add_rmsnorm(&mut x, &d, &next.in_norm, eps),
-                None => b.add_assign(&mut x, &d),
             }
         }
         for (st, ids) in items.iter_mut() {
@@ -977,7 +1096,7 @@ impl<B: QwenOps> Model<B> {
                 hidden.push(b.to_host(&xn));
             }
             let coarse = self.coarse_head.as_ref().filter(|_| self.two_stage);
-            let logits = match out {
+            let mut logits = match out {
                 [] => Vec::new(),
                 o if o == all => head_logits(b, &xn, &self.lm_head, coarse, &self.head_t),
                 o => {
@@ -985,6 +1104,7 @@ impl<B: QwenOps> Model<B> {
                     head_logits(b, &sel, &self.lm_head, coarse, &self.head_t)
                 }
             };
+            softcap(&self.cfg, &mut logits);
             return Ok((logits, hidden, keep_h.then_some(xn)));
         }
         let xn = if out == all {
@@ -994,7 +1114,9 @@ impl<B: QwenOps> Model<B> {
             b.rmsnorm(&sel, &self.final_norm, eps)
         };
         let coarse = self.coarse_head.as_ref().filter(|_| self.two_stage);
-        Ok((head_logits(b, &xn, &self.lm_head, coarse, &self.head_t), hidden, None))
+        let mut logits = head_logits(b, &xn, &self.lm_head, coarse, &self.head_t);
+        softcap(&self.cfg, &mut logits);
+        Ok((logits, hidden, None))
     }
 
     /// Greedy continuation of `ids` by `n` tokens (the prompt in one call, then one token at a
@@ -1097,6 +1219,58 @@ pub fn argmax(v: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+/// Gemma 4's final logit soft-capping, `c * tanh(logits / c)` (none for other models).
+fn softcap(cfg: &Config, logits: &mut [f32]) {
+    if let Some(c) = cfg.gemma.as_ref().map(|g| g.logit_softcap).filter(|&c| c > 0.0) {
+        logits.iter_mut().filter(|v| v.is_finite()).for_each(|v| *v = c * (*v / c).tanh());
+    }
+}
+
+/// Gemma 4's layers on `x` (the scaled embeddings): per layer, the attention (normed before
+/// and after) added to `x`, then the MLP and the experts on it side by side (each normed
+/// before and after), their sum normed and added, the result scaled by the layer's factor.
+/// With `hidden`, every layer's input is kept.
+fn gemma_layers<B: QwenOps>(
+    b: &mut B,
+    store: &mut B::Store,
+    layers: &[Layer<B::Weight>],
+    eps: f32,
+    x: &mut B::Tensor,
+    mut hidden: Option<&mut Vec<Vec<f32>>>,
+) {
+    for (li, layer) in layers.iter().enumerate() {
+        if let Some(h) = hidden.as_deref_mut() {
+            h.push(b.to_host(x));
+        }
+        let Mixer::Attn { spec, q, k, v, o, q_norm, k_norm } = &layer.mixer else {
+            unreachable!("a Gemma 4 layer's attention")
+        };
+        let Ffn::Gemma { gate_up, down, post_mlp, experts, router_norm, pre_moe, post_moe, post } = &layer.ffn else {
+            unreachable!("a Gemma 4 layer's MLP and experts")
+        };
+        let n = b.rmsnorm(x, &layer.in_norm, eps);
+        let (qt, kt) = (b.matmul(&n, q), b.matmul(&n, k));
+        let vt = v.as_ref().map(|v| b.matmul(&n, v));
+        let att = b.attention(store, li, spec, &qt, &kt, vt.as_ref(), q_norm, k_norm);
+        let a = b.matmul(&att, o);
+        let a = b.rmsnorm(&a, &layer.post_norm, eps);
+        let m_in = b.add_rmsnorm(x, &a, layer.ffn_norm.as_ref().expect("a Gemma 4 layer's ffn_norm"), eps);
+        let m = b.matmul_glu_act(&m_in, gate_up, Act::Gelu);
+        let m = b.matmul(&m, down);
+        let mut m = b.rmsnorm(&m, post_mlp, eps);
+        let r = b.rmsnorm(x, router_norm, eps);
+        let e_in = b.rmsnorm(x, pre_moe, eps);
+        let e = b.moe(&e_in, &r, experts, None);
+        let e = b.rmsnorm(&e, post_moe, eps);
+        b.add_assign(&mut m, &e);
+        let f = b.rmsnorm(&m, post, eps);
+        b.add_assign(x, &f);
+        if layer.out_scale != 1.0 {
+            b.scale(x, layer.out_scale);
+        }
+    }
 }
 
 #[cfg(test)]

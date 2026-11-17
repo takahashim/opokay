@@ -5,9 +5,9 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use yaxen_model::{PAGE, TensorRef, kv};
 
-use crate::backend::{DeltaNetWeights, MoeWeights, Pass, QwenOps};
+use crate::backend::{Act, AttnSpec, DeltaNetWeights, MoeWeights, Pass, QwenOps};
 use crate::config::Config;
-use crate::ops::{Mat, dot, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
+use crate::ops::{Mat, dot, gelu, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
 
 /// A `[rows, cols]` activation.
 #[derive(Clone)]
@@ -49,6 +49,8 @@ pub struct Store {
     cfg: Config,
     /// `1 / theta^(2i / rotary_dim)`, as torch computes it in f32.
     inv_freq: Vec<f32>,
+    /// Gemma 4's global layers': `1 / (theta^(2i / head_dim) * factor_i)`.
+    inv_freq_global: Vec<f32>,
     /// Per full-attention layer: K and V by arena slot (`kv_dim` floats each), grown as
     /// slots are written.
     k: Vec<Vec<f32>>,
@@ -62,7 +64,7 @@ pub struct Store {
 
 impl Store {
     fn kv_dim(&self) -> usize {
-        self.cfg.num_kv_heads * self.cfg.head_dim
+        self.cfg.kv_dim()
     }
 }
 
@@ -133,6 +135,12 @@ impl QwenOps for Cpu {
         Ok(Store {
             cfg: cfg.clone(),
             inv_freq,
+            inv_freq_global: cfg.gemma.as_ref().map_or(Vec::new(), |g| {
+                let d = g.global_head_dim as f32;
+                (0..g.global_head_dim / 2)
+                    .map(|i| 1.0 / ((g.global_rope_theta as f32).powf(2.0 * i as f32 / d) * g.rope_factors[i]))
+                    .collect()
+            }),
             k: vec![Vec::new(); full],
             v: vec![Vec::new(); full],
             kv_pages,
@@ -225,25 +233,45 @@ impl QwenOps for Cpu {
         tensor(x.rows, inter, y)
     }
 
-    fn moe(&mut self, x: &Tensor, w: &MoeWeights<Weight>, shared: &Tensor) -> Tensor {
-        let logits = self.matmul(x, &w.router);
+    fn matmul_glu_act(&mut self, x: &Tensor, w: &Weight, act: Act) -> Tensor {
+        let gu = self.matmul(x, w);
+        let inter = gu.cols / 2;
+        let f = activation(act);
+        let mut y = Vec::with_capacity(x.rows * inter);
+        for row in gu.data.chunks(gu.cols) {
+            let (g, u) = row.split_at(inter);
+            y.extend(g.iter().zip(u).map(|(&g, &u)| f(g) * u));
+        }
+        tensor(x.rows, inter, y)
+    }
+
+    fn scale(&mut self, x: &mut Tensor, s: f32) {
+        x.data.iter_mut().for_each(|v| *v *= s);
+    }
+
+    fn moe(&mut self, x: &Tensor, router_x: &Tensor, w: &MoeWeights<Weight>, shared: Option<&Tensor>) -> Tensor {
+        let logits = self.matmul(router_x, &w.router);
         let (gu, down) = (w.gate_up.mat(), w.down.mat());
         let (h, ff) = (x.cols, down.k);
-        let mut out = shared.data.clone();
+        let f = activation(w.act);
+        let mut out = shared.map_or_else(|| vec![0f32; x.rows * h], |s| s.data.clone());
         let mut row = vec![0f32; h.max(ff)];
         for r in 0..x.rows {
             let l = &logits.data[r * logits.cols..(r + 1) * logits.cols];
             let xr = &x.data[r * h..(r + 1) * h];
             let o = &mut out[r * h..(r + 1) * h];
-            let gate = sigmoid(l[w.experts]);
-            o.iter_mut().for_each(|v| *v *= gate);
+            if w.shared_gate {
+                let gate = sigmoid(l[w.experts]);
+                o.iter_mut().for_each(|v| *v *= gate);
+            }
             for (e, p) in route(&l[..w.experts], w.used) {
+                let p = p * w.expert_scale.as_ref().map_or(1.0, |s| s.vec()[e]);
                 let act: Vec<f32> = (0..ff)
                     .map(|i| {
                         gu.row_into(e * 2 * ff + i, &mut row[..h]);
                         let g = dot(xr, &row[..h]);
                         gu.row_into(e * 2 * ff + ff + i, &mut row[..h]);
-                        silu(g) * dot(xr, &row[..h])
+                        f(g) * dot(xr, &row[..h])
                     })
                     .collect();
                 for (c, v) in o.iter_mut().enumerate() {
@@ -374,8 +402,98 @@ impl QwenOps for Cpu {
         tensor(t, nh * hd, heads.concat())
     }
 
+    fn attention(
+        &mut self,
+        store: &mut Store,
+        layer: usize,
+        spec: &AttnSpec,
+        q_all: &Tensor,
+        k_all: &Tensor,
+        v_all: Option<&Tensor>,
+        q_norm: &Weight,
+        k_norm: &Weight,
+    ) -> Tensor {
+        let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
+        let eps = store.cfg.rms_norm_eps;
+        let (t, kv_dim, meta) = (q_all.rows, store.kv_dim(), &self.pass.meta);
+        let (q_norm, k_norm, ones) = (q_norm.vec(), k_norm.vec(), vec![0f32; hd]);
+        let inv_freq = if global_rope { &store.inv_freq_global } else { &store.inv_freq };
+        let half = inv_freq.len();
+        // (NeoX's halves: pair i with i + half, half of the rotated dimensions)
+        let rope = |row: &mut [f32], cos: &[f32], sin: &[f32]| {
+            for i in 0..half {
+                let (x1, x2) = (row[i], row[i + half]);
+                row[i] = x1 * cos[i] - x2 * sin[i];
+                row[i + half] = x2 * cos[i] + x1 * sin[i];
+            }
+        };
+        let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;
+        ensure_len(&mut store.k[layer], need, store.kv_pages * PAGE * kv_dim);
+        ensure_len(&mut store.v[layer], need, store.kv_pages * PAGE * kv_dim);
+        let mut q = vec![0f32; t * nh * hd];
+        for ti in 0..t {
+            let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
+            for (i, &f) in inv_freq.iter().enumerate() {
+                let ang = meta.pos[ti] as f32 * f;
+                (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
+            }
+            for hh in 0..nh {
+                let src = &q_all.data[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
+                let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
+                rmsnorm_row(src, q_norm, 1.0, eps, dst);
+                rope(dst, &cos, &sin);
+            }
+            let at = meta.kv_slot[ti] as usize * kv_dim;
+            for hh in 0..nkv {
+                let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
+                let dst = &mut store.k[layer][at + hh * hd..at + (hh + 1) * hd];
+                rmsnorm_row(src, k_norm, 1.0, eps, dst);
+                rope(dst, &cos, &sin);
+                let vs = v_all.unwrap_or(k_all);
+                let src = &vs.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
+                rmsnorm_row(src, &ones, 1.0, eps, &mut store.v[layer][at + hh * hd..at + (hh + 1) * hd]);
+            }
+        }
+        let (kc, vc) = (&store.k[layer], &store.v[layer]);
+        let group = nh / nkv;
+        let heads: Vec<Vec<f32>> = (0..t * nh)
+            .into_par_iter()
+            .map(|idx| {
+                let (ti, hh) = (idx / nh, idx % nh);
+                let kvh = hh / group;
+                let qh = &q[idx * hd..(idx + 1) * hd];
+                let pt = meta.page_table(ti);
+                let len = meta.pos[ti] as usize + 1;
+                let first = window.map_or(0, |w| len.saturating_sub(w));
+                let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
+                let mut p: Vec<f32> = (first..len).map(|j| dot(qh, &kc[key(j)..key(j) + hd]) * scale).collect();
+                let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0;
+                for v in p.iter_mut() {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                let mut o = vec![0f32; hd];
+                for (j, &w) in (first..).zip(&p) {
+                    for (ov, &vv) in o.iter_mut().zip(&vc[key(j)..key(j) + hd]) {
+                        *ov += w / sum * vv;
+                    }
+                }
+                o
+            })
+            .collect();
+        tensor(t, nh * hd, heads.concat())
+    }
+
     fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
         x.data.clone()
+    }
+}
+
+fn activation(act: Act) -> fn(f32) -> f32 {
+    match act {
+        Act::Silu => silu,
+        Act::Gelu => gelu,
     }
 }
 

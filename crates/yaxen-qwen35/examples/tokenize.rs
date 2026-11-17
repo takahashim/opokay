@@ -1,24 +1,17 @@
-//! Tokenizes the JSON-lines on stdin (`{"text": ...}` per line) and prints `{"ids": [...]}` per line,
-//! for comparing with HF: `cargo run --release -p yaxen-qwen35 --example tokenize -- DIR_OR_GGUF < in > out`.
+//! The token ids of texts (one per line of stdin), as JSON arrays, one per line: to compare
+//! the tokenizer with another's.
+//!
+//! `cargo run --release -p yaxen-qwen35 --example tokenize -- MODEL < texts.jsonl` (each line a
+//! JSON string)
 
-use std::io::{BufRead, Write};
-use std::path::Path;
+use std::io::BufRead;
 
-use yaxen_qwen35::Tokenizer;
-
-fn main() {
-    let path = std::env::args().nth(1).expect("an HF directory with tokenizer.json, or a GGUF file");
-    let path = Path::new(&path);
-    let tok = if path.is_dir() {
-        Tokenizer::from_hf_json(&std::fs::read_to_string(path.join("tokenizer.json")).unwrap()).unwrap()
-    } else {
-        Tokenizer::from_gguf(&yaxen_model::gguf::Gguf::open(path).unwrap()).unwrap()
-    };
-    let out = std::io::stdout();
-    let mut out = std::io::BufWriter::new(out.lock());
+fn main() -> anyhow::Result<()> {
+    let path = std::path::PathBuf::from(std::env::args().nth(1).expect("MODEL"));
+    let tok = yaxen_qwen35::repl::tokenizer(&path)?;
     for line in std::io::stdin().lock().lines() {
-        let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
-        let ids = tok.encode(v["text"].as_str().unwrap());
-        writeln!(out, "{}", serde_json::json!({ "ids": ids })).unwrap();
+        let text: String = serde_json::from_str(&line?)?;
+        println!("{}", serde_json::to_string(&tok.encode(&text))?);
     }
+    Ok(())
 }

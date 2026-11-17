@@ -89,8 +89,9 @@ pub fn tokenizer(model: &Path) -> Result<Tokenizer> {
 /// each prompt and reply as a snapshot (when the model has room for them,
 /// `Options::snapshots`), so the next turn feeds only what follows it.
 pub fn run<B: QwenOps>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Result<()> {
-    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
-    let opts = ChatOptions { enable_thinking: a.think, ..Default::default() };
+    let format = crate::chat::Format::of(&engine.model.cfg);
+    let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
+    let opts = ChatOptions { format, enable_thinking: a.think, ..Default::default() };
     let mut messages: Vec<Message> = a.system.clone().map(Message::system).into_iter().collect();
     let turns: Box<dyn Iterator<Item = String>> = match &a.prompt {
         Some(p) => Box::new(std::iter::once(p.clone())),
@@ -138,9 +139,9 @@ pub fn run<B: QwenOps>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Res
         );
         // Keep the reply (and its thinking, if any) for the next turn.
         let text = tok.decode(&out, true);
-        let reply = match text.split_once("</think>") {
-            Some((r, c)) => Message::assistant(c.trim()).with_reasoning(r.trim()),
-            None => Message::assistant(text.trim()),
+        let reply = match format.split_reasoning(&text) {
+            (Some(r), c) => Message::assistant(c).with_reasoning(r),
+            (None, c) => Message::assistant(c),
         };
         messages.push(reply);
     }

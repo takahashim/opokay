@@ -1201,3 +1201,30 @@ Gemma 4 の移植などで設計に迷ったときの参照と、ほかの機械
 - llama-perplexity で Gemma 4 の PPL を測ると、坊っちゃんで 1574.6、ドイツ語と英語の corpus で 1027 (35B-A3B は 2.98) と桁が
   違う。生成は正常で BOS も付く設定 (`add_bos_token`) なので、計測のほうが Gemma 4 で正しく動いていないと見る (未解決)。
   bits/char は比べられなかった。
+
+### 8.38 Gemma 4 26B-A4B (1): トークナイザ、チャットの形式、CPU の参照 (2026-11-18)
+
+8.37 の比較を受けて、ユーザーの指示で Gemma 4 26B-A4B (google の QAT Q4_0 GGUF) の移植を始めた。エンジン、サーバ、
+`summarize`、`review` をそのまま使えるよう、`yaxen-qwen35` の `Model` に Gemma 4 の層を足す形にした。
+
+- 計算 (llama.cpp の `gemma4.cpp` に合わせる): 埋め込みに `sqrt(2816)`。層は 30 (窓 1024 の局所 attention 5 層ごとに全文の
+  attention 1 層)。attention の前に RMSNorm、q と k はヘッドごとに重みつきの RMSNorm、v は重みなしの RMSNorm、スコアの
+  スケールは 1 (`1/sqrt(d)` を掛けない)、出力のゲートはない。局所の層はヘッド次元 256、KV ヘッド 8、RoPE は theta 1e4 で
+  全次元 (NeoX の半分割)。全文の層はヘッド次元 512、KV ヘッド 2、v の射影が無く k の射影 (norm と RoPE の前) を v に使う、
+  RoPE は theta 1e6 で `rope_freqs` (先頭 64 対が 1、残りは 1e30 で回らない) が周波数を割る。attention の出力の後に RMSNorm
+  して残差。FFN は全層で、密な MLP (GELU、前後に RMSNorm) とエキスパート (128 個から 8 個、中間 704、GELU、エキスパートごとの
+  出力の係数 `ffn_down_exps.scale`、前後に RMSNorm) を並べて足し、RMSNorm して残差、層の出力にスカラー
+  (`layer_output_scale`) を掛ける。ルーターの入力は `rmsnorm(x) / sqrt(2816) * ffn_gate_inp.scale`。最後の logits は
+  `30 tanh(x / 30)`。出力行列は埋め込み (Q6_K) と共有。
+- トークナイザ (`tokenizer.rs`、GGUF の `gemma4`): SentencePiece 風の BPE。空白を `▁` にし、改行の連なりとそれ以外の連なりに
+  だけ分け、連なりの文字 (語彙に無い文字は `<0xXX>` のバイト) を順位で結合する。改行だけの連なりが語彙にあればそのトークン。
+  記号、日本語、改行、絵文字、坊っちゃん 3,000 字を含む 11 の文で llama-server の `/tokenize` と一致。
+- チャットの形式 (`chat::Format`): `<bos><|turn>system\n..<turn|>\n<|turn>user\n..<turn|>\n<|turn>model\n`、thinking なしでは
+  `<|channel>thought\n<channel|>` を付け、ありではシステムの先頭に `<|think|>`。止めるトークンは `<turn|>` と `<eos>`。思考は
+  `<|channel>thought\n..<channel|>`。`repl`、サーバ、`summarize` と `review` が形式を使う。
+- `QwenOps` に `attention` (`AttnSpec`: ヘッド、ヘッド次元、窓、どちらの RoPE か、スケール)、`matmul_glu_act` (`Act::Gelu`)、
+  `scale` を足し、`moe` をルーターの入力を別に取る形に (共有エキスパートは任意、`act`、`expert_scale`、`shared_gate`)。
+  KV の 1 スロットは最も広い層の幅 (`Config::kv_dim`、Gemma は局所の層の 8 x 256)。
+- CPU の参照: 26B を f32 にすると 100 GB を超えるので、量子化した行列は行を読むときに展開する (`ops::Data::Quant`)。
+  greedy で「東京の特徴を三つ、簡潔に挙げてください。」の 80 トークンが llama.cpp と一字一句同じ (1.1 tok/s)。
+- GPU はまだ (Gemma の演算は止まる)。

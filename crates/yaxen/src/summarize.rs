@@ -224,8 +224,9 @@ impl<B: QwenOps> Gen<'_, B> {
     /// it took; with `echo` it goes to stderr as it comes.
     pub fn ask(&mut self, user: &str, max_new: usize, echo: bool) -> Result<(String, f64)> {
         let tok = self.tok;
-        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
-        let opts = ChatOptions { enable_thinking: self.opts.think, ..Default::default() };
+        let format = yaxen_qwen35::Format::of(&self.engine.model.cfg);
+        let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
+        let opts = ChatOptions { format, enable_thinking: self.opts.think, ..Default::default() };
         let prompt = tok.encode(&render(&[Message::system(&self.opts.system), Message::user(user)], &opts)?);
         let sampler = SamplerConfig {
             temperature: self.opts.temp,
@@ -257,7 +258,7 @@ impl<B: QwenOps> Gen<'_, B> {
             eprintln!("{}", dec.finish());
         }
         let text = tok.decode(&out, true);
-        let reply = text.split_once("</think>").map_or(text.as_str(), |(_, r)| r).trim().to_string();
+        let reply = format.split_reasoning(&text).1;
         Ok((reply, start.elapsed().as_secs_f64()))
     }
 }

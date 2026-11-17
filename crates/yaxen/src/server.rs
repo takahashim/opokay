@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use yaxen_qwen35::chat::{ChatOptions, Effort, Message, render};
+use yaxen_qwen35::chat::{ChatOptions, Effort, Format, Message, render};
 use yaxen_qwen35::engine::{Engine, Event, Finish, Request};
 use yaxen_qwen35::{QwenOps, SamplerConfig, StreamDecoder, Tokenizer, repl};
 
@@ -42,20 +42,24 @@ struct App {
     /// Tokens a sequence may reach.
     context: usize,
     stops: Vec<u32>,
+    /// The model's chat format; the token that ends its thinking, and the one that starts it
+    /// in the reply (Gemma 4's `<|channel>`, followed by `thought`), not shown.
+    format: Format,
     think_end: Option<u32>,
+    think_start: Option<u32>,
     next_id: AtomicU64,
 }
 
 /// The engine's thread: loads the model, then runs the jobs until the server goes.
 struct EngineLoop {
     jobs: mpsc::Receiver<Job>,
-    ready: mpsc::Sender<Result<usize>>,
+    ready: mpsc::Sender<Result<(usize, Format)>>,
 }
 
 impl OnModel for EngineLoop {
     type Out = ();
     fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<()> {
-        let _ = self.ready.send(Ok(engine.model.context()));
+        let _ = self.ready.send(Ok((engine.model.context(), Format::of(&engine.model.cfg))));
         let submit = |engine: &mut Engine<B>, (req, tx): Job| {
             engine.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
         };
@@ -90,10 +94,14 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
             let _ = fail.send(Err(e));
         }
     });
-    let context = ready_rx.recv().context("the engine thread ended")??;
-    let stops = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
-    let think_end = tok.token_id("</think>");
-    let app = Arc::new(App { jobs, tok, name, context, stops, think_end, next_id: AtomicU64::new(0) });
+    let (context, format) = ready_rx.recv().context("the engine thread ended")??;
+    let stops = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
+    let (think_end, think_start) = match format {
+        Format::Qwen => (tok.token_id("</think>"), None),
+        Format::Gemma4 => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
+    };
+    let app =
+        Arc::new(App { jobs, tok, name, context, stops, format, think_end, think_start, next_id: AtomicU64::new(0) });
     let router = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
@@ -213,6 +221,9 @@ fn parse(body: &Value) -> Result<Parsed> {
 struct Splitter {
     tok: Arc<Tokenizer>,
     think_end: Option<u32>,
+    think_start: Option<u32>,
+    /// A word the thinking starts with, not shown (Gemma 4's `thought`).
+    think_word: &'static str,
     reasoning: bool,
     dec: StreamDecoder,
     /// Still at the start of the current part (whitespace is dropped).
@@ -230,6 +241,8 @@ impl Splitter {
         Splitter {
             tok: app.tok.clone(),
             think_end: app.think_end,
+            think_start: app.think_start,
+            think_word: if app.format == Format::Gemma4 { "thought" } else { "" },
             reasoning: thinking,
             dec: StreamDecoder::new(),
             lead: true,
@@ -241,7 +254,13 @@ impl Splitter {
     }
 
     fn emit(&mut self, text: String) -> Option<(Part, String)> {
-        let text = if self.lead { text.trim_start().to_string() } else { text };
+        let text = if self.lead {
+            let t = text.trim_start();
+            let t = if self.reasoning { t.strip_prefix(self.think_word).unwrap_or(t).trim_start() } else { t };
+            t.to_string()
+        } else {
+            text
+        };
         if text.is_empty() {
             return None;
         }
@@ -250,6 +269,9 @@ impl Splitter {
     }
 
     fn push(&mut self, id: u32) -> Vec<(Part, String)> {
+        if self.reasoning && Some(id) == self.think_start {
+            return Vec::new();
+        }
         if self.reasoning && Some(id) == self.think_end {
             let rest = self.dec.finish();
             let out = self.emit(rest);
@@ -285,10 +307,11 @@ fn usage(prompt: usize, reused: usize, completion: usize) -> Value {
 }
 
 async fn chat_completions(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    let p = match parse(&body) {
+    let mut p = match parse(&body) {
         Ok(p) => p,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
+    p.opts.format = app.format;
     let text = match render(&p.messages, &p.opts) {
         Ok(t) => t,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),

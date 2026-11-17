@@ -60,8 +60,51 @@ impl std::str::FromStr for Effort {
     }
 }
 
+/// Which model's chat format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    /// Qwen3.5 / Qwen3.8 (`<|im_start|>`, `<think>`).
+    #[default]
+    Qwen,
+    /// Gemma 4 (`<|turn>`, `<|channel>thought`).
+    Gemma4,
+}
+
+impl Format {
+    /// The format of the model `cfg` describes.
+    pub fn of(cfg: &crate::Config) -> Self {
+        if cfg.gemma.is_some() { Format::Gemma4 } else { Format::Qwen }
+    }
+
+    /// The tokens that end a reply.
+    pub fn stop_tokens(self) -> &'static [&'static str] {
+        match self {
+            Format::Qwen => &["<|im_end|>", "<|endoftext|>"],
+            Format::Gemma4 => &["<turn|>", "<eos>"],
+        }
+    }
+
+    /// A reply's thinking (if it has one) and answer, both trimmed.
+    pub fn split_reasoning(self, text: &str) -> (Option<String>, String) {
+        let end = match self {
+            Format::Qwen => "</think>",
+            Format::Gemma4 => "<channel|>",
+        };
+        match text.split_once(end) {
+            Some((r, c)) => {
+                let r = r.trim_start().strip_prefix("<|channel>").unwrap_or(r.trim_start());
+                let r = r.strip_prefix("thought").unwrap_or(r);
+                (Some(r.trim().to_string()), c.trim().to_string())
+            }
+            None => (None, text.trim().to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatOptions {
+    /// The model's format ([`Format::of`]).
+    pub format: Format,
     pub enable_thinking: bool,
     pub effort: Effort,
     /// Keep the thinking of earlier turns (otherwise only that of the turns after the last user message).
@@ -73,6 +116,7 @@ pub struct ChatOptions {
 impl Default for ChatOptions {
     fn default() -> Self {
         ChatOptions {
+            format: Format::Qwen,
             enable_thinking: true,
             effort: Effort::XHigh,
             preserve_thinking: true,
@@ -93,6 +137,9 @@ fn trim(s: &str) -> &str {
 pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     if messages.is_empty() {
         bail!("No messages provided.");
+    }
+    if opts.format == Format::Gemma4 {
+        return render_gemma4(messages, opts);
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
         (true, Effort::XHigh) => XHIGH,
@@ -155,9 +202,81 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     Ok(out)
 }
 
+/// Gemma 4's template (its `chat_template` without tools and media): `<bos>`, a system turn
+/// when there is a system message or thinking (`<|think|>` first), the turns, and the model's
+/// turn to come, with an empty thought channel when not thinking. A model turn after the
+/// last user turn shows its thinking (as `<|channel>thought\n..<channel|>`).
+fn render_gemma4(messages: &[Message], opts: &ChatOptions) -> Result<String> {
+    let mut out = String::from("<bos>");
+    let (system, rest) = match messages.split_first() {
+        Some((m, rest)) if m.role == Role::System => (Some(m.content.trim()), rest),
+        _ => (None, messages),
+    };
+    if opts.enable_thinking || system.is_some() {
+        out += "<|turn>system\n";
+        if opts.enable_thinking {
+            out += "<|think|>\n";
+        }
+        out += system.unwrap_or("");
+        out += "<turn|>\n";
+    }
+    let last_user = rest.iter().rposition(|m| m.role == Role::User);
+    if last_user.is_none() {
+        bail!("No user query found in messages.");
+    }
+    for (i, m) in rest.iter().enumerate() {
+        match m.role {
+            Role::System => bail!("System message must be at the beginning."),
+            Role::User => {
+                out += "<|turn>user\n";
+                out += m.content.trim();
+                out += "<turn|>\n";
+            }
+            Role::Assistant => {
+                out += "<|turn>model\n";
+                if let Some(r) = m.reasoning.as_deref().filter(|r| !r.is_empty() && Some(i) > last_user) {
+                    out += "<|channel>thought\n";
+                    out += r;
+                    out += "\n<channel|>";
+                }
+                out += &Format::Gemma4.split_reasoning(&m.content).1;
+                out += "<turn|>\n";
+            }
+        }
+    }
+    if opts.add_generation_prompt {
+        out += "<|turn>model\n";
+        if !opts.enable_thinking {
+            out += "<|channel>thought\n<channel|>";
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemma4_turns() {
+        let opts = ChatOptions { format: Format::Gemma4, enable_thinking: false, ..Default::default() };
+        let m =
+            [Message::system(" You help. "), Message::user("Hi "), Message::assistant("Hello"), Message::user("Bye")];
+        assert_eq!(
+            render(&m, &opts).unwrap(),
+            "<bos><|turn>system\nYou help.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n\
+             <|turn>user\nBye<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        );
+        let think = ChatOptions { enable_thinking: true, ..opts };
+        assert_eq!(
+            render(&m[1..2], &think).unwrap(),
+            "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+        );
+        assert_eq!(
+            Format::Gemma4.split_reasoning("<|channel>thought\nhmm\n<channel|>Yes."),
+            (Some("hmm".to_string()), "Yes.".to_string())
+        );
+    }
 
     #[test]
     fn plain_conversation() {

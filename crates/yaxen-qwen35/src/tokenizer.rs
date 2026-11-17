@@ -1,8 +1,12 @@
-//! The Qwen byte-level BPE tokenizer, read from an HF `tokenizer.json` or from GGUF metadata.
+//! The BPE tokenizers: Qwen's byte-level one, read from an HF `tokenizer.json` or from GGUF
+//! metadata, and Gemma 4's SentencePiece-style one (GGUF `gemma4`).
 //!
-//! Encoding: split the text on the added tokens (`<|im_start|>`, `<think>`, ...), normalize the
-//! rest to NFC, cut it into pieces with the pre-tokenizer's regular expression, map each piece's
-//! bytes to the byte-level alphabet and merge pairs by rank.
+//! Encoding: split the text on the added tokens (`<|im_start|>`, `<think>`, ...), then
+//! - byte-level: normalize the rest to NFC, cut it into pieces with the pre-tokenizer's regular
+//!   expression, map each piece's bytes to the byte-level alphabet and merge pairs by rank;
+//! - SentencePiece-style: spaces become `▁`, the text is cut only into runs of newlines and of
+//!   other characters, and a run's characters (bytes, `<0xXX>`, for one the vocabulary lacks)
+//!   are merged by rank; a run of newlines that is a token is that token.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -49,9 +53,19 @@ fn pair(l: u32, r: u32) -> u64 {
     (l as u64) << 32 | r as u64
 }
 
+/// How a tokenizer turns text into the symbols it merges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    ByteLevel,
+    SentencePiece,
+}
+
 pub struct Tokenizer {
-    /// The id of the single-byte token of each byte.
+    kind: Kind,
+    /// The id of the single-byte token of each byte (`<0xXX>` for SentencePiece).
     byte_ids: [u32; 256],
+    /// A character's token (SentencePiece).
+    char_ids: HashMap<String, u32>,
     /// `(left, right) -> (rank, merged)`
     merges: PairMap,
     /// The bytes each id stands for (empty for unused ids).
@@ -125,7 +139,66 @@ impl Tokenizer {
             map.entry(pair(li, ri)).or_insert((rank as u32, mi));
         }
         let re = Regex::new(PATTERN).context("pre-tokenizer pattern")?;
-        Ok(Tokenizer { byte_ids, merges: map, bytes, added, is_special, re })
+        Ok(Tokenizer {
+            kind: Kind::ByteLevel,
+            byte_ids,
+            char_ids: HashMap::new(),
+            merges: map,
+            bytes,
+            added,
+            is_special,
+            re,
+        })
+    }
+
+    /// A SentencePiece-style BPE (Gemma 4) from its vocabulary (`token -> id`, spaces as `▁`),
+    /// its byte tokens (`<0xXX>`), the merges (best first) and the added tokens.
+    pub fn new_sentencepiece(
+        vocab: &[(String, u32)],
+        byte_tokens: &[(String, u32)],
+        merges: &[(String, String)],
+        added: Vec<AddedToken>,
+    ) -> Result<Self> {
+        let size = vocab
+            .iter()
+            .chain(byte_tokens)
+            .map(|v| v.1)
+            .chain(added.iter().map(|a| a.id))
+            .max()
+            .context("empty vocabulary")? as usize
+            + 1;
+        let by_str: HashMap<String, u32> = vocab.iter().cloned().collect();
+        let mut bytes = vec![Vec::new(); size];
+        for (tok, id) in vocab {
+            bytes[*id as usize] = tok.replace('▁', " ").into_bytes();
+        }
+        let mut byte_ids = [u32::MAX; 256];
+        for (tok, id) in byte_tokens {
+            let b = tok
+                .strip_prefix("<0x")
+                .and_then(|t| t.strip_suffix('>'))
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .with_context(|| format!("byte token {tok:?}"))?;
+            byte_ids[b as usize] = *id;
+            bytes[*id as usize] = vec![b];
+        }
+        ensure!(byte_ids.iter().all(|&i| i != u32::MAX), "the vocabulary lacks some byte tokens");
+        let mut is_special = vec![false; size];
+        for a in &added {
+            bytes[a.id as usize] = a.content.as_bytes().to_vec();
+            is_special[a.id as usize] = a.special;
+        }
+        let mut map = PairMap::default();
+        for (rank, (l, r)) in merges.iter().enumerate() {
+            let joined = format!("{l}{r}");
+            let (Some(&li), Some(&ri), Some(&mi)) = (by_str.get(l), by_str.get(r), by_str.get(&joined)) else {
+                continue;
+            };
+            map.entry(pair(li, ri)).or_insert((rank as u32, mi));
+        }
+        let char_ids = by_str.into_iter().filter(|(t, _)| t.chars().count() == 1 || t.starts_with('\n')).collect();
+        let re = Regex::new(PATTERN).context("pre-tokenizer pattern")?;
+        Ok(Tokenizer { kind: Kind::SentencePiece, byte_ids, char_ids, merges: map, bytes, added, is_special, re })
     }
 
     /// From the text of an HF `tokenizer.json` (a BPE model with the byte-level pre-tokenizer).
@@ -179,7 +252,10 @@ impl Tokenizer {
     /// tokens), 5 unused padding.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.meta.get("tokenizer.ggml.model").and_then(Meta::as_str).unwrap_or("");
-        ensure!(model == "gpt2", "GGUF tokenizer {model:?} is not supported (expected gpt2)");
+        if model == "gemma4" {
+            return Self::from_gguf_gemma4(g);
+        }
+        ensure!(model == "gpt2", "GGUF tokenizer {model:?} is not supported (expected gpt2 or gemma4)");
         let pre = g.meta.get("tokenizer.ggml.pre").and_then(Meta::as_str).unwrap_or("");
         ensure!(pre == "qwen35", "GGUF pre-tokenizer {pre:?} is not supported (expected qwen35)");
         let arr = |k: &str| match g.meta.get(k) {
@@ -208,6 +284,39 @@ impl Tokenizer {
             })
             .collect::<Result<Vec<_>>>()?;
         Self::new(&vocab, &merges, added)
+    }
+
+    /// Gemma 4's (`tokenizer.ggml.model` `gemma4`): token types 1 normal, 3 control and 4
+    /// user-defined (added tokens), 6 bytes; a merge is `left right`, cut at the first space
+    /// after its first character (as llama.cpp does).
+    fn from_gguf_gemma4(g: &Gguf) -> Result<Self> {
+        let arr = |k: &str| match g.meta.get(k) {
+            Some(Meta::Array(v)) => Ok(v),
+            _ => bail!("GGUF metadata {k} missing"),
+        };
+        let (tokens, types) = (arr("tokenizer.ggml.tokens")?, arr("tokenizer.ggml.token_type")?);
+        ensure!(tokens.len() == types.len(), "GGUF token and type arrays differ in length");
+        let (mut vocab, mut byte_tokens, mut added) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, (t, ty)) in tokens.iter().zip(types).enumerate() {
+            let s = t.as_str().unwrap_or_default().to_string();
+            match ty.as_f64().unwrap_or(1.0) as i32 {
+                1 => vocab.push((s, id as u32)),
+                3 => added.push(AddedToken { content: s, id: id as u32, special: true }),
+                4 => added.push(AddedToken { content: s, id: id as u32, special: false }),
+                6 => byte_tokens.push((s, id as u32)),
+                _ => {}
+            }
+        }
+        let merges = arr("tokenizer.ggml.merges")?
+            .iter()
+            .map(|m| {
+                let s = m.as_str().context("GGUF merge entry")?;
+                let first = s.chars().next().map_or(0, char::len_utf8);
+                let sp = s[first..].find(' ').context("merge without a space")? + first;
+                Ok((s[..sp].to_string(), s[sp + 1..].to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::new_sentencepiece(&vocab, &byte_tokens, &merges, added)
     }
 
     pub fn added_tokens(&self) -> &[AddedToken] {
@@ -261,6 +370,9 @@ impl Tokenizer {
         if text.is_empty() {
             return;
         }
+        if self.kind == Kind::SentencePiece {
+            return self.encode_sentencepiece(text, out);
+        }
         let owned;
         let text = if is_nfc_quick(text.chars()) == IsNormalized::Yes {
             text
@@ -280,6 +392,33 @@ impl Tokenizer {
         }
         if last < text.len() {
             self.encode_piece(&text[last..], out);
+        }
+    }
+
+    /// SentencePiece-style: spaces as `▁`, runs of newlines and of other characters, each run's
+    /// characters merged (a run of newlines that is a token as it is).
+    fn encode_sentencepiece(&self, text: &str, out: &mut Vec<u32>) {
+        let text = text.replace(' ', "▁");
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let nl = rest.starts_with('\n');
+            let end = rest.find(|c: char| (c == '\n') != nl).unwrap_or(rest.len());
+            let (run, tail) = rest.split_at(end);
+            rest = tail;
+            if nl && let Some(&id) = self.char_ids.get(run) {
+                out.push(id);
+                continue;
+            }
+            let mut ids = Vec::with_capacity(run.len());
+            let mut buf = [0u8; 4];
+            for c in run.chars() {
+                match self.char_ids.get(&*c.encode_utf8(&mut buf)) {
+                    Some(&id) => ids.push(id),
+                    None => ids.extend(c.encode_utf8(&mut buf).bytes().map(|b| self.byte_ids[b as usize])),
+                }
+            }
+            self.merge(&mut ids);
+            out.extend(ids);
         }
     }
 

@@ -16,6 +16,9 @@ enum Data {
     Borrowed(TensorRef),
     Bf16(Vec<u16>),
     F32(Vec<f32>),
+    /// A GGUF file's blocks, dequantized a row at a time when read (a large quantized model
+    /// as f32 would not fit in memory).
+    Quant(TensorRef),
 }
 
 impl Mat {
@@ -23,12 +26,15 @@ impl Mat {
     pub fn from_tensor(t: &TensorRef) -> anyhow::Result<Self> {
         anyhow::ensure!(t.shape.len() == 2, "expected a matrix, got shape {:?}", t.shape);
         let (n, k) = (t.shape[0], t.shape[1]);
+        use yaxen_model::ggml::GgmlType;
         let data = if t.as_bf16().is_some() {
             Data::Borrowed(t.clone())
-        } else if t.dtype == yaxen_model::ggml::GgmlType::Bf16 {
+        } else if t.dtype == GgmlType::Bf16 {
             Data::Bf16(t.to_bf16_vec())
-        } else {
+        } else if matches!(t.dtype, GgmlType::F32 | GgmlType::F16) {
             Data::F32(t.to_f32_vec())
+        } else {
+            Data::Quant(t.clone())
         };
         Ok(Mat { n, k, data })
     }
@@ -41,7 +47,7 @@ impl Mat {
         let bf16 = |m: &Mat| match &m.data {
             Data::Borrowed(t) => Some(t.as_bf16().unwrap().to_vec()),
             Data::Bf16(v) => Some(v.clone()),
-            Data::F32(_) => None,
+            Data::F32(_) | Data::Quant(_) => None,
         };
         let data = match parts.iter().map(bf16).collect::<Option<Vec<_>>>() {
             Some(rows) => Data::Bf16(rows.concat()),
@@ -66,6 +72,7 @@ impl Mat {
             Data::Borrowed(t) => t.bytes().len(),
             Data::Bf16(v) => v.len() * 2,
             Data::F32(v) => v.len() * 4,
+            Data::Quant(t) => t.bytes().len(),
         }
     }
 
@@ -76,6 +83,7 @@ impl Mat {
             Data::Borrowed(t) => bf16_row(&t.as_bf16().unwrap()[i * k..(i + 1) * k], out),
             Data::Bf16(v) => bf16_row(&v[i * k..(i + 1) * k], out),
             Data::F32(v) => out.copy_from_slice(&v[i * k..(i + 1) * k]),
+            Data::Quant(t) => out.copy_from_slice(&t.row_f32(i)),
         }
     }
 }
@@ -164,6 +172,12 @@ pub fn route(logits: &[f32], used: usize) -> Vec<(usize, f32)> {
     let e: Vec<f32> = idx.iter().map(|&i| (logits[i] - top).exp()).collect();
     let sum: f32 = e.iter().sum();
     idx.into_iter().zip(e).map(|(i, v)| (i, v / sum)).collect()
+}
+
+/// GELU with tanh's approximation.
+pub fn gelu(x: f32) -> f32 {
+    const C: f32 = 0.797_884_6; // sqrt(2 / pi)
+    0.5 * x * (1.0 + (C * (x + 0.044715 * x * x * x)).tanh())
 }
 
 pub fn silu(x: f32) -> f32 {

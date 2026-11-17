@@ -47,9 +47,32 @@ impl Pass {
     }
 }
 
+/// The activation of a gated MLP: `act(gate) * up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Silu,
+    /// GELU, tanh's approximation (Gemma's `gelu_pytorch_tanh`, ggml's `gelu`).
+    Gelu,
+}
+
+/// A plain attention layer (Gemma 4): no output gate, values RMS-normalized (without a
+/// weight), the scores not scaled by `1 / sqrt(head_dim)` but by `scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttnSpec {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    /// Keys at most this many positions back (the query's own included); `None`: all.
+    pub window: Option<usize>,
+    /// The store's second RoPE table (Gemma's global layers) rather than the first.
+    pub global_rope: bool,
+    pub scale: f32,
+}
+
 /// The routed experts of a mixture-of-experts layer (`crate::config::Moe`).
 pub struct MoeWeights<W> {
-    /// `[experts + 1, hidden]`: the router's rows, then the shared expert's gate.
+    /// `[experts + 1, hidden]`: the router's rows, then the shared expert's gate (`[experts,
+    /// hidden]` without one, `shared_gate` false).
     pub router: W,
     /// `[experts * 2 * expert_ff, hidden]`: per expert, its gate rows then its up rows.
     pub gate_up: W,
@@ -57,6 +80,11 @@ pub struct MoeWeights<W> {
     pub down: W,
     pub experts: usize,
     pub used: usize,
+    pub act: Act,
+    /// A factor per expert on its output (Gemma 4), `[experts]`.
+    pub expert_scale: Option<W>,
+    /// The router has the shared expert's gate as its last row.
+    pub shared_gate: bool,
 }
 
 /// The small tensors of a Gated DeltaNet layer, beside its matrices.
@@ -129,13 +157,24 @@ pub trait QwenOps {
     fn matmul(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// `silu(g) * u` where `[g | u] = x · wᵀ` for a matrix stacked as `[gate; up]`.
     fn matmul_glu(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
+    /// [`QwenOps::matmul_glu`] with the activation `act`.
+    fn matmul_glu_act(&mut self, x: &Self::Tensor, w: &Self::Weight, act: Act) -> Self::Tensor;
+    /// `x *= s`.
+    fn scale(&mut self, x: &mut Self::Tensor, s: f32);
     /// The given rows of `x`.
     fn select_rows(&mut self, x: &Self::Tensor, rows: &[usize]) -> Self::Tensor;
-    /// A mixture-of-experts layer on `x` `[rows, hidden]`: with `l = x · routerᵀ`, the
+    /// A mixture-of-experts layer on `x` `[rows, hidden]`: with `l = router_x · routerᵀ`, the
     /// `used` experts of the largest `l[..experts]` (ties to the lower index), each
-    /// `down_e · silu(gate_e · x) * (up_e · x)` weighted by the softmax of their logits,
-    /// summed, plus `sigmoid(l[experts]) * shared` (the shared expert's output).
-    fn moe(&mut self, x: &Self::Tensor, w: &MoeWeights<Self::Weight>, shared: &Self::Tensor) -> Self::Tensor;
+    /// `scale_e * down_e · act(gate_e · x) * (up_e · x)` weighted by the softmax of their
+    /// logits, summed, plus `sigmoid(l[experts]) * shared` (the shared expert's output, with
+    /// `shared_gate`).
+    fn moe(
+        &mut self,
+        x: &Self::Tensor,
+        router_x: &Self::Tensor,
+        w: &MoeWeights<Self::Weight>,
+        shared: Option<&Self::Tensor>,
+    ) -> Self::Tensor;
 
     /// Gated DeltaNet layer `lin` (counting DeltaNet layers only) from its projections:
     /// `qkv` `[rows, conv_dim]`, `z` `[rows, v_heads * v_dim]` and `ba` `[rows, 2 * v_heads]`
@@ -167,6 +206,25 @@ pub trait QwenOps {
         q: &Self::Tensor,
         k: &Self::Tensor,
         v: &Self::Tensor,
+        q_norm: &Self::Weight,
+        k_norm: &Self::Weight,
+    ) -> Self::Tensor;
+
+    /// Attention layer `layer` (counting attention layers) of `spec` from its projections: `q`
+    /// `[rows, heads * head_dim]`, `k` `[rows, kv_heads * head_dim]` and `v` likewise (`None`:
+    /// the keys' projection, before their norm and RoPE). Normalises q and k (with their
+    /// weights) and v (without), rotates q and k, writes the rows' K and V to the arena (a
+    /// slot holds `Config::kv_dim` values), attends causally within `spec.window`, and returns
+    /// `[rows, heads * head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &mut self,
+        store: &mut Self::Store,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: Option<&Self::Tensor>,
         q_norm: &Self::Weight,
         k_norm: &Self::Weight,
     ) -> Self::Tensor;
