@@ -1,12 +1,15 @@
 //! `yaxen chat MODEL [options] [PROMPT]`: a conversation in the terminal.
 //! `yaxen serve MODEL [--addr HOST:PORT]`: an OpenAI-compatible HTTP API (`/v1/chat/completions`,
 //! `/v1/models`).
+//! `yaxen summarize MODEL FILE [-o OUT.md]`: a summary of a PDF, EPUB or text file.
 //!
 //! MODEL is a GGUF file or an HF checkpoint directory of a Qwen3.5 / Qwen3.8 model. The model
 //! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
 
+mod doc;
 mod load;
 mod server;
+mod summarize;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -27,6 +30,13 @@ enum Cmd {
         /// the prompt.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
+    },
+    /// Summarize a PDF, EPUB or text file (in Markdown: the whole, then part by part).
+    Summarize {
+        #[command(flatten)]
+        load: LoadArgs,
+        #[command(flatten)]
+        args: summarize::SummarizeArgs,
     },
     /// Serve the OpenAI chat API.
     Serve {
@@ -101,6 +111,7 @@ fn main() -> anyhow::Result<()> {
             let args = yaxen_qwen35::repl::Args::parse(argv.into_iter(), &[])?;
             load::chat(&load, &args)
         }
+        Cmd::Summarize { load, args } => summarize::run(&load, &args),
         Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
     }
 }

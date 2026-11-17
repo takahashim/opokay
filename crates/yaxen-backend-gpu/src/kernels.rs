@@ -497,8 +497,8 @@ impl KernelCache {
         KernelCache { kernels: HashMap::new(), settings, log }
     }
 
-    /// The settings kernels compile with.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The settings kernels compile with (for the test hooks that compile WGSL of their own).
+    #[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
     pub(crate) fn settings(&self) -> CompileSettings {
         self.settings
     }

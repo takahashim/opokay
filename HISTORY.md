@@ -1090,3 +1090,27 @@ gate/up が Q4_K、down が Q5_K、共有エキスパートと attention が Q8_
   (12,269 トークン) の読み込みは 35B-A3B で 41.0 → 34.4 s (llama-server 37.3 s)。
 - 足したもの: `GpuBackend::debug_time_wgsl` と `debug_run_wgsl` (任意の WGSL の時間と結果、テスト用)、`tests/coop_probe.rs`、
   `YAXEN_ATTN_COOP=0` (前のカーネル)。
+
+### 8.34 PDF と EPUB の要約 (`yaxen summarize`) (2026-11-17)
+
+ユーザーの用途 (日本語の PDF や EPUB の理解と要約) のための仕組み。`yaxen summarize MODEL FILE [-o OUT.md]`。
+
+- 読み込み (`crates/yaxen/src/doc.rs`):
+  - PDF は poppler の `pdftotext -enc UTF-8` で、ページ (改ページ文字) ごとの節にする。行は段落につなぎ直す (日本語は改行を
+    消し、ラテン文字は空白)。ページの最長の行の 8 割に満たない行 (見出し、段落の終わり) と空行で段落を切る。題は `pdfinfo` の
+    Title。文字がページあたり 20 字に満たなければスキャンした PDF とみなし、OCR (NDL OCR-Lite など) の出力のテキストを渡すよう
+    案内して止める。
+  - EPUB は zip (`zip` クレート 8) の `META-INF/container.xml` → OPF の manifest と spine の順に XHTML を読む。`h1`〜`h5` で章に
+    分け (青空文庫の XHTML は章が `h4`)、本文の無い見出しは次の章の題に足す。ルビの読み (`rt`、`rp`)、`script`、`style` は
+    落とし、`p`、`br`、`div` などで改行。題は `dc:title`。XML は小さな字句解析で読む (依存を増やさない)。
+  - それ以外は UTF-8 のテキスト。
+- 要約 (`crates/yaxen/src/summarize.rs`): 節を順に `--part-tokens` (12000) 以下、同じくらいの大きさの部分にまとめる (部分の数を先に
+  決める。長い節は段落、行、文字の順で切る)。部分ごとに「話の流れや主張、事実・数値・人物を落とさず 400 字程度」で要約し、部分の
+  要約から全体 (800 字程度の段落と 5〜10 項目の箇条書き) を書く。部分の要約が `--part-tokens` を超えれば、半分の大きさの組に分けて
+  まとめ直す (段階的)。システムプロンプトで本文にないことを書かないよう指示。温度 0.7、top_p 0.8、top_k 20、thinking なし。
+  出力は Markdown (全体、部分ごと)。`--dry-run` で分け方だけを見る。
+- 試し (35B-A3B Q4_K_M、2 段の出力):
+  - 青空文庫の坊っちゃんの XHTML (ルビ 343 箇所) から作った EPUB: 11 節、56,776 トークン、6 部分 (8.5k〜11.3k)。部分ごとに 30〜46 s、
+    全体 43 s、読み込みを含め 5 分 6 秒。筋はおおむね正しいが細部に誤り (「高知を去り」「赤シャツこと校長」など)。
+  - 1〜3 章を pycairo で組んだ 11 ページの PDF: 12,174 トークン、2 部分、計 1 分 22 秒 (読み込み 21 s を含む)。
+  - 黒い四角だけの PDF は OCR の案内で止まる。

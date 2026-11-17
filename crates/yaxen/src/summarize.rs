@@ -1,0 +1,382 @@
+//! `yaxen summarize MODEL FILE`: a summary of a PDF, EPUB or text file, in Markdown.
+//!
+//! The document's sections (`doc`) are grouped, in order, into parts of at most
+//! `--part-tokens` tokens (a section too long for one is split at its paragraphs). Each part
+//! is summarized on its own, then the parts' summaries together give the summary of the
+//! whole (in rounds, if they are too long for one prompt). A document of one part is
+//! summarized in one prompt.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Result, ensure};
+use clap::Args;
+use yaxen_qwen35::chat::{ChatOptions, Message, render};
+use yaxen_qwen35::engine::{Engine, Event, Request};
+use yaxen_qwen35::{QwenOps, SamplerConfig, StreamDecoder, Tokenizer};
+
+use crate::LoadArgs;
+use crate::doc::{self, Document, Section};
+use crate::load::{OnModel, with_model};
+
+#[derive(Args, Clone)]
+pub struct SummarizeArgs {
+    /// The document: `.pdf` (its text, through poppler's `pdftotext`), `.epub`, or a UTF-8
+    /// text file (an OCR's output, for instance).
+    pub file: PathBuf,
+    /// Tokens of the document in one part (the model reads each part in one prompt).
+    #[arg(long, default_value_t = 12000)]
+    pub part_tokens: usize,
+    /// About how many characters each part's summary takes.
+    #[arg(long, default_value_t = 400)]
+    pub part_chars: usize,
+    /// About how many characters the summary of the whole takes.
+    #[arg(long, default_value_t = 800)]
+    pub summary_chars: usize,
+    /// More to ask of every summary (what to focus on, the language, ...).
+    #[arg(long)]
+    pub instruction: Option<String>,
+    /// Let the model think before each summary (slower).
+    #[arg(long)]
+    pub think: bool,
+    #[arg(long, default_value_t = 0.7)]
+    pub temp: f32,
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Write the Markdown here instead of to stdout.
+    #[arg(long, short)]
+    pub out: Option<PathBuf>,
+    /// Only show the parts the document is read in (without loading the model).
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// A part of the document: its label (the first and last headings or pages) and text.
+#[derive(Debug, Clone, PartialEq)]
+struct Part {
+    label: String,
+    text: String,
+    tokens: usize,
+}
+
+const SYSTEM: &str = "あなたは文書を正確に要約するアシスタントです。本文に書かれていないことは書かず、固有名詞や数値は本文のとおりに書いてください。";
+
+pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
+    let doc = doc::open(&args.file)?;
+    let tok = yaxen_qwen35::repl::tokenizer(&load.model)?;
+    let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+    let total: usize = parts.iter().map(|p| p.tokens).sum();
+    eprintln!(
+        "[{}: 「{}」, {} sections, {total} tokens in {} part{}]",
+        args.file.display(),
+        doc.title,
+        doc.sections.len(),
+        parts.len(),
+        if parts.len() == 1 { "" } else { "s" }
+    );
+    if args.dry_run {
+        for (i, p) in parts.iter().enumerate() {
+            let head: String = p.text.chars().take(60).collect::<String>().replace('\n', " ");
+            println!("{}. {} ({} tokens): {head}…", i + 1, p.label, p.tokens);
+        }
+        return Ok(());
+    }
+    // (the longest prompt: a part and the instructions)
+    let need = args.part_tokens + 1024 + max_new(args, args.summary_chars);
+    ensure!(
+        need <= load.kv_tokens,
+        "a part of {} tokens and its summary need --kv-tokens of at least {need}",
+        args.part_tokens
+    );
+    struct Job<'a>(&'a SummarizeArgs, Tokenizer, Document, Vec<Part>);
+    impl OnModel for Job<'_> {
+        type Out = String;
+        fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<String> {
+            let Job(args, tok, doc, parts) = self;
+            summarize(&mut Gen { engine: &mut engine, tok: &tok, args }, args, &doc, &parts)
+        }
+    }
+    let load = LoadArgs { slots: 1, ..load.clone() };
+    let md = with_model(&load, Job(args, tok, doc, parts))?;
+    match &args.out {
+        Some(p) => {
+            std::fs::write(p, &md)?;
+            eprintln!("[written to {}]", p.display());
+        }
+        None => {
+            print!("{md}");
+            std::io::stdout().flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Tokens a summary of about `chars` characters may take (a Japanese character is about
+/// 0.7 tokens; the rest is room), with room for the thinking if any.
+fn max_new(args: &SummarizeArgs, chars: usize) -> usize {
+    chars * 2 + 512 + if args.think { 4096 } else { 0 }
+}
+
+/// The sections in order as parts of at most `limit` tokens (`count` counts them), as few as
+/// that takes and about the same size: whole sections where they fit, a longer one in pieces
+/// of its paragraphs (or of its lines, or of its characters, where a paragraph alone is
+/// longer).
+fn split(sections: &[Section], limit: usize, count: &dyn Fn(&str) -> usize) -> Vec<Part> {
+    // The pieces: (label, text, tokens), none longer than `limit`.
+    let mut pieces: Vec<(String, String, usize)> = Vec::new();
+    for (i, s) in sections.iter().enumerate() {
+        let label = s.title.clone().unwrap_or_else(|| format!("{}", i + 1));
+        let n = count(&s.text);
+        if n <= limit {
+            pieces.push((label, s.text.clone(), n));
+            continue;
+        }
+        for (j, t) in pieces_of(&s.text, limit, count).into_iter().enumerate() {
+            let n = count(&t);
+            pieces.push((format!("{label} ({})", j + 1), t, n));
+        }
+    }
+    // (as many parts as `limit` needs, of about the same size)
+    let total: usize = pieces.iter().map(|p| p.2).sum();
+    let target = total.div_ceil(total.div_ceil(limit.max(1)).max(1));
+    let cap = limit.min(target + target / 8);
+    let mut parts: Vec<Part> = Vec::new();
+    let mut first: Option<String> = None;
+    let mut last = String::new();
+    let mut text = String::new();
+    let mut tokens = 0;
+    let mut close = |first: &mut Option<String>, last: &str, text: &mut String, tokens: &mut usize| {
+        if let Some(f) = first.take() {
+            let label = if f == last { f } else { format!("{f} 〜 {last}") };
+            parts.push(Part { label, text: std::mem::take(text), tokens: *tokens });
+        }
+        *tokens = 0;
+    };
+    for (label, t, n) in pieces {
+        if tokens > 0 && tokens + n > cap {
+            close(&mut first, &last, &mut text, &mut tokens);
+        }
+        if first.is_none() {
+            first = Some(label.clone());
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&t);
+        tokens += n;
+        last = label;
+    }
+    close(&mut first, &last, &mut text, &mut tokens);
+    parts
+}
+
+/// `text` in pieces of at most `limit` tokens, cut between paragraphs, else lines, else
+/// characters.
+fn pieces_of(text: &str, limit: usize, count: &dyn Fn(&str) -> usize) -> Vec<String> {
+    for sep in ["\n\n", "\n"] {
+        let units: Vec<&str> = text.split(sep).collect();
+        if units.len() > 1 && units.iter().all(|u| count(u) <= limit) {
+            let mut out: Vec<String> = Vec::new();
+            let mut cur = String::new();
+            for u in units {
+                let joined = if cur.is_empty() { u.to_string() } else { format!("{cur}{sep}{u}") };
+                if !cur.is_empty() && count(&joined) > limit {
+                    out.push(std::mem::replace(&mut cur, u.to_string()));
+                } else {
+                    cur = joined;
+                }
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            return out;
+        }
+        if units.len() > 1 {
+            // (some paragraph is too long alone: cut each as needed)
+            return units.iter().flat_map(|u| pieces_of(u, limit, count)).collect();
+        }
+    }
+    // One line longer than `limit`: by characters, about `limit` tokens' worth each.
+    let chars: Vec<char> = text.chars().collect();
+    let per = (chars.len() * limit / count(text).max(1)).max(1);
+    chars.chunks(per).map(|c| c.iter().collect()).collect()
+}
+
+/// Generation of one reply at a time on the engine.
+struct Gen<'a, B: QwenOps> {
+    engine: &'a mut Engine<B>,
+    tok: &'a Tokenizer,
+    args: &'a SummarizeArgs,
+}
+
+impl<B: QwenOps> Gen<'_, B> {
+    /// The reply to `user` (after the system prompt), its thinking left out, and the seconds
+    /// it took; with `echo` it goes to stderr as it comes.
+    fn ask(&mut self, user: &str, max_new: usize, echo: bool) -> Result<(String, f64)> {
+        let tok = self.tok;
+        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
+        let opts = ChatOptions { enable_thinking: self.args.think, ..Default::default() };
+        let prompt = tok.encode(&render(&[Message::system(SYSTEM), Message::user(user)], &opts)?);
+        let sampler = SamplerConfig {
+            temperature: self.args.temp,
+            top_p: 0.8,
+            top_k: 20,
+            seed: self.args.seed,
+            ..SamplerConfig::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.engine.submit(Request { prompt, sampler, max_new, stop }, Box::new(move |ev| tx.send(ev).is_ok()));
+        let start = Instant::now();
+        let (mut out, mut dec) = (Vec::new(), StreamDecoder::new());
+        while self.engine.busy() {
+            self.engine.step()?;
+            for ev in rx.try_iter() {
+                match ev {
+                    Event::Token(t) => {
+                        out.push(t);
+                        if echo {
+                            eprint!("{}", dec.push(tok, t, false));
+                        }
+                    }
+                    Event::Error(e) => anyhow::bail!("{e}"),
+                    Event::Done { .. } => {}
+                }
+            }
+        }
+        if echo {
+            eprintln!("{}", dec.finish());
+        }
+        let text = tok.decode(&out, true);
+        let reply = text.split_once("</think>").map_or(text.as_str(), |(_, r)| r).trim().to_string();
+        Ok((reply, start.elapsed().as_secs_f64()))
+    }
+}
+
+fn extra(args: &SummarizeArgs) -> String {
+    args.instruction.as_ref().map_or(String::new(), |i| format!("\n{i}"))
+}
+
+fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, parts: &[Part]) -> Result<String> {
+    let title = &doc.title;
+    let name = args.file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let total: usize = parts.iter().map(|p| p.tokens).sum();
+    let whole = |chars: usize| {
+        format!(
+            "文書全体の要約を{chars}字程度で書いてください。続けて、主な論点や出来事を5〜10項目の箇条書きにしてください。\
+             見出し（「要約」「箇条書き」など）は付けず、要約の段落、空行、箇条書きの順に書いてください。"
+        )
+    };
+    let mut md = format!("# 「{title}」の要約\n\n({name}、{total} トークン、{} 部分)\n\n", parts.len());
+    if parts.len() == 1 {
+        let user = format!(
+            "以下は「{title}」の本文です。{}{}\n\n---\n{}",
+            whole(args.summary_chars),
+            extra(args),
+            parts[0].text
+        );
+        let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), false)?;
+        eprintln!("[the whole, {} tokens: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count());
+        md.push_str(&s);
+        md.push('\n');
+        return Ok(md);
+    }
+    let mut sums: Vec<(String, String)> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let user = format!(
+            "以下は「{title}」の一部（{}/{}：{}）です。この部分の内容を、話の流れや主張、重要な事実・数値・人物を落とさずに、\
+             {}字程度で要約してください。前置きや見出しは不要です。{}\n\n---\n{}",
+            i + 1,
+            parts.len(),
+            p.label,
+            args.part_chars,
+            extra(args),
+            p.text
+        );
+        let (s, secs) = g.ask(&user, max_new(args, args.part_chars), false)?;
+        eprintln!(
+            "[{}/{}] {}: {} tokens -> {} characters ({secs:.1} s)",
+            i + 1,
+            parts.len(),
+            p.label,
+            p.tokens,
+            s.chars().count()
+        );
+        sums.push((p.label.clone(), s));
+    }
+    // The whole from the parts' summaries; in rounds while they are too long for one prompt.
+    let mut level = sums.clone();
+    loop {
+        let listing: Vec<String> = level.iter().map(|(l, s)| format!("### {l}\n{s}")).collect();
+        let joined = listing.join("\n\n");
+        let n = g.tok.encode(&joined).len();
+        if n <= args.part_tokens || level.len() <= 2 {
+            let user = format!(
+                "以下は「{title}」を前から順に区切って要約したものです。これをもとに{}部分要約にないことは書かないでください。{}\n\n---\n{joined}",
+                whole(args.summary_chars),
+                extra(args)
+            );
+            let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), false)?;
+            eprintln!("[the whole from {} summaries: {} characters in {secs:.1} s]", level.len(), s.chars().count());
+            md.push_str("## 全体\n\n");
+            md.push_str(&s);
+            md.push_str("\n\n## 部分ごとの要約\n");
+            for (i, (l, s)) in sums.iter().enumerate() {
+                md.push_str(&format!("\n### {}. {l}\n\n{s}\n", i + 1));
+            }
+            return Ok(md);
+        }
+        // (groups of summaries that fit in a prompt, each summarized again)
+        let sections: Vec<Section> =
+            level.iter().map(|(l, s)| Section { title: Some(l.clone()), text: s.clone() }).collect();
+        let groups = split(&sections, args.part_tokens / 2, &|s| g.tok.encode(s).len());
+        let mut next = Vec::new();
+        for grp in &groups {
+            let user = format!(
+                "以下は「{title}」の一部（{}）を区切って要約したものです。これらをまとめて{}字程度の要約にしてください。前置きや見出しは不要です。{}\n\n---\n{}",
+                grp.label,
+                args.part_chars * 2,
+                extra(args),
+                grp.text
+            );
+            let (s, secs) = g.ask(&user, max_new(args, args.part_chars * 2), false)?;
+            eprintln!("[{}: {} characters in {secs:.1} s]", grp.label, s.chars().count());
+            next.push((grp.label.clone(), s));
+        }
+        ensure!(next.len() < level.len(), "the summaries do not get shorter");
+        level = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sec(t: &str, text: &str) -> Section {
+        Section { title: Some(t.into()), text: text.into() }
+    }
+
+    #[test]
+    fn sections_group_into_parts() {
+        // (a character a token)
+        let count = |s: &str| s.chars().count();
+        let secs = [sec("一", "aaaa"), sec("二", "bbb"), sec("三", "cc"), sec("四", "dddddddddd")];
+        let parts = split(&secs, 8, &count);
+        let got: Vec<(&str, usize)> = parts.iter().map(|p| (p.label.as_str(), p.tokens)).collect();
+        assert_eq!(got, [("一 〜 二", 7), ("三", 2), ("四 (1)", 8), ("四 (2)", 2)]);
+        assert_eq!(parts[0].text, "aaaa\n\nbbb");
+        // (10 sections of 3 in parts of at most 20: two of 15, not 18 and 12)
+        let secs: Vec<Section> = (0..10).map(|i| sec(&i.to_string(), "xyz")).collect();
+        let sizes: Vec<usize> = split(&secs, 20, &count).iter().map(|p| p.tokens).collect();
+        assert_eq!(sizes, [15, 15]);
+    }
+
+    #[test]
+    fn long_sections_split_at_paragraphs() {
+        let count = |s: &str| s.chars().count();
+        let pieces = pieces_of("aaa\n\nbbb\n\ncc\n\nd", 8, &count);
+        assert_eq!(pieces, ["aaa\n\nbbb", "cc\n\nd"]);
+        let pieces = pieces_of("aaaaaa\nbbbbbb", 8, &count);
+        assert_eq!(pieces, ["aaaaaa", "bbbbbb"]);
+    }
+}
