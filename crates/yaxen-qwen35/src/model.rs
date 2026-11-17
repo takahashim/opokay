@@ -475,10 +475,13 @@ impl<B: QwenOps> Model<B> {
         // (a DeltaNet state cannot be resumed from the middle of another sequence)
         kv.set_prefix_reuse(false);
         let free_slots = (0..slots as u32).rev().collect();
+        // (longer passes for experts: more pairs per expert, so larger tiles of them on the
+        // GEMM, HISTORY 8.41; a dense model's prefill is no faster past 512)
+        let chunk = if cfg.moe.is_some() { 2048 } else { 512 };
         Ok(Model {
             cfg,
             backend: b,
-            chunk: 512,
+            chunk,
             embed,
             lm_head,
             head_t,

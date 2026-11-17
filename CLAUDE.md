@@ -30,12 +30,12 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - Q4_K_S 以外の量子化 (HISTORY 8.27、8.28): IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S も GPU で読める。UD-IQ3_XXS はデコード 1.15 倍、
   perplexity 23% 悪い。
 - MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30〜8.33): perplexity が llama.cpp と揃い、デコード 25 tok/s、プリフィル
-  4k で 412、12k で 371 tok/s (llama.cpp 372、339)。
+  4k で 449、12k で 393 tok/s (llama.cpp 372、339、HISTORY 8.41)。
   長い文書の要約向け。MTP 層はまだ読まない。
 - 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
   任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
-  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 414 / 389 / 351 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.40)。`chat`、`serve`、`summarize`、`review` で使える。
+  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 408 / 477 / 423 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.41。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
 - 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 

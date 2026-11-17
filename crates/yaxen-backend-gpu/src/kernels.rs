@@ -908,7 +908,9 @@ mod tests {
         let mut moe =
             vec![shaders::MOE_ROUTE.to_string(), shaders::MOE_COMBINE.to_string(), tiles, gemm_int::xquant_moe(1, 32)];
         for f in gemm_int::FORMATS.iter() {
-            moe.push(gemm_int::source_moe(f, 2, 1, true).replace("{SPAD}", &SCALE_PAD.to_string()));
+            for tn in [2, 4] {
+                moe.push(gemm_int::source_moe(f, tn, 1, true).replace("{SPAD}", &SCALE_PAD.to_string()));
+            }
         }
         for f in gemv_int::FORMATS.iter() {
             for glu in [false, true] {
