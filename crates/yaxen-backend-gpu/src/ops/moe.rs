@@ -11,7 +11,7 @@ const PLANES: usize = 2;
 
 /// Pairs of a tile (the rows of the tiled GEMV), and the passes from which rows are tiled
 /// (fewer take one GEMV row per pair: few of their pairs share an expert).
-const TILE: usize = 16;
+const TILE: usize = 8;
 const TILED_ROWS: usize = 16;
 
 impl Gpu {

@@ -364,7 +364,7 @@ pub fn qk_prep(f16: bool) -> String {
 /// Causal GQA attention of each (KV head, row) for the `G` query heads that share the KV
 /// head, over the row's sequence in the paged arena, `KC` keys per step with an online
 /// softmax, then the output gate `sigmoid(gate)` (the second half of each head's `[q, gate]`
-/// rows). Lane `li` scores dimensions `[sl * SL, sl * SL + SL)` of key `li / 8` (`sl = li % 8`)
+/// rows). Lane `li` scores dimensions `sl + 8 i` of key `li / 8` (`sl = li % 8`)
 /// and accumulates output dimension `li`; `head_dim = HD <= 256`. The loops over the `G`
 /// heads are written out (see [`attention`]).
 ///
@@ -420,7 +420,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
         workgroupBarrier();
         if (c0 + key < k1) {
-            let at = slots[key] * kvd + koff + sl * SL;
+            let at = slots[key] * kvd + koff;
             DOT_DECL
             KLOOP
             DOT_STORE
@@ -664,20 +664,22 @@ pub fn attention(g: usize, hd: usize, f16: bool) -> String {
     let (decl, vread) =
         if f16 { ("array<u32>", "unpack2x16float(vc[vi / 2u])[vi & 1u]") } else { ("array<f32>", "vc[vi]") };
     let each = |f: &dyn Fn(usize) -> String, sep: &str| (0..g).map(f).collect::<Vec<_>>().join(sep);
-    // The dot products over a lane's SL dimensions of its key; in f16 a u32 at a time (`at` is
-    // even: the slot, the head and `sl * SL` all are).
+    // The dot products over a lane's SL dimensions of its key, which are interleaved with
+    // those of the key's other 7 lanes: `sl + 8 i` (in f16 the pairs `2 sl + 16 i`, a u32 at a
+    // time; `at` is even, the slot and the head are). (With a lane's dimensions side by side,
+    // the 8 lanes of a key read the queries 128 bytes apart: 8-way bank conflicts.)
     let kloop = if f16 {
         format!(
-            "for (var i = 0u; i < SL; i += 2u) {{\n                let kp = unpack2x16float(kc[(at + i) / 2u]);\n                {}\n            }}",
+            "for (var i = 0u; i < SL; i += 2u) {{\n                let d = 2u * sl + 8u * i;\n                let kp = unpack2x16float(kc[(at + d) / 2u]);\n                {}\n            }}",
             each(
-                &|h| format!("d{h} += qs[{h}u * HD + sl * SL + i] * kp.x + qs[{h}u * HD + sl * SL + i + 1u] * kp.y;"),
+                &|h| format!("d{h} += qs[{h}u * HD + d] * kp.x + qs[{h}u * HD + d + 1u] * kp.y;"),
                 "\n                "
             )
         )
     } else {
         format!(
-            "for (var i = 0u; i < SL; i++) {{\n                let kv = kc[at + i];\n                {}\n            }}",
-            each(&|h| format!("d{h} += qs[{h}u * HD + sl * SL + i] * kv;"), "\n                ")
+            "for (var i = 0u; i < SL; i++) {{\n                let d = sl + 8u * i;\n                let kv = kc[at + d];\n                {}\n            }}",
+            each(&|h| format!("d{h} += qs[{h}u * HD + d] * kv;"), "\n                ")
         )
     };
     ATTENTION

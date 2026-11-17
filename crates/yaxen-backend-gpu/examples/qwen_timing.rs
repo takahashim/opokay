@@ -61,7 +61,17 @@ fn main() {
     model.generate(&ids[..16], 2).unwrap();
     let mut st = model.new_state().unwrap();
     let t = Instant::now();
-    let mut logits = model.forward(&mut st, &ids, false, false).unwrap().logits;
+    // (`--sync-chunks`: one call, so one sync, per chunk; `YAXEN_PROFILE=2` times at most
+    // 2048 dispatches between syncs, about two chunks)
+    let mut logits = if args.iter().any(|a| a == "--sync-chunks") {
+        let mut l = Vec::new();
+        for c in ids.chunks(model.chunk) {
+            l = model.forward(&mut st, c, false, false).unwrap().logits;
+        }
+        l
+    } else {
+        model.forward(&mut st, &ids, false, false).unwrap().logits
+    };
     let pre = t.elapsed().as_secs_f64();
     let steps = 16;
     let t = Instant::now();
