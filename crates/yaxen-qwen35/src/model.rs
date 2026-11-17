@@ -381,6 +381,12 @@ impl<B: QwenOps> Model<B> {
     /// converter keeps it in the model's file). Every sequence and snapshot is dropped (the
     /// store gains the head's KV layer).
     pub fn load_mtp(&mut self, path: &Path) -> Result<()> {
+        self.load_mtp_as(path, None)
+    }
+
+    /// [`Model::load_mtp`], with the head's matrices quantized again to `requant` (Q4_K: a
+    /// lighter head, so cheaper drafts) before the backend loads them.
+    pub fn load_mtp_as(&mut self, path: &Path, requant: Option<yaxen_model::ggml::GgmlType>) -> Result<()> {
         self.drop_snapshots();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
         let gguf = !path.is_dir() && yaxen_model::gguf::is_gguf(path);
@@ -399,26 +405,36 @@ impl<B: QwenOps> Model<B> {
         let fc = get("mtp.fc.weight", &format!("{g}nextn.eh_proj.weight"))?;
         ensure!(fc.shape == [h, 2 * h], "the MTP head's fc has shape {:?}", fc.shape);
         let (fc_e, fc_h) = fc.split_cols(h)?;
-        let mats = [
-            layer("self_attn.q_proj.weight", "attn_q.weight")?,
-            layer("self_attn.k_proj.weight", "attn_k.weight")?,
-            layer("self_attn.v_proj.weight", "attn_v.weight")?,
-            layer("self_attn.o_proj.weight", "attn_output.weight")?,
+        let gate_up = TensorRef::stack_rows(&[
             layer("mlp.gate_proj.weight", "ffn_gate.weight")?,
             layer("mlp.up_proj.weight", "ffn_up.weight")?,
-            layer("mlp.down_proj.weight", "ffn_down.weight")?,
+        ])?;
+        let mut mats = [
+            fc_e,
+            fc_h,
+            layer("self_attn.q_proj.weight", "attn_q.weight")?.clone(),
+            layer("self_attn.k_proj.weight", "attn_k.weight")?.clone(),
+            layer("self_attn.v_proj.weight", "attn_v.weight")?.clone(),
+            layer("self_attn.o_proj.weight", "attn_output.weight")?.clone(),
+            gate_up,
+            layer("mlp.down_proj.weight", "ffn_down.weight")?.clone(),
         ];
+        if let Some(to) = requant {
+            for m in &mut mats {
+                *m = m.requantize(to)?;
+            }
+        }
         let b = &mut self.backend;
         let vector = |b: &mut B, v: Vec<f32>| b.load_vector(&v);
         let mtp = Mtp {
-            fc_e: b.load_matrix(&fc_e)?,
-            fc_h: b.load_matrix(&fc_h)?,
-            q: b.load_matrix(mats[0])?,
-            k: b.load_matrix(mats[1])?,
-            v: b.load_matrix(mats[2])?,
-            o: b.load_matrix(mats[3])?,
-            gate_up: b.load_stacked(&[mats[4], mats[5]])?,
-            down: b.load_matrix(mats[6])?,
+            fc_e: b.load_matrix(&mats[0])?,
+            fc_h: b.load_matrix(&mats[1])?,
+            q: b.load_matrix(&mats[2])?,
+            k: b.load_matrix(&mats[3])?,
+            v: b.load_matrix(&mats[4])?,
+            o: b.load_matrix(&mats[5])?,
+            gate_up: b.load_matrix(&mats[6])?,
+            down: b.load_matrix(&mats[7])?,
             enorm: vector(b, norm("mtp.pre_fc_norm_embedding.weight", &format!("{g}nextn.enorm.weight"))?)?,
             hnorm: vector(b, norm("mtp.pre_fc_norm_hidden.weight", &format!("{g}nextn.hnorm.weight"))?)?,
             in_norm: vector(b, norm(&format!("{p}input_layernorm.weight"), &format!("{g}attn_norm.weight"))?)?,

@@ -1,7 +1,7 @@
 //! Greedy decoding with MTP drafts against plain greedy decoding: the same tokens, and how
 //! much faster.
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage] [--mtp-q4k]`
 
 use std::time::Instant;
 
@@ -17,7 +17,9 @@ fn main() -> anyhow::Result<()> {
     let tok = repl::tokenizer(&model_path)?;
     let gpu = QwenGpu::new(GpuBackend::new()?, Quant::Auto);
     let mut model = Model::load(&model_path, gpu, Options { kv_tokens: 4096, slots: 1, snapshots: 0 })?;
-    model.load_mtp(&mtp_path)?;
+    let requant = args.iter().any(|a| a == "--mtp-q4k").then_some(yaxen_model::ggml::GgmlType::Q4K);
+    model.load_mtp_as(&mtp_path, requant)?;
+    println!("a draft costs {:.3} of a step", model.draft_cost());
     if args.iter().any(|a| a == "--two-stage") {
         model.enable_two_stage_head()?;
     }

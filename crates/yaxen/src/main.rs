@@ -65,6 +65,10 @@ pub struct LoadArgs {
     /// is chosen each step from how often drafts were kept.
     #[arg(long, default_value_t = 3)]
     pub drafts: usize,
+    /// Keep the MTP head's matrices in Q4_K (quantized at load) instead of Q8: cheaper drafts
+    /// (HISTORY 8.29).
+    #[arg(long)]
+    pub mtp_q4k: bool,
     /// Always draft `--drafts` tokens.
     #[arg(long)]
     pub fixed_drafts: bool,

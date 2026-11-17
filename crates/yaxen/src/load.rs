@@ -19,7 +19,7 @@ pub trait OnModel {
 
 fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<Engine<B>> {
     if let Some(mtp) = &a.mtp {
-        model.load_mtp(mtp)?;
+        model.load_mtp_as(mtp, a.mtp_q4k.then_some(yaxen_model::ggml::GgmlType::Q4K))?;
     }
     if !a.cpu && !a.exact_head {
         model.enable_two_stage_head()?;

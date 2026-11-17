@@ -26,6 +26,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 下書きは MTP の分布から引く (投機的サンプリング、HISTORY 8.25、`--argmax-drafts` で argmax)。温度 1.0 の 9B で日本語 20〜22、
   コード 30〜32、thinking 31 tok/s。
 - 文脈からの下書き (prompt lookup、最大 7 個、HISTORY 8.26): コードの編集で 9B 1.4 倍、27B 1.2 倍。
+- MTP 層を Q4_K にする `--mtp-q4k` (HISTORY 8.29): greedy で 0〜6% 速いが受理率が少し下がり、既定は Q8 のまま。
 - Q4_K_S 以外の量子化 (HISTORY 8.27、8.28): IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S も GPU で読める。UD-IQ3_XXS はデコード 1.15 倍、
   perplexity 23% 悪い。
 - 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
