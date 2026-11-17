@@ -225,6 +225,10 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
   (`--part-chars` 400 字程度) し、部分の要約から全体 (`--summary-chars` 800 字程度と 5〜10 項目の箇条書き) を書く。部分の要約が
   1 つのプロンプトに収まらなければ段階的にまとめる。1 部分の文書は 1 回で要約する。温度 0.7、top_p 0.8、top_k 20、thinking なし
   (`--think`)。`--instruction` で要約への注文を足す、`--dry-run` は部分の分け方だけを見せる。出力は Markdown (全体、部分ごと)。
+- `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]` (`review.rs`、HISTORY 8.35): 同じ読み込みで、自分のプロンプト (既定は
+  技術記事の編集者向けの下読み、`review_prompt.md`) をシステムプロンプトに、文書をユーザーのメッセージにして出力させる。
+  `--part-tokens` (16000) を超える文書は部分ごとに「指示の各項目に使える材料のメモ」を取り、メモ全体から出力を作る。
+  `--max-tokens` (6000)、`--think`、`--dry-run`。
 - `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。

@@ -2,12 +2,15 @@
 //! `yaxen serve MODEL [--addr HOST:PORT]`: an OpenAI-compatible HTTP API (`/v1/chat/completions`,
 //! `/v1/models`).
 //! `yaxen summarize MODEL FILE [-o OUT.md]`: a summary of a PDF, EPUB or text file.
+//! `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]`: a reading of one with a prompt
+//! of one's own (a technical article's first reading for its editor by default).
 //!
 //! MODEL is a GGUF file or an HF checkpoint directory of a Qwen3.5 / Qwen3.8 model. The model
 //! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
 
 mod doc;
 mod load;
+mod review;
 mod server;
 mod summarize;
 
@@ -37,6 +40,14 @@ enum Cmd {
         load: LoadArgs,
         #[command(flatten)]
         args: summarize::SummarizeArgs,
+    },
+    /// Read a PDF, EPUB or text file with a prompt of one's own (by default, a first reading of
+    /// a technical article for its editor), in Markdown.
+    Review {
+        #[command(flatten)]
+        load: LoadArgs,
+        #[command(flatten)]
+        args: review::ReviewArgs,
     },
     /// Serve the OpenAI chat API.
     Serve {
@@ -112,6 +123,7 @@ fn main() -> anyhow::Result<()> {
             load::chat(&load, &args)
         }
         Cmd::Summarize { load, args } => summarize::run(&load, &args),
+        Cmd::Review { load, args } => review::run(&load, &args),
         Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
     }
 }

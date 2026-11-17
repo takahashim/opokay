@@ -28,7 +28,10 @@ pub fn open(path: &Path) -> Result<Document> {
         "pdf" => pdf(path, &stem)?,
         _ => {
             let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            Document { title: stem, sections: vec![Section { title: None, text: clean(&text) }] }
+            // (a Markdown file's title is its first heading)
+            let heading = text.lines().map(str::trim).find(|l| !l.is_empty()).and_then(|l| l.strip_prefix("# "));
+            let title = heading.map_or(stem, |h| h.trim().to_string());
+            Document { title, sections: vec![Section { title: None, text: clean(&text) }] }
         }
     };
     let chars: usize = doc.sections.iter().map(|s| s.text.chars().count()).sum();

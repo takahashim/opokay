@@ -33,6 +33,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   4k で 412、12k で 371 tok/s (llama.cpp 372、339)。
   長い文書の要約向け。MTP 層はまだ読まない。
 - 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
+  任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
@@ -41,6 +42,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 ```sh
 cargo build --release -p yaxen && ./target/release/yaxen serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
 ./target/release/yaxen summarize MODEL.gguf BOOK.epub -o SUMMARY.md   # PDF / EPUB / テキストの要約 (--dry-run で分け方だけ)
+./target/release/yaxen review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer

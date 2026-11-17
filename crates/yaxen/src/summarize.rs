@@ -54,10 +54,10 @@ pub struct SummarizeArgs {
 
 /// A part of the document: its label (the first and last headings or pages) and text.
 #[derive(Debug, Clone, PartialEq)]
-struct Part {
-    label: String,
-    text: String,
-    tokens: usize,
+pub(crate) struct Part {
+    pub label: String,
+    pub text: String,
+    pub tokens: usize,
 }
 
 const SYSTEM: &str = "あなたは文書を正確に要約するアシスタントです。本文に書かれていないことは書かず、固有名詞や数値は本文のとおりに書いてください。";
@@ -94,7 +94,8 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
         type Out = String;
         fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<String> {
             let Job(args, tok, doc, parts) = self;
-            summarize(&mut Gen { engine: &mut engine, tok: &tok, args }, args, &doc, &parts)
+            let opts = GenOpts { system: SYSTEM.into(), think: args.think, temp: args.temp, seed: args.seed };
+            summarize(&mut Gen { engine: &mut engine, tok: &tok, opts }, args, &doc, &parts)
         }
     }
     let load = LoadArgs { slots: 1, ..load.clone() };
@@ -122,7 +123,7 @@ fn max_new(args: &SummarizeArgs, chars: usize) -> usize {
 /// that takes and about the same size: whole sections where they fit, a longer one in pieces
 /// of its paragraphs (or of its lines, or of its characters, where a paragraph alone is
 /// longer).
-fn split(sections: &[Section], limit: usize, count: &dyn Fn(&str) -> usize) -> Vec<Part> {
+pub(crate) fn split(sections: &[Section], limit: usize, count: &dyn Fn(&str) -> usize) -> Vec<Part> {
     // The pieces: (label, text, tokens), none longer than `limit`.
     let mut pieces: Vec<(String, String, usize)> = Vec::new();
     for (i, s) in sections.iter().enumerate() {
@@ -203,26 +204,34 @@ fn pieces_of(text: &str, limit: usize, count: &dyn Fn(&str) -> usize) -> Vec<Str
     chars.chunks(per).map(|c| c.iter().collect()).collect()
 }
 
+/// How [`Gen`] asks: the system prompt, thinking, and the sampler's temperature and seed.
+pub(crate) struct GenOpts {
+    pub system: String,
+    pub think: bool,
+    pub temp: f32,
+    pub seed: u64,
+}
+
 /// Generation of one reply at a time on the engine.
-struct Gen<'a, B: QwenOps> {
-    engine: &'a mut Engine<B>,
-    tok: &'a Tokenizer,
-    args: &'a SummarizeArgs,
+pub(crate) struct Gen<'a, B: QwenOps> {
+    pub engine: &'a mut Engine<B>,
+    pub tok: &'a Tokenizer,
+    pub opts: GenOpts,
 }
 
 impl<B: QwenOps> Gen<'_, B> {
     /// The reply to `user` (after the system prompt), its thinking left out, and the seconds
     /// it took; with `echo` it goes to stderr as it comes.
-    fn ask(&mut self, user: &str, max_new: usize, echo: bool) -> Result<(String, f64)> {
+    pub fn ask(&mut self, user: &str, max_new: usize, echo: bool) -> Result<(String, f64)> {
         let tok = self.tok;
         let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
-        let opts = ChatOptions { enable_thinking: self.args.think, ..Default::default() };
-        let prompt = tok.encode(&render(&[Message::system(SYSTEM), Message::user(user)], &opts)?);
+        let opts = ChatOptions { enable_thinking: self.opts.think, ..Default::default() };
+        let prompt = tok.encode(&render(&[Message::system(&self.opts.system), Message::user(user)], &opts)?);
         let sampler = SamplerConfig {
-            temperature: self.args.temp,
+            temperature: self.opts.temp,
             top_p: 0.8,
             top_k: 20,
-            seed: self.args.seed,
+            seed: self.opts.seed,
             ..SamplerConfig::default()
         };
         let (tx, rx) = std::sync::mpsc::channel();

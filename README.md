@@ -23,12 +23,16 @@ cargo build --release -p yaxen
 yaxen chat MODEL.gguf [--think] [--greedy] [-n N] ["a question"]   # turns from stdin without a question
 yaxen serve MODEL.gguf [--addr 127.0.0.1:8080]                     # OpenAI-compatible /v1/chat/completions
 yaxen summarize MODEL.gguf BOOK.epub [-o SUMMARY.md]               # a summary of a PDF, EPUB or text file
+yaxen review MODEL.gguf ARTICLE.md [--prompt PROMPT.md] [-o OUT.md] # a reading with a prompt of one's own
 ```
 
 `summarize` reads a PDF's text with poppler's `pdftotext` (a scanned PDF needs OCR first; its text
 output can be summarized), an EPUB's chapters in reading order, or a UTF-8 text file. It summarizes
 the document in parts of `--part-tokens` (12000), then the whole from the parts' summaries; `--dry-run`
-shows the parts without loading the model.
+shows the parts without loading the model. `review` reads the same files with a prompt of one's own as
+the system prompt (by default, a first reading of a technical article for its editor, in Japanese:
+`crates/yaxen/src/review_prompt.md`); a document longer than `--part-tokens` (16000) is read in parts,
+each giving notes under the prompt's headings, and the notes give the output.
 
 The server takes `messages`, `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 `presence_penalty`, `seed` and `reasoning_effort` (`none` turns thinking off), returns the thinking as
@@ -44,7 +48,7 @@ turn (`usage.prompt_tokens_details.cached_tokens`). Tools and images are not sup
 - `yaxen-qwen35`: the qwen35 architecture (Gated DeltaNet + gated attention): the forward pass over
   any backend (`QwenOps`), the f32 CPU reference, the Qwen tokenizer, chat template and sampler, state
   snapshots and the engine that runs many generations.
-- `yaxen`: the `yaxen` command (`chat`, `serve`, `summarize`).
+- `yaxen`: the `yaxen` command (`chat`, `serve`, `summarize`, `review`).
 
 ## License
 
