@@ -16,6 +16,14 @@ impl Gpu {
     }
 }
 
+/// A kernel number of its own for each kernel the test hooks compile (bind groups are cached
+/// by it), out of the way of the cache's.
+#[cfg(not(target_arch = "wasm32"))]
+fn debug_kernel_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX / 2);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl GpuBackend {
     /// Test hook: the GPU time of `reps` dispatches of the WGSL `src` (bindings: zeroed
     /// buffers of `sizes` bytes, read-only as `read_only` says), in seconds per dispatch.
@@ -33,8 +41,7 @@ impl GpuBackend {
         let mut g = self.g();
         let settings = g.kernels.settings();
         let mut k = g.rec.dev.compiler(settings).compile("debug", src, read_only);
-        // (a number of its own: bind groups are cached by it)
-        k.id = usize::MAX / 2;
+        k.id = debug_kernel_id();
         let bufs: Vec<crate::Buf> = sizes.iter().map(|&n| g.rec.dev.storage("debug", n)).collect();
         let refs: Vec<&crate::Buf> = bufs.iter().collect();
         let mut im = [0u32; 8];
@@ -57,7 +64,7 @@ impl GpuBackend {
         let mut g = self.g();
         let settings = g.kernels.settings();
         let mut k = g.rec.dev.compiler(settings).compile("debug", src, read_only);
-        k.id = usize::MAX / 2 + 1;
+        k.id = debug_kernel_id();
         let bufs: Vec<crate::Buf> = data.iter().map(|d| g.rec.dev.upload("debug", d)).collect();
         let refs: Vec<&crate::Buf> = bufs.iter().collect();
         g.rec.dev.dispatch(&k, &refs, &[0; 8], groups, None);

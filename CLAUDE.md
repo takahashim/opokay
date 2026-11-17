@@ -52,6 +52,7 @@ cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS]
 cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
 cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
 cargo check --target wasm32-unknown-unknown -p yaxen-backend-gpu   # WebGPU の経路が壊れていないか
+cargo test --release -p yaxen-backend-gpu --test gpu_probe -- --ignored --nocapture --test-threads 1   # GPU の特性 (帯域、演算の速さ)
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets  # CI と同じ
 cargo fmt --all
 cargo run --release -p yaxen-qwen35 --example chat -- MODEL [PROMPT]   # CPU で会話 (小さいモデル)

@@ -12,9 +12,13 @@ KV) から始めて、PLaMo の経路は外した。用途は汎用チャット�
 
 ### 1.1 実行マシン
 
-Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、整数の内積命令なし、`KHR_coopmat` あり)、60 GiB の共有メモリ
+Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、`KHR_coopmat` あり)、60 GiB の共有メモリ
 (GTT 上限 約 31 GiB)、DDR5-5600 2 チャネル。GPU の読み出しの実測上限は 82〜84 GB/s (yaxus 11.27)。デコードは帯域律速で、
 速さはほぼ「1 トークンで読むバイト数 ÷ 帯域」で決まる。
+
+特性の実測 (`tests/gpu_probe.rs`、HISTORY 8.36): メモリの読み出し 80 GB/s、書き込み 74 GB/s、f32 の FMA 5.7 TFLOPS、f16 (vec4、
+`v_pk_fma_f16`) 6.6 TFLOPS、int8 の内積 (`dot4I8Packed` は 1 命令の `v_dot4_i32_iu8`) 15 TOPS、行列コア (16x16x16、f16 → f32)
+14.8 TFLOPS、ワークグループのメモリ 1.9 TB/s (レーンが 128 バイトおきだと 0.26 TB/s)、空のディスパッチ 1.4 µs。
 
 ### 1.2 モデル
 
