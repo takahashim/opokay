@@ -24,6 +24,18 @@ pub enum VOrder {
     Tiled,
 }
 
+/// The mixture of experts in place of each layer's MLP (`qwen35moe`): a router picks `used`
+/// of `experts` per token, whose outputs are summed with the router's weights (a softmax
+/// over the ones picked), plus a shared expert scaled by a sigmoid gate of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moe {
+    pub experts: usize,
+    pub used: usize,
+    /// Intermediate size of each expert, and of the shared expert.
+    pub expert_ff: usize,
+    pub shared_ff: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub hidden_size: usize,
@@ -46,6 +58,8 @@ pub struct Config {
     pub conv_kernel: usize,
     pub tie_embeddings: bool,
     pub v_order: VOrder,
+    /// Experts in place of the MLPs (`intermediate_size` is then unused).
+    pub moe: Option<Moe>,
 }
 
 impl Config {
@@ -71,6 +85,9 @@ impl Config {
         ensure!(self.num_heads.is_multiple_of(self.num_kv_heads), "heads must be a multiple of KV heads");
         ensure!(self.rotary_dim <= self.head_dim && self.rotary_dim.is_multiple_of(2), "bad rotary_dim");
         ensure!(self.conv_kernel >= 1, "conv kernel must be positive");
+        if let Some(m) = self.moe {
+            ensure!(m.used >= 1 && m.used <= m.experts, "bad expert counts {m:?}");
+        }
         Ok(())
     }
 
@@ -96,9 +113,18 @@ impl Config {
         let head_dim = u("head_dim")?;
         let factor = rope.get("partial_rotary_factor").and_then(Value::as_f64).unwrap_or(1.0);
         let tie = t.get("tie_word_embeddings").or_else(|| root.get("tie_word_embeddings"));
+        let moe = match t.get("num_experts").and_then(Value::as_u64) {
+            Some(experts) => Some(Moe {
+                experts: experts as usize,
+                used: u("num_experts_per_tok")?,
+                expert_ff: u("moe_intermediate_size")?,
+                shared_ff: u("shared_expert_intermediate_size")?,
+            }),
+            None => None,
+        };
         let cfg = Config {
             hidden_size: u("hidden_size")?,
-            intermediate_size: u("intermediate_size")?,
+            intermediate_size: if moe.is_some() { 0 } else { u("intermediate_size")? },
             vocab_size: u("vocab_size")?,
             rms_norm_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
             layers,
@@ -114,21 +140,25 @@ impl Config {
             conv_kernel: u("linear_conv_kernel_dim")?,
             tie_embeddings: tie.and_then(Value::as_bool).unwrap_or(false),
             v_order: VOrder::Grouped,
+            moe,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// From the `qwen35.*` metadata of a GGUF file. The MTP layer (`nextn_predict_layers`)
-    /// counts in `block_count` but is not part of the model proper.
+    /// From the `qwen35.*` (or `qwen35moe.*`) metadata of a GGUF file. The MTP layer
+    /// (`nextn_predict_layers`) counts in `block_count` but is not part of the model proper.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.meta.get("general.architecture").and_then(Meta::as_str).unwrap_or("");
-        ensure!(arch == "qwen35", "GGUF architecture {arch:?} is not supported (expected qwen35)");
+        ensure!(
+            arch == "qwen35" || arch == "qwen35moe",
+            "GGUF architecture {arch:?} is not supported (expected qwen35 or qwen35moe)"
+        );
         let num = |k: &str| -> Result<f64> {
             g.meta
-                .get(&format!("qwen35.{k}"))
+                .get(&format!("{arch}.{k}"))
                 .and_then(Meta::as_f64)
-                .with_context(|| format!("GGUF metadata qwen35.{k} missing"))
+                .with_context(|| format!("GGUF metadata {arch}.{k} missing"))
         };
         let u = |k: &str| num(k).map(|v| v as usize);
         let nextn = num("nextn_predict_layers").unwrap_or(0.0) as usize;
@@ -139,9 +169,19 @@ impl Config {
             .collect();
         let embd = g.tensors.iter().find(|(n, _)| n == "token_embd.weight").context("token_embd.weight missing")?;
         let v_heads = u("ssm.time_step_rank")?;
+        let moe = if arch == "qwen35moe" {
+            Some(Moe {
+                experts: u("expert_count")?,
+                used: u("expert_used_count")?,
+                expert_ff: u("expert_feed_forward_length")?,
+                shared_ff: u("expert_shared_feed_forward_length")?,
+            })
+        } else {
+            None
+        };
         let cfg = Config {
             hidden_size: u("embedding_length")?,
-            intermediate_size: u("feed_forward_length")?,
+            intermediate_size: if moe.is_some() { 0 } else { u("feed_forward_length")? },
             vocab_size: embd.1.shape[0],
             rms_norm_eps: num("attention.layer_norm_rms_epsilon")? as f32,
             layers,
@@ -157,6 +197,7 @@ impl Config {
             conv_kernel: u("ssm.conv_kernel")?,
             tie_embeddings: !g.tensors.iter().any(|(n, _)| n == "output.weight"),
             v_order: VOrder::Tiled,
+            moe,
         };
         cfg.validate()?;
         Ok(cfg)

@@ -5,9 +5,9 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use yaxen_model::{PAGE, TensorRef, kv};
 
-use crate::backend::{DeltaNetWeights, Pass, QwenOps};
+use crate::backend::{DeltaNetWeights, MoeWeights, Pass, QwenOps};
 use crate::config::Config;
-use crate::ops::{Mat, dot, l2norm, matmul, rmsnorm_row, sigmoid, silu, softplus};
+use crate::ops::{Mat, dot, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
 
 /// A `[rows, cols]` activation.
 #[derive(Clone)]
@@ -223,6 +223,36 @@ impl QwenOps for Cpu {
             y.extend(g.iter().zip(u).map(|(&g, &u)| silu(g) * u));
         }
         tensor(x.rows, inter, y)
+    }
+
+    fn moe(&mut self, x: &Tensor, w: &MoeWeights<Weight>, shared: &Tensor) -> Tensor {
+        let logits = self.matmul(x, &w.router);
+        let (gu, down) = (w.gate_up.mat(), w.down.mat());
+        let (h, ff) = (x.cols, down.k);
+        let mut out = shared.data.clone();
+        let mut row = vec![0f32; h.max(ff)];
+        for r in 0..x.rows {
+            let l = &logits.data[r * logits.cols..(r + 1) * logits.cols];
+            let xr = &x.data[r * h..(r + 1) * h];
+            let o = &mut out[r * h..(r + 1) * h];
+            let gate = sigmoid(l[w.experts]);
+            o.iter_mut().for_each(|v| *v *= gate);
+            for (e, p) in route(&l[..w.experts], w.used) {
+                let act: Vec<f32> = (0..ff)
+                    .map(|i| {
+                        gu.row_into(e * 2 * ff + i, &mut row[..h]);
+                        let g = dot(xr, &row[..h]);
+                        gu.row_into(e * 2 * ff + ff + i, &mut row[..h]);
+                        silu(g) * dot(xr, &row[..h])
+                    })
+                    .collect();
+                for (c, v) in o.iter_mut().enumerate() {
+                    down.row_into(e * h + c, &mut row[..ff]);
+                    *v += p * dot(&act, &row[..ff]);
+                }
+            }
+        }
+        tensor(x.rows, h, out)
     }
 
     fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {

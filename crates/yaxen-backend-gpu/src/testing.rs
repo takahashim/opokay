@@ -81,6 +81,37 @@ impl GpuBackend {
         g.to_host(&y)
     }
 
+    /// Test hook: a mixture-of-experts layer (`ops::moe`) on `x [t, h]` with an f32 router
+    /// `[experts + 1, h]` and expert matrices in GGUF blocks of `dtype`: `gate_up`
+    /// `[experts * 2 ff, h]`, `down` `[experts * h, ff]`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn debug_moe(
+        &mut self,
+        x: &[f32],
+        t: usize,
+        router: &[f32],
+        (gu_type, gate_up): (GgmlType, &[u8]),
+        (down_type, down): (GgmlType, &[u8]),
+        (experts, used, ff): (usize, usize, usize),
+        shared: &[f32],
+    ) -> Vec<f32> {
+        let h = x.len() / t;
+        let r = yaxen_model::TensorRef::from_bytes(
+            vec![experts + 1, h],
+            GgmlType::F32,
+            bytemuck::cast_slice(router).to_vec(),
+        );
+        let router = self.load_weight(&r, Quant::Bf16).unwrap();
+        let gemv = self.gemv;
+        let mut g = self.g();
+        let gu = Weight::Matrix(g.load_ggml(gu_type, gate_up, experts * 2 * ff, h).expect("a GPU layout"));
+        let dn = Weight::Matrix(g.load_ggml(down_type, down, experts * h, ff).expect("a GPU layout"));
+        let (xt, st) = (g.tensor_of(t, x), g.tensor_of(t, shared));
+        let y = g.moe(&xt, &router, &gu, &dn, experts, used, &st, gemv);
+        g.to_host(&y)
+    }
+
     /// Test hook: `x [t, k] · W^T` (or `swiglu` of it with `glu`) for a bf16 matrix `W [n, k]`
     /// stored as `quant`, through the same kernels the model uses.
     #[doc(hidden)]

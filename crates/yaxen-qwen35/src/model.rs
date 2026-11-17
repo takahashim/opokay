@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use yaxen_model::{KvCache, PAGE, SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{DeltaNetWeights, MAX_CHECKPOINTS, Pass, QwenOps};
+use crate::backend::{DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
@@ -62,13 +62,26 @@ struct Mtp<W> {
     norm: W,
 }
 
+/// The MLP of a layer, or its experts.
+enum Ffn<W> {
+    Dense {
+        /// `[gate; up]`
+        gate_up: W,
+        down: W,
+    },
+    Moe {
+        experts: MoeWeights<W>,
+        /// The shared expert: `[gate; up]` and down.
+        gate_up: W,
+        down: W,
+    },
+}
+
 struct Layer<W> {
     in_norm: W,
     post_norm: W,
     mixer: Mixer<W>,
-    /// `[gate; up]`
-    gate_up: W,
-    down: W,
+    ffn: Ffn<W>,
 }
 
 /// How much sequence state a model keeps.
@@ -301,17 +314,50 @@ impl<B: QwenOps> Model<B> {
                     }
                 }
             };
-            let gate_up = stacked(
-                &mut b,
-                &[get("mlp.gate_proj.weight", "ffn_gate.weight")?, get("mlp.up_proj.weight", "ffn_up.weight")?],
-            )?;
-            let down = m(&mut b, "mlp.down_proj.weight", "ffn_down.weight")?;
+            let ffn = match cfg.moe {
+                None => Ffn::Dense {
+                    gate_up: stacked(
+                        &mut b,
+                        &[get("mlp.gate_proj.weight", "ffn_gate.weight")?, get("mlp.up_proj.weight", "ffn_up.weight")?],
+                    )?,
+                    down: m(&mut b, "mlp.down_proj.weight", "ffn_down.weight")?,
+                },
+                Some(moe) => {
+                    ensure!(s.gguf, "mixture-of-experts models load from GGUF files only");
+                    let h = cfg.hidden_size;
+                    let router = get("", "ffn_gate_inp.weight")?;
+                    let sgate = get("", "ffn_gate_inp_shexp.weight")?.reshaped(vec![1, h])?;
+                    ensure!(router.shape == [moe.experts, h], "layer {i}: the router has shape {:?}", router.shape);
+                    let router = TensorRef::stack_rows(&[router, &sgate])?;
+                    let gate_up =
+                        TensorRef::stack_experts(&[get("", "ffn_gate_exps.weight")?, get("", "ffn_up_exps.weight")?])?;
+                    let down = get("", "ffn_down_exps.weight")?;
+                    let down = down.reshaped(vec![moe.experts * h, moe.expert_ff])?;
+                    count(&router);
+                    count(&gate_up);
+                    count(&down);
+                    let experts = MoeWeights {
+                        router: b.load_router(&router)?,
+                        gate_up: b.load_matrix(&gate_up)?,
+                        down: b.load_matrix(&down)?,
+                        experts: moe.experts,
+                        used: moe.used,
+                    };
+                    Ffn::Moe {
+                        experts,
+                        gate_up: stacked(
+                            &mut b,
+                            &[get("", "ffn_gate_shexp.weight")?, get("", "ffn_up_shexp.weight")?],
+                        )?,
+                        down: m(&mut b, "", "ffn_down_shexp.weight")?,
+                    }
+                }
+            };
             layers.push(Layer {
                 in_norm: b.load_vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
                 post_norm: b.load_vector(&norm("post_attention_layernorm.weight", "post_attention_norm.weight")?)?,
                 mixer,
-                gate_up,
-                down,
+                ffn,
             });
         }
         let kv_pages = opts.kv_tokens.div_ceil(PAGE);
@@ -387,6 +433,7 @@ impl<B: QwenOps> Model<B> {
     /// [`Model::load_mtp`], with the head's matrices quantized again to `requant` (Q4_K: a
     /// lighter head, so cheaper drafts) before the backend loads them.
     pub fn load_mtp_as(&mut self, path: &Path, requant: Option<yaxen_model::ggml::GgmlType>) -> Result<()> {
+        ensure!(self.cfg.moe.is_none(), "an MTP head for a mixture-of-experts model is not supported");
         self.drop_snapshots();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
         let gguf = !path.is_dir() && yaxen_model::gguf::is_gguf(path);
@@ -476,7 +523,13 @@ impl<B: QwenOps> Model<B> {
         let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
         let mut main = size(&[&self.lm_head]);
         for l in &self.layers {
-            main += size(&[&l.gate_up, &l.down]);
+            main += match &l.ffn {
+                Ffn::Dense { gate_up, down } => size(&[gate_up, down]),
+                // (a token reads the router, the shared expert and `used` of the experts)
+                Ffn::Moe { experts: e, gate_up, down } => {
+                    size(&[&e.router, gate_up, down]) + size(&[&e.gate_up, &e.down]) * e.used / e.experts
+                }
+            };
             main += match &l.mixer {
                 Mixer::Linear { qkv, z, ba, out, .. } => size(&[qkv, z, ba, out]),
                 Mixer::Full { q, k, v, o, .. } => size(&[q, k, v, o]),
@@ -895,8 +948,17 @@ impl<B: QwenOps> Model<B> {
                 }
             };
             let n2 = b.add_rmsnorm(&mut x, &y, &layer.post_norm, eps);
-            let act = b.matmul_glu(&n2, &layer.gate_up);
-            let d = b.matmul(&act, &layer.down);
+            let d = match &layer.ffn {
+                Ffn::Dense { gate_up, down } => {
+                    let act = b.matmul_glu(&n2, gate_up);
+                    b.matmul(&act, down)
+                }
+                Ffn::Moe { experts, gate_up, down } => {
+                    let act = b.matmul_glu(&n2, gate_up);
+                    let shared = b.matmul(&act, down);
+                    b.moe(&n2, experts, &shared)
+                }
+            };
             match self.layers.get(li + 1) {
                 Some(next) => n = b.add_rmsnorm(&mut x, &d, &next.in_norm, eps),
                 None => b.add_assign(&mut x, &d),

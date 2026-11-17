@@ -2437,3 +2437,133 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     o[(t * p.hq + h) * 128u + li] = acc / l;
 }
 "#;
+
+/// The experts of each row from its router logits (`ops::moe`): the `k` largest of the first
+/// `e` (ties to the lower index, largest first) into `ids [row][k]`, the softmax of their
+/// logits into `wts [row][k]`, and the sigmoid of logit `e` (the shared expert's gate) into
+/// `wts [rows * k + row]`. One workgroup per row.
+pub const MOE_ROUTE: &str = "struct P { e: u32, k: u32, cols: u32, rows: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> ids: array<u32>;
+@group(0) @binding(1) var<storage, read_write> wts: array<f32>;
+@group(0) @binding(2) var<storage, read> l: array<f32>;
+var<workgroup> val: array<f32, 1024>;
+var<workgroup> rv: array<f32, 256>;
+var<workgroup> ri: array<u32, 256>;
+var<workgroup> sv: array<f32, 64>;
+var<workgroup> si: array<u32, 64>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let row = wg.y;
+    let low = bitcast<f32>(0xff800000u);
+    for (var i = li; i < p.e; i += 256u) { val[i] = l[row * p.cols + i]; }
+    workgroupBarrier();
+    for (var j = 0u; j < p.k; j++) {
+        var bv = low;
+        var bi = 0xffffffffu;
+        for (var i = li; i < p.e; i += 256u) {
+            let v = val[i];
+            if (v > bv) { bv = v; bi = i; }
+        }
+        rv[li] = bv;
+        ri[li] = bi;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s >>= 1u) {
+            if (li < s) {
+                let ov = rv[li + s];
+                let oi = ri[li + s];
+                if (ov > rv[li] || (ov == rv[li] && oi < ri[li])) { rv[li] = ov; ri[li] = oi; }
+            }
+            workgroupBarrier();
+        }
+        if (li == 0u) {
+            sv[j] = rv[0];
+            si[j] = ri[0];
+            val[ri[0]] = low;
+        }
+        workgroupBarrier();
+    }
+    if (li == 0u) {
+        var sum = 0.0;
+        for (var j = 0u; j < p.k; j++) { sum += exp(sv[j] - sv[0]); }
+        for (var j = 0u; j < p.k; j++) {
+            ids[row * p.k + j] = si[j];
+            wts[row * p.k + j] = exp(sv[j] - sv[0]) / sum;
+        }
+        wts[p.rows * p.k + row] = 1.0 / (1.0 + exp(-l[row * p.cols + p.e]));
+    }
+}
+";
+
+/// `out [row] = wts[rows * k + row] * shared[row] + sum_j wts[row][j] * y[row * k + j]`.
+pub const MOE_COMBINE: &str = "struct P { h: u32, k: u32, rows: u32, _a: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+@group(0) @binding(1) var<storage, read> y: array<f32>;
+@group(0) @binding(2) var<storage, read> wts: array<f32>;
+@group(0) @binding(3) var<storage, read> sh: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x;
+    let row = gid.y;
+    if (c >= p.h) { return; }
+    var v = wts[p.rows * p.k + row] * sh[row * p.h + c];
+    for (var j = 0u; j < p.k; j++) {
+        v += wts[row * p.k + j] * y[(row * p.k + j) * p.h + c];
+    }
+    out[row * p.h + c] = v;
+}
+";
+
+/// The (token, expert) pairs of a pass grouped by expert into tiles of `{T}` (`ops::moe`):
+/// `tab[0]` the number of tiles, then per tile its expert and `{T}` pairs in order of pair
+/// (`0xffffffff` past the expert's last). One workgroup, for at most 1024 experts; the
+/// experts of up to 8192 pairs are read from workgroup memory, more from `ids`.
+pub const MOE_TILES: &str = "struct P { e: u32, pairs: u32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> tab: array<u32>;
+@group(0) @binding(1) var<storage, read> ids: array<u32>;
+var<workgroup> wid: array<u32, 8192>;
+var<workgroup> off: array<u32, 1024>;
+
+fn expert(i: u32) -> u32 { return select(ids[i], wid[i], p.pairs <= 8192u); }
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) li: u32) {
+    for (var i = li; i < min(p.pairs, 8192u); i += 256u) { wid[i] = ids[i]; }
+    workgroupBarrier();
+    for (var e = li; e < p.e; e += 256u) {
+        var n = 0u;
+        for (var i = 0u; i < p.pairs; i++) { n += select(0u, 1u, expert(i) == e); }
+        off[e] = (n + {T1}u) / {T}u;
+    }
+    workgroupBarrier();
+    if (li == 0u) {
+        var acc = 0u;
+        for (var e = 0u; e < p.e; e++) {
+            let c = off[e];
+            off[e] = acc;
+            acc += c;
+        }
+        tab[0] = acc;
+    }
+    workgroupBarrier();
+    for (var e = li; e < p.e; e += 256u) {
+        var tile = off[e];
+        var slot = 0u;
+        for (var i = 0u; i < p.pairs; i++) {
+            if (expert(i) == e) {
+                if (slot == 0u) { tab[1u + tile * {T2}u] = e; }
+                tab[2u + tile * {T2}u + slot] = i;
+                slot++;
+                if (slot == {T}u) { slot = 0u; tile++; }
+            }
+        }
+        if (slot > 0u) {
+            for (; slot < {T}u; slot++) { tab[2u + tile * {T2}u + slot] = 0xffffffffu; }
+        }
+    }
+}
+";

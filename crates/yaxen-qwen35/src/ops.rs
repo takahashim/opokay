@@ -154,6 +154,18 @@ pub fn rmsnorm_row(x: &[f32], w: &[f32], offset: f32, eps: f32, out: &mut [f32])
     }
 }
 
+/// The experts a token takes from its router logits: the `used` largest (ties to the lower
+/// index), largest first, with the softmax of their logits as weights.
+pub fn route(logits: &[f32], used: usize) -> Vec<(usize, f32)> {
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    idx.truncate(used);
+    let top = logits[idx[0]];
+    let e: Vec<f32> = idx.iter().map(|&i| (logits[i] - top).exp()).collect();
+    let sum: f32 = e.iter().sum();
+    idx.into_iter().zip(e).map(|(i, v)| (i, v / sum)).collect()
+}
+
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }

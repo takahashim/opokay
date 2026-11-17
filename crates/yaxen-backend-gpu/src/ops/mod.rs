@@ -2,6 +2,7 @@
 
 mod attention;
 mod matmul;
+mod moe;
 
 use anyhow::Result;
 use yaxen_model::{PAGE, PassMeta};

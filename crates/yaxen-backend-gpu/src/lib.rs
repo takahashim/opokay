@@ -434,6 +434,21 @@ impl GpuBackend {
     pub fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.g().select_rows(x, rows)
     }
+    /// A mixture-of-experts layer (see `yaxen_qwen35::QwenOps::moe`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe(
+        &mut self,
+        x: &Tensor,
+        router: &Weight,
+        gate_up: &Weight,
+        down: &Weight,
+        experts: usize,
+        used: usize,
+        shared: &Tensor,
+    ) -> Tensor {
+        let gemv = self.gemv;
+        self.g().moe(x, router, gate_up, down, experts, used, shared, gemv)
+    }
 }
 
 /// The browser's read-back: what the engine awaits for the greedy tokens of a pass.

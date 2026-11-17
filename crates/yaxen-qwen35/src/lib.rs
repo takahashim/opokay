@@ -15,9 +15,9 @@ pub mod repl;
 pub mod sampler;
 pub mod tokenizer;
 
-pub use backend::{DeltaNetWeights, MAX_CHECKPOINTS, Pass, QwenOps};
+pub use backend::{DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
 pub use chat::{ChatOptions, Effort, Message, Role};
-pub use config::{Config, LayerKind, VOrder};
+pub use config::{Config, LayerKind, Moe, VOrder};
 pub use cpu::Cpu;
 pub use model::{Forward, Model, Options, Pending, Speculate, State, argmax};
 pub use sampler::{Draft, Sampler, SamplerConfig};

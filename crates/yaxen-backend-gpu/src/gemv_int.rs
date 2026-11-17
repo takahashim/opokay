@@ -348,8 +348,35 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 /// per 4 values, the block's maximum and sums by subgroup shuffles), with the operations
 /// of `xquant_source`, so the results are the same bits. That saves the `xquant` dispatch,
 /// which costs more than its work when a pass is bound by reading the weights.
+///
+/// With `moe` (inline only), the rows are pairs of a token and an expert (`experts` of
+/// `MoeWeights`): workgroup `pair * gpp + g` takes lane-group block `g` of pair `pair`, whose
+/// weights are the rows `ids[pair] * es ..` (binding 4) and whose activation row is
+/// `pair / div`; it stores row `pair` of `y`. Immediates: N, K, T (1), first row (0), then
+/// es, div, gpp and the number of pairs.
 pub fn source(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline: bool) -> String {
+    source_moe(f, t, planes, rw, glu, inline, false)
+}
+
+///
+/// With `moe` and not `inline`, the rows are tiles of `t` pairs that take the same expert
+/// (`ops::moe`'s `MOE_TILES`): binding 5 holds the number of tiles, then per tile its expert
+/// and `t` pairs (`u32::MAX` past the last). Workgroup `tile * gpp + g` reads the planes of
+/// row `pair / div` for each pair of the tile, and stores row `pair` of `y`.
+pub fn source_moe(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline: bool, moe: bool) -> String {
     assert!(!inline || t == 1);
+    let tiles = moe && !inline;
+    let xrow = if moe { "xr" } else { "p.r0" };
+    let yrow = |j: usize| match (moe, tiles) {
+        (_, true) => format!("pr{j}"),
+        (true, false) => "pair".to_string(),
+        _ => format!("(p.r0 + {j}u)"),
+    };
+    // (the stores of the padding pairs of a tile are skipped)
+    let guard = |j: usize| -> (String, &'static str) {
+        if tiles { (format!("if (pr{j} != 0xffffffffu) {{ "), " }") } else { (String::new(), "") }
+    };
+    let ebase = if moe { "ebase + " } else { "" };
     let ks = f.ks;
     let np = 2 * planes; // vec4<u32> per row and block
     let top = if planes == 2 { "16383.0" } else { "127.0" };
@@ -357,7 +384,7 @@ pub fn source(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline:
     let w = &mut s;
     write!(
         w,
-        "struct P {{ n: u32, k: u32, t: u32, r0: u32 }}
+        "{pstruct}
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> y: array<f32>;
 {xdecl}
@@ -395,6 +422,17 @@ fn pk(v: vec4<i32>) -> u32 {{
 fn keep(v: vec2<f32>) -> vec2<f32> {{ return select(v, vec2<f32>(0.0), p.t == 0u); }}
 ",
         decl = f.decl,
+        pstruct = if moe {
+            if tiles {
+                "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, div: u32, gpp: u32, pairs: u32 }
+@group(0) @binding(5) var<storage, read> tab: array<u32>;"
+            } else {
+                "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, div: u32, gpp: u32, pairs: u32 }
+@group(0) @binding(4) var<storage, read> ids: array<u32>;"
+            }
+        } else {
+            "struct P { n: u32, k: u32, t: u32, r0: u32 }"
+        },
         xdecl = if inline {
             format!(
                 "@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
@@ -418,12 +456,43 @@ var<workgroup> xs: array<vec4<f32>, 32>;",
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
         @builtin(local_invocation_index) li: u32) {{
-    let group = wg.y * nw.x + wg.x;
     let grp = li / 32u;
     let lane = li % 32u;
 "
     )
     .unwrap();
+    if tiles {
+        write!(
+            w,
+            "    let gid = wg.y * nw.x + wg.x;
+    let tile = gid / p.gpp;
+    if (tile >= tab[0]) {{ return; }}
+    let group = gid % p.gpp;
+    let tb = 1u + tile * {}u;
+    let ebase = tab[tb] * p.es;
+",
+            t + 1
+        )
+        .unwrap();
+        for j in 0..t {
+            writeln!(w, "    let pr{j} = tab[tb + {}u];", j + 1).unwrap();
+            writeln!(w, "    let xr{j} = select(0u, pr{j} / p.div, pr{j} != 0xffffffffu);").unwrap();
+        }
+    } else if moe {
+        write!(
+            w,
+            "    let gid = wg.y * nw.x + wg.x;
+    let pair = gid / p.gpp;
+    if (pair >= p.pairs) {{ return; }}
+    let group = gid % p.gpp;
+    let ebase = ids[pair] * p.es;
+    let xr = pair / p.div;
+"
+        )
+        .unwrap();
+    } else {
+        writeln!(w, "    let group = wg.y * nw.x + wg.x;").unwrap();
+    }
     if !f.init.is_empty() {
         writeln!(w, "    {}\n    workgroupBarrier();", f.init).unwrap();
     }
@@ -431,12 +500,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     if glu {
         writeln!(w, "    let row0 = (group * 4u + (grp % 4u)) * {rw}u;").unwrap();
         for a in 0..rw {
-            writeln!(w, "    let rw{a} = select(0u, p.n, grp >= 4u) + min(row0 + {a}u, p.n - 1u);").unwrap();
+            writeln!(w, "    let rw{a} = {ebase}select(0u, p.n, grp >= 4u) + min(row0 + {a}u, p.n - 1u);").unwrap();
         }
     } else {
         writeln!(w, "    let row0 = (group * 8u + grp) * {rw}u;").unwrap();
         for a in 0..rw {
-            writeln!(w, "    let rw{a} = min(row0 + {a}u, p.n - 1u);").unwrap();
+            writeln!(w, "    let rw{a} = {ebase}min(row0 + {a}u, p.n - 1u);").unwrap();
         }
     }
     for a in 0..rw {
@@ -453,7 +522,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
             "    let qb = li / 8u;
     let qi = li % 8u;
     for (var c0 = 0u; c0 < nb; c0 += 32u) {{
-        let v = x[(p.r0 * nb + min(c0 + qb, nb - 1u)) * 8u + qi];
+        let v = x[({xrow} * nb + min(c0 + qb, nb - 1u)) * 8u + qi];
         let av = abs(v);
         var amax = max(max(av.x, av.y), max(av.z, av.w));
         amax = max(amax, subgroupShuffleXor(amax, 1u));
@@ -516,7 +585,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
         )
         .unwrap();
     } else {
-        writeln!(w, "    let xb = p.r0 * {np}u * nb;").unwrap();
+        if !tiles {
+            writeln!(w, "    let xb = p.r0 * {np}u * nb;").unwrap();
+        }
         writeln!(w, "    for (var kb = lane; kb < nb; kb += 32u) {{").unwrap();
     }
     // Activations: [row][plane][2][block] of vec4<u32>, units and sums [row][block]: the
@@ -528,14 +599,24 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
                 if inline {
                     writeln!(w, "        let x{j}_{pl}_{v} = xq[lane * {np}u + {}u];", 2 * pl + v).unwrap();
                 } else {
-                    writeln!(w, "        let x{j}_{pl}_{v} = xq[xb + {}u * nb + kb];", j * np + 2 * pl + v).unwrap();
+                    if tiles {
+                        writeln!(w, "        let x{j}_{pl}_{v} = xq[(xr{j} * {np}u + {}u) * nb + kb];", 2 * pl + v)
+                            .unwrap();
+                    } else {
+                        writeln!(w, "        let x{j}_{pl}_{v} = xq[xb + {}u * nb + kb];", j * np + 2 * pl + v)
+                            .unwrap();
+                    }
                 }
             }
         }
         if inline {
             writeln!(w, "        let xv{j} = xs[lane];").unwrap();
         } else {
-            writeln!(w, "        let xv{j} = xs[(p.r0 + {j}u) * nb + kb];").unwrap();
+            if tiles {
+                writeln!(w, "        let xv{j} = xs[xr{j} * nb + kb];").unwrap();
+            } else {
+                writeln!(w, "        let xv{j} = xs[(p.r0 + {j}u) * nb + kb];").unwrap();
+            }
         }
     };
     // The first rows' loads go out before the weights'.
@@ -627,9 +708,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
             writeln!(w, "        let o = (group * 4u + li) * {rw}u + {a}u;").unwrap();
             for j in 0..t {
                 writeln!(w, "        let g{j} = red[(li * {rw}u + {a}u) * {t}u + {j}u];").unwrap();
+                let (o, c) = guard(j);
                 writeln!(
                     w,
-                    "        y[(p.r0 + {j}u) * p.n + o] = g{j} / (1.0 + exp(-g{j})) * red[((li + 4u) * {rw}u + {a}u) * {t}u + {j}u];"
+                    "        {o}y[{} * p.n + o] = g{j} / (1.0 + exp(-g{j})) * red[((li + 4u) * {rw}u + {a}u) * {t}u + {j}u];{c}",
+                    yrow(j)
                 )
                 .unwrap();
             }
@@ -639,7 +722,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
         for a in 0..rw {
             writeln!(w, "    if (lane == 0u && row0 + {a}u < p.n) {{").unwrap();
             for j in 0..t {
-                writeln!(w, "        y[(p.r0 + {j}u) * p.n + row0 + {a}u] = r{a}_{j};").unwrap();
+                let (o, c) = guard(j);
+                writeln!(w, "        {o}y[{} * p.n + row0 + {a}u] = r{a}_{j};{c}", yrow(j)).unwrap();
             }
             writeln!(w, "    }}").unwrap();
         }

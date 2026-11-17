@@ -3,7 +3,7 @@
 
 use anyhow::{Result, ensure};
 use yaxen_model::{PAGE, Quant, TensorRef};
-use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, Pass, QwenOps, VOrder};
+use yaxen_qwen35::{Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder};
 
 use super::shaders::ATTN_TILE_BYTES;
 use crate::kernels::KernelId;
@@ -93,6 +93,11 @@ impl QwenOps for QwenGpu {
     fn load_matrix(&mut self, t: &TensorRef) -> Result<Weight> {
         ensure!(t.shape.len() == 2, "expected a matrix, got shape {:?}", t.shape);
         self.gpu.load_weight(t, self.quant)
+    }
+
+    fn load_router(&mut self, t: &TensorRef) -> Result<Weight> {
+        ensure!(t.shape.len() == 2, "expected a matrix, got shape {:?}", t.shape);
+        self.gpu.load_weight(t, Quant::Bf16)
     }
 
     fn load_output(&mut self, t: &TensorRef) -> Result<Weight> {
@@ -234,6 +239,10 @@ impl QwenOps for QwenGpu {
 
     fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.gpu.select_rows(x, rows)
+    }
+
+    fn moe(&mut self, x: &Tensor, w: &MoeWeights<Weight>, shared: &Tensor) -> Tensor {
+        self.gpu.moe(x, &w.router, &w.gate_up, &w.down, w.experts, w.used, shared)
     }
 
     fn deltanet(

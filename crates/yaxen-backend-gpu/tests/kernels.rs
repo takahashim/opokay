@@ -398,3 +398,63 @@ fn embedding_rows_match_the_table() {
     let got = gpu.debug_embed(&bytes, GgmlType::Bf16, h, &ids);
     assert_eq!(got, want);
 }
+
+/// A mixture-of-experts layer against the host: the router's top experts, their products,
+/// the softmax weights and the shared expert's gate.
+#[test]
+#[ignore]
+fn moe_matches_host() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let (experts, used, h, ff) = (16, 4, 512, 256);
+    let silu = |v: f32| v / (1.0 + (-v).exp());
+    for (gu_type, down_type) in [(GgmlType::Q4K, GgmlType::Q5K), (GgmlType::Q8_0, GgmlType::Q6K)] {
+        let gu = ggml_blocks(gu_type, experts * 2 * ff, h, 5);
+        let dn = ggml_blocks(down_type, experts * h, ff, 6);
+        let (gud, dnd) = (
+            yaxen_model::ggml::dequantize(gu_type, &gu, experts * 2 * ff * h),
+            yaxen_model::ggml::dequantize(down_type, &dn, experts * h * ff),
+        );
+        // (bf16 values: the GPU keeps the router in bf16)
+        let router: Vec<f32> =
+            values((experts + 1) * h, 9).iter().map(|&v| f32::from_bits((f32_to_bf16(v * 0.1) as u32) << 16)).collect();
+        // (2100 rows: more than 8192 pairs)
+        for t in [1, 2, 5, 16, 40, 200, 2100] {
+            let x = values(t * h, 30 + t as u64);
+            let shared = values(t * h, 40 + t as u64);
+            let mut want = vec![0f32; t * h];
+            for r in 0..t {
+                let xr = &x[r * h..(r + 1) * h];
+                let l: Vec<f32> = (0..=experts)
+                    .map(|e| router[e * h..(e + 1) * h].iter().zip(xr).map(|(a, b)| a * b).sum())
+                    .collect();
+                let mut idx: Vec<usize> = (0..experts).collect();
+                idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                let top = &idx[..used];
+                let z: f32 = top.iter().map(|&e| (l[e] - l[top[0]]).exp()).sum();
+                let gate = 1.0 / (1.0 + (-l[experts]).exp());
+                for c in 0..h {
+                    want[r * h + c] = gate * shared[r * h + c];
+                }
+                for &e in top {
+                    let p = (l[e] - l[top[0]]).exp() / z;
+                    let row = |m: &[f32], i: usize, k: usize| -> f32 {
+                        m[i * k..(i + 1) * k].iter().zip(if k == h { xr } else { &[][..] }).map(|(a, b)| a * b).sum()
+                    };
+                    let act: Vec<f32> = (0..ff)
+                        .map(|i| silu(row(&gud, e * 2 * ff + i, h)) * row(&gud, e * 2 * ff + ff + i, h))
+                        .collect();
+                    for c in 0..h {
+                        let d: f32 =
+                            dnd[(e * h + c) * ff..(e * h + c + 1) * ff].iter().zip(&act).map(|(a, b)| a * b).sum();
+                        want[r * h + c] += p * d;
+                    }
+                }
+            }
+            let got = gpu.debug_moe(&x, t, &router, (gu_type, &gu), (down_type, &dn), (experts, used, ff), &shared);
+            assert_eq!(got.len(), want.len());
+            let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(err <= 3e-3 * scale.max(1.0), "{gu_type:?}/{down_type:?} t={t}: err {err} (scale {scale})");
+        }
+    }
+}

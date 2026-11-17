@@ -111,6 +111,34 @@ impl TensorRef {
         Ok(Self::from_bytes(vec![n, k], to, out))
     }
 
+    /// The same bytes with another shape of as many values.
+    pub fn reshaped(&self, shape: Vec<usize>) -> Result<TensorRef> {
+        ensure!(shape.iter().product::<usize>() == self.numel(), "reshaping {:?} to {shape:?}", self.shape);
+        Ok(TensorRef { shape, ..self.clone() })
+    }
+
+    /// Expert tensors `[experts, n_i, k]` (a GGUF file's `*_exps`) as one matrix
+    /// `[experts * sum(n_i), k]` whose rows are, per expert, its rows of each part in order:
+    /// expert `e`'s `[gate; up]` for `parts = [gate, up]`.
+    pub fn stack_experts(parts: &[&TensorRef]) -> Result<TensorRef> {
+        let first = parts.first().context("nothing to stack")?;
+        let &[e, _, k] = &first.shape[..] else { bail!("expert tensors are [experts, n, k]") };
+        for t in parts {
+            ensure!(t.shape.len() == 3 && t.shape[0] == e && t.shape[2] == k, "expert tensors of other shapes");
+            ensure!(t.dtype == first.dtype, "stacked expert tensors must share a type");
+            ensure!(t.minus == 0.0, "stacking a tensor with an offset");
+        }
+        let per: Vec<usize> = parts.iter().map(|t| t.len / e).collect();
+        let mut bytes = Vec::with_capacity(parts.iter().map(|t| t.len).sum());
+        for x in 0..e {
+            for (t, &n) in parts.iter().zip(&per) {
+                bytes.extend_from_slice(&t.bytes()[x * n..(x + 1) * n]);
+            }
+        }
+        let rows = e * parts.iter().map(|t| t.shape[1]).sum::<usize>();
+        Ok(Self::from_bytes(vec![rows, k], first.dtype, bytes))
+    }
+
     /// Row `r` of a matrix as f32.
     pub fn row_f32(&self, r: usize) -> Vec<f32> {
         let k = self.shape[1];
@@ -283,5 +311,24 @@ impl Weights {
         let t = self.get(name)?;
         ensure!(t.shape == shape, "{name}: shape {:?}, expected {:?}", t.shape, shape);
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experts_stack_per_expert() {
+        let t = |base: u16| {
+            let v: Vec<u16> = (0..2 * 2 * 3).map(|i| base + i).collect();
+            TensorRef::from_bf16(vec![2, 2, 3], v)
+        };
+        let (g, u) = (t(0), t(100));
+        let s = TensorRef::stack_experts(&[&g, &u]).unwrap();
+        assert_eq!(s.shape, [8, 3]);
+        let rows: Vec<u16> = s.to_bf16_vec().chunks(3).map(|r| r[0]).collect();
+        // expert 0: its two gate rows, its two up rows; then expert 1's
+        assert_eq!(rows, [0, 3, 100, 103, 6, 9, 106, 109]);
     }
 }

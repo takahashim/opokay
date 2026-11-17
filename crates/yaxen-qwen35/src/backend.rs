@@ -47,6 +47,18 @@ impl Pass {
     }
 }
 
+/// The routed experts of a mixture-of-experts layer (`crate::config::Moe`).
+pub struct MoeWeights<W> {
+    /// `[experts + 1, hidden]`: the router's rows, then the shared expert's gate.
+    pub router: W,
+    /// `[experts * 2 * expert_ff, hidden]`: per expert, its gate rows then its up rows.
+    pub gate_up: W,
+    /// `[experts * hidden, expert_ff]`: per expert, its down projection.
+    pub down: W,
+    pub experts: usize,
+    pub used: usize,
+}
+
 /// The small tensors of a Gated DeltaNet layer, beside its matrices.
 pub struct DeltaNetWeights<W> {
     /// The depthwise causal convolution, `[conv_dim, kernel]`.
@@ -85,6 +97,11 @@ pub trait QwenOps {
     fn stored_bytes(&self, w: &Self::Weight) -> usize;
     /// A vector (norm weights and the like), already as the layers use it.
     fn load_vector(&mut self, v: &[f32]) -> Result<Self::Weight>;
+    /// A router `[experts + 1, hidden]` (kept more precisely than the other matrices where
+    /// the backend can: which experts a token takes turns on its logits).
+    fn load_router(&mut self, t: &TensorRef) -> Result<Self::Weight> {
+        self.load_matrix(t)
+    }
 
     /// The KV arena (`kv_pages` pages for each full-attention layer) and `slots` DeltaNet
     /// state slots, zeroed.
@@ -114,6 +131,11 @@ pub trait QwenOps {
     fn matmul_glu(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// The given rows of `x`.
     fn select_rows(&mut self, x: &Self::Tensor, rows: &[usize]) -> Self::Tensor;
+    /// A mixture-of-experts layer on `x` `[rows, hidden]`: with `l = x · routerᵀ`, the
+    /// `used` experts of the largest `l[..experts]` (ties to the lower index), each
+    /// `down_e · silu(gate_e · x) * (up_e · x)` weighted by the softmax of their logits,
+    /// summed, plus `sigmoid(l[experts]) * shared` (the shared expert's output).
+    fn moe(&mut self, x: &Self::Tensor, w: &MoeWeights<Self::Weight>, shared: &Self::Tensor) -> Self::Tensor;
 
     /// Gated DeltaNet layer `lin` (counting DeltaNet layers only) from its projections:
     /// `qkv` `[rows, conv_dim]`, `z` `[rows, v_heads * v_dim]` and `ba` `[rows, 2 * v_heads]`

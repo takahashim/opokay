@@ -81,6 +81,21 @@ pub(crate) enum KernelId {
         glu: bool,
         inline: bool,
     },
+    /// `gemv_int::source_moe`: the integer GEMV over the experts' rows of (token, expert)
+    /// pairs: one row per pair (inline) for `tile` 0, else tiles of `tile` pairs.
+    GemvMoe {
+        fmt: Format,
+        planes: usize,
+        rw: usize,
+        glu: bool,
+        tile: usize,
+    },
+    /// The mixture of experts' routing, grouping into tiles and weighted sum (`ops::moe`).
+    MoeRoute,
+    MoeTiles {
+        tile: usize,
+    },
+    MoeCombine,
     RmsNorm {
         msl: bool,
     },
@@ -154,6 +169,10 @@ impl KernelId {
                 let rows = if inline { "1i".to_string() } else { t.to_string() };
                 format!("gemvi{planes}_{rows}x{rw}{}_{}", gl(glu), fmt.suffix())
             }
+            GemvMoe { fmt, planes, rw, glu, tile } => format!("gemve{planes}_{tile}x{rw}{}_{}", gl(glu), fmt.suffix()),
+            MoeRoute => "moe_route".into(),
+            MoeTiles { tile } => format!("moe_tiles{tile}"),
+            MoeCombine => "moe_combine".into(),
             RmsNorm { msl } => if msl { "rmsnorm_msl" } else { "rmsnorm" }.into(),
             AddNorm(AddNormKind::Plain) => "add_norm".into(),
             AddNorm(AddNormKind::Subgroup) => "add_norm_sg".into(),
@@ -193,6 +212,13 @@ impl KernelId {
             GemmInt { .. } | GemvInt { inline: false, .. } => PLANES,
             // (the f32 row in place of the planes, and no scales of its own)
             GemvInt { inline: true, .. } => &[false, true, true, true],
+            // (and the pairs' experts)
+            GemvMoe { tile: 0, .. } => &[false, true, true, true, true],
+            // (the planes, the weights, the rows' scales and sums, the tiles)
+            GemvMoe { .. } => &[false, true, true, true, true, true],
+            MoeRoute => &[false, false, true],
+            MoeTiles { .. } => &[false, true],
+            MoeCombine => &[false, true, true, true],
             RmsNorm { .. } | Embed | AttnCombine => &[false, true, true],
             AddNorm(_) => &[false, false, true, true, true],
             Attention => &[false, true, true, true, true, true],
@@ -254,6 +280,21 @@ impl KernelId {
             GemvInt { fmt, planes, t, rw, glu, inline } => {
                 gemv_int::source(fmt.gemv_int().expect("an integer GEMV format"), t, planes, rw, glu, inline)
             }
+            GemvMoe { fmt, planes, rw, glu, tile } => gemv_int::source_moe(
+                fmt.gemv_int().expect("an integer GEMV format"),
+                tile.max(1),
+                planes,
+                rw,
+                glu,
+                tile == 0,
+                true,
+            ),
+            MoeRoute => MOE_ROUTE.into(),
+            MoeTiles { tile } => MOE_TILES
+                .replace("{T1}", &(tile - 1).to_string())
+                .replace("{T2}", &(tile + 1).to_string())
+                .replace("{T}", &tile.to_string()),
+            MoeCombine => MOE_COMBINE.into(),
             RmsNorm { msl: false } => RMSNORM.into(),
             RmsNorm { msl: true } => msl::rmsnorm_source(),
             AddNorm(AddNormKind::Plain) => ADD_NORM.into(),
@@ -769,7 +810,18 @@ mod tests {
             crate::qwen::shaders::qk_prep(true),
             crate::qwen::shaders::recurrence(),
         ];
-        for src in &srcs {
+        // (the mixture of experts' kernels: the routing, the sum, the expert GEMVs)
+        let tiles = shaders::MOE_TILES.replace("{T1}", "7").replace("{T2}", "9").replace("{T}", "8");
+        let mut moe = vec![shaders::MOE_ROUTE.to_string(), shaders::MOE_COMBINE.to_string(), tiles];
+        for f in gemv_int::FORMATS.iter() {
+            for glu in [false, true] {
+                for (t, inline) in [(1, true), (8, false)] {
+                    let src = gemv_int::source_moe(f, t, 2, 4, glu, inline, true);
+                    moe.push(src.replace("{SPAD}", &SCALE_PAD.to_string()));
+                }
+            }
+        }
+        for src in srcs.iter().chain(&moe) {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
             let mut v =
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
