@@ -1,7 +1,7 @@
 //! Times a qwen35 prefill and decode on the GPU, and prints the greedy continuation of a
 //! short prompt so that the output can be eyeballed.
 //!
-//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4] [--kv-f32] [--two-stage]`
+//! `cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4] [--kv-f32] [--two-stage] [--sync-chunks] [--rows N,M,..]`
 //!
 //! By default the matrices keep a GGUF file's format (a checkpoint's bf16 becomes Q8) and
 //! the device's tuned kernels run; `--f32` keeps bf16 and runs the f32 GEMM and GEMV, as
@@ -21,7 +21,9 @@ fn main() {
     let mut pos = args
         .iter()
         .enumerate()
-        .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || (args[i - 1] != "--gemm" && args[i - 1] != "--output")))
+        .filter(|(i, a)| {
+            !a.starts_with("--") && (*i == 0 || !["--gemm", "--output", "--rows"].contains(&args[i - 1].as_str()))
+        })
         .map(|(_, a)| a);
     let path = std::path::PathBuf::from(pos.next().expect("model directory or GGUF file"));
     let n: usize = pos.next().map_or(256, |s| s.parse().unwrap());
@@ -80,6 +82,19 @@ fn main() {
         logits = model.forward(&mut st, &[next], false, false).unwrap().logits;
     }
     let dec = t.elapsed().as_secs_f64() / steps as f64;
+    // (`--rows N,M,..`: passes of that many rows after the prompt, as a verification of drafts
+    // takes, against one row)
+    if let Some(i) = args.iter().position(|a| a == "--rows") {
+        for rows in args[i + 1].split(',').map(|r| r.parse::<usize>().unwrap()) {
+            let t = Instant::now();
+            for _ in 0..steps {
+                let ids: Vec<u32> = (0..rows as u32).map(|j| 1000 + j * 13 % 4000).collect();
+                model.forward(&mut st, &ids, true, false).unwrap();
+            }
+            let pass = t.elapsed().as_secs_f64() / steps as f64;
+            println!("pass of {rows} rows: {:.1} ms ({:.2} of one row's)", pass * 1e3, pass / dec);
+        }
+    }
     model.free_state(st);
     println!(
         "prefill {n} tokens: {pre:.2} s ({:.1} tok/s), decode: {:.1} ms/token ({:.1} tok/s)",
