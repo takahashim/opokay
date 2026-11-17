@@ -410,7 +410,7 @@ fn two_stage_head_keeps_the_top() {
     let ids = prompt(40);
     let run = |g: &mut Model<QwenGpu>| {
         let mut st = g.new_state().unwrap();
-        let f = g.forward(&mut st, &ids, true, false).unwrap();
+        let f = g.forward(&mut st, &ids, false, true).unwrap();
         g.free_state(st);
         f.logits
     };
@@ -434,4 +434,44 @@ fn two_stage_head_keeps_the_top() {
     g.set_two_stage_head(false);
     let b = g.generate(&short, 16).unwrap();
     assert_eq!(a, b);
+}
+
+/// The prefill attention on cooperative matrices against the other kernels, on the GPU alone
+/// (f16 KV): every layer's input after a pass of 1500 rows (past Gemma 4's window of 1024,
+/// and through its global layers' heads of 512), by the median row, over the first 8 layers
+/// (Gemma 4 amplifies any rounding layer by layer, to 0.3 at its last against the CPU from
+/// either kernel: HISTORY 8.40).
+#[test]
+#[ignore]
+fn coop_attention_matches_the_other_kernels() {
+    let Some(path) = model_path() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let mut backend = QwenGpu::new(GpuBackend::new().unwrap(), Quant::Auto);
+    backend.kv_f16 = true;
+    let mut g = Model::load(&path, backend, Options { kv_tokens: 2048, slots: 1, snapshots: 0 }).unwrap();
+    let ids = prompt(1500);
+    let mut run = |coop: bool| {
+        g.backend.coop_attention = coop;
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, &ids, false, true).unwrap();
+        g.free_state(st);
+        f
+    };
+    let (a, b) = (run(true), run(false));
+    let h = g.cfg.hidden_size;
+    let mut line = String::new();
+    let mut worst = 0f64;
+    for (i, (x, y)) in a.hidden.iter().zip(&b.hidden).enumerate() {
+        let mut per: Vec<f64> = (0..ids.len()).map(|r| rel(&x[r * h..(r + 1) * h], &y[r * h..(r + 1) * h])).collect();
+        per.sort_by(f64::total_cmp);
+        let med = per[per.len() / 2];
+        if i < 8 {
+            worst = worst.max(med);
+        }
+        line += &format!(" {i}:{med:.1e}");
+    }
+    eprintln!("median row's rel err by layer:{line}");
+    assert!(worst < 5e-2, "median row {worst:.2e}");
 }

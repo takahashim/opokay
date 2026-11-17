@@ -34,6 +34,9 @@ pub struct QwenGpu {
     /// Keep the KV cache in f16 (the default: half the memory, and long prompts 6-8% faster;
     /// the logits move by about 5e-4 against f32, HISTORY 8.21). Set before loading.
     pub kv_f16: bool,
+    /// Prefill attention on cooperative matrices where the device has them (the default;
+    /// `YAXEN_ATTN_COOP=0` also turns it off): to compare with the other kernels.
+    pub coop_attention: bool,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
     runs: usize,
     /// Rows of the pass whose state is kept (`Pass::ckpt`).
@@ -63,7 +66,7 @@ pub struct QwenStore {
 
 impl QwenGpu {
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
-        QwenGpu { gpu, quant, output_quant: None, kv_f16: true, runs: 0, ckrows: 0 }
+        QwenGpu { gpu, quant, output_quant: None, kv_f16: true, coop_attention: true, runs: 0, ckrows: 0 }
     }
 }
 
@@ -332,15 +335,21 @@ impl QwenOps for QwenGpu {
             ((nh + nkv) as u32, t as u32),
         );
         let o = g.tensor(t, nh * hd);
-        // Prefill passes of heads of 256 on cooperative matrices (Qwen's kernel without its
-        // gate, within the window); the rest split the keys.
-        if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && store.kv.f16 && attn_coop(&g.caps) {
+        // Prefill passes on cooperative matrices (Qwen's kernel without its gate, within the
+        // window, for heads of 256 and 512); the rest split the keys.
+        if t > TILE_MIN_ROWS
+            && (hd == 256 || hd == 512)
+            && g.caps.subgroups
+            && store.kv.f16
+            && self.coop_attention
+            && attn_coop(&g.caps)
+        {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
             let runs = g.meta_buf(MetaBuf::QwRuns);
             g.dispatch(KernelId::QwVTail, &[&vc, &rows, &runs, &pages], &[(kvd / 2) as u32, 0], (self.runs as u32, 1));
             g.dispatch(
-                KernelId::QwAttnCoop,
+                KernelId::QwAttnCoop { hd },
                 &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles, qh.buf()],
                 &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
                 (nh as u32, n_tiles),
@@ -484,7 +493,13 @@ impl QwenOps for QwenGpu {
         let scale = 1.0 / (hd as f32).sqrt();
         // Prefill passes: tiles of rows share the keys' loads, on cooperative matrices where
         // there are 16x16 ones and the KV is f16 (`YAXEN_ATTN_COOP=0`: the f32 tile kernel).
-        if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && store.kv.f16 && attn_coop(&g.caps) {
+        if t > TILE_MIN_ROWS
+            && hd == 256
+            && g.caps.subgroups
+            && store.kv.f16
+            && self.coop_attention
+            && attn_coop(&g.caps)
+        {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             // (the queries in f16, 32 rows per tile; the heads of a tile are dispatched side by
             // side: those of a KV head read the same keys at about the same time)
@@ -497,7 +512,7 @@ impl QwenOps for QwenGpu {
                 (self.runs as u32, 1),
             );
             g.dispatch(
-                KernelId::QwAttnCoop,
+                KernelId::QwAttnCoop { hd: 256 },
                 &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles, qh.buf()],
                 &[nh as u32, nkv as u32, first_key as u32, scale.to_bits(), 0, (nkv * hd) as u32, 1],
                 (nh as u32, n_tiles),

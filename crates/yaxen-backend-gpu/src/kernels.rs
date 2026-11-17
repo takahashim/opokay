@@ -158,9 +158,11 @@ pub(crate) enum KernelId {
         hd: usize,
         f16: bool,
     },
-    /// qwen35: the prefill attention on cooperative matrices (head size 256, f16 KV), and the
-    /// zeroing of the V it reads past the sequences' ends.
-    QwAttnCoop,
+    /// qwen35: the prefill attention on cooperative matrices (head size 256, or Gemma 4's 512;
+    /// f16 KV), and the zeroing of the V it reads past the sequences' ends.
+    QwAttnCoop {
+        hd: usize,
+    },
     QwVTail,
     /// Gemma 4: q/k/v norms, RoPE and the KV write; the attention without a gate, within a
     /// window, for `g` query heads per KV head and head size `hd`; its merge.
@@ -239,7 +241,8 @@ impl KernelId {
             QwAttention { g, hd, f16 } => format!("qw_attention_g{g}_d{hd}{}", kv(f16)),
             QwAttnCombine => "qw_attn_combine".into(),
             QwAttnTile { hd, f16 } => format!("qw_attn_tile_d{hd}{}", kv(f16)),
-            QwAttnCoop => "qw_attn_coop".into(),
+            QwAttnCoop { hd: 256 } => "qw_attn_coop".into(),
+            QwAttnCoop { hd } => format!("qw_attn_coop_d{hd}"),
             QwVTail => "qw_v_tail".into(),
             GmPrep { f16 } => format!("gm_prep{}", kv(f16)),
             GmAttention { g, hd, f16 } => format!("gm_attention_g{g}_d{hd}{}", kv(f16)),
@@ -287,7 +290,7 @@ impl KernelId {
             QwAttnCombine => &[false, true, true, true],
             QwAttnTile { .. } => &[false, true, true, true, true, true, true, true],
             // (and the queries in f16)
-            QwAttnCoop => &[false, true, true, true, true, true, true, true, false],
+            QwAttnCoop { .. } => &[false, true, true, true, true, true, true, true, false],
             QwVTail => &[false, true, true, true],
             GmPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
             GmAttention { .. } => &[false, true, true, true, true, true, false, false],
@@ -389,7 +392,7 @@ impl KernelId {
             QwAttention { g, hd, f16 } => crate::qwen::shaders::attention(g, hd, f16),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
-            QwAttnCoop => crate::qwen::shaders::attn_coop(),
+            QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
             QwVTail => crate::qwen::shaders::V_TAIL.into(),
             GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
             GmAttention { g, hd, f16 } => crate::qwen::shaders::attention_plain(g, hd, f16),
@@ -496,7 +499,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         }
     }
     if caps.subgroups && caps.coop_size == 16 && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_COOP_BYTES {
-        out.extend([QwAttnCoop, QwVTail]);
+        out.extend([QwAttnCoop { hd: 256 }, QwVTail]);
     }
     out
 }
@@ -888,7 +891,8 @@ mod tests {
             crate::qwen::shaders::attention(6, 256, true),
             crate::qwen::shaders::qk_prep(true),
             crate::qwen::shaders::recurrence(),
-            crate::qwen::shaders::attn_coop(),
+            crate::qwen::shaders::attn_coop(256),
+            crate::qwen::shaders::attn_coop(512),
             crate::qwen::shaders::V_TAIL.to_string(),
             crate::qwen::shaders::gemma_prep(false),
             crate::qwen::shaders::gemma_prep(true),

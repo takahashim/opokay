@@ -1,6 +1,7 @@
 //! Perplexity of a qwen35 model on a text file, as llama.cpp's `llama-perplexity` computes
 //! it: the tokens in chunks of `--ctx` (default 512), each chunk from an empty state, and the
-//! second half of every chunk scored (`ctx / 2 - 1` predictions per chunk).
+//! second half of every chunk scored (`ctx / 2 - 1` predictions per chunk; Gemma 4's chunks
+//! start with `<bos>`).
 //!
 //! `cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND] [--output q4|q8] [--kv-f32]`
 
@@ -49,12 +50,19 @@ fn main() -> Result<()> {
     let vocab = model.cfg.vocab_size;
     let chunks = (ids.len() / ctx).min(max_chunks);
     eprintln!("{} tokens, {chunks} chunks of {ctx} on {}", ids.len(), model.backend.name());
+    let bos = model.cfg.gemma.as_ref().and(tok.token_id("<bos>"));
     let first = ctx / 2;
     let rows: Vec<usize> = (first..ctx - 1).collect();
     let (mut nll, mut nll2, mut count) = (0f64, 0f64, 0usize);
     let t = Instant::now();
     for c in 0..chunks {
-        let chunk = &ids[c * ctx..(c + 1) * ctx];
+        let mut chunk = ids[c * ctx..(c + 1) * ctx].to_vec();
+        // (Gemma 4 wants its `<bos>` first: llama-perplexity puts it in place of the chunk's
+        // first token)
+        if let Some(b) = bos {
+            chunk[0] = b;
+        }
+        let chunk = &chunk[..];
         let mut st = model.new_state()?;
         let logits = model.forward_rows(&mut st, chunk, &rows)?;
         model.free_state(st);

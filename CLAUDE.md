@@ -35,7 +35,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
   任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
-  デコード 26〜29 tok/s、プリフィル 512 で 411、4k で 332 tok/s (llama.cpp 472、433)。`chat`、`serve`、`summarize`、`review` で使える。
+  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 414 / 389 / 351 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.40)。`chat`、`serve`、`summarize`、`review` で使える。
 - 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 

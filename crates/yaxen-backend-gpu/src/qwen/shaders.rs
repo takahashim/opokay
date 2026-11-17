@@ -742,14 +742,15 @@ pub const ATTN_COOP_BYTES: u32 = 4 * 32 * 32 * 4 + 32 * 32 * 2 + 2 * 32 * 4 + 4;
 /// `window` or more positions before the row's, are masked (the arena's values there are read,
 /// finite, and weighted 0). The output gate (`sigmoid` of the second half of a head's `qa`
 /// rows) is applied with `gate` (Gemma 4 has none); the arena's slots are `kvd` values apart.
-pub fn attn_coop() -> String {
+pub fn attn_coop(hd: usize) -> String {
+    // (chunks of 16 dimensions; a subgroup's share of them with at least 2 subgroups)
+    let (chunks, most) = (hd / 16, hd / 32);
     let mut s = String::from(
         r#"enable f16;
 enable wgpu_cooperative_matrix;
 struct P { nh: u32, nkv: u32, first: u32, scale: f32, window: u32, kvd: u32, gate: u32, _a: u32 }
 var<immediate> p: P;
-const HD: u32 = 256u;
-const QS: u32 = 264u;
+const HD: u32 = {HD}u;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> kc: array<f16>;
@@ -786,7 +787,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     // (the tile's queries in f16 in its own 32 rows of `qh`, rows past the tile's zero)
     let qb = (wg.y * 32u * p.nh + h) * HD;
     let qstride = p.nh * HD;
-    for (var i = li; i < 8192u; i += 128u) {
+    for (var i = li; i < 32u * HD; i += 128u) {
         let r = i / HD;
         var v = 0.0;
         if (r < n) { v = q[((tile.x + r) * p.nh + h) * HD + i % HD]; }
@@ -801,7 +802,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     var l = 0.0;
     workgroupBarrier();
 "#,
-    );
+    )
+    .replace("{HD}", &hd.to_string());
     // The scores of the block's keys into `sb`: tile `u` (strip u / 2, keys 16 (u % 2)) to
     // subgroup u % nsub.
     // The scores of the block: subgroup `sg` takes the dimensions `16 (sg dn ..)` (`dn = 16 /
@@ -809,7 +811,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     // serving both halves and each of K both strips, into its own plane of `sb`.
     let mut scores = String::from(
         r#"
-        let dn = 16u / nsub;
+        let dn = {chunks}u / nsub;
         let ja = c0;
         let jb = c0 + 16u;
         let kba = (pages[pt + ja / 128u] * 128u + ja % 128u) * kvd + koff;
@@ -834,7 +836,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             s11 = coopMultiplyAdd(a1, b1, s11);
         }
         let pl = sg * 1024u;"#,
-    );
+    )
+    .replace("{chunks}", &chunks.to_string());
     for (name, off) in [("s00", 0), ("s01", 16), ("s10", 512), ("s11", 528)] {
         scores.push_str(&format!(
             r#"
@@ -869,7 +872,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 "#
     ));
     // Pass 2: P against the maxima, O += P V.
-    for i in 0..8 {
+    for i in 0..most {
         s.push_str(&format!("    var o0_{i} = coop_mat16x16<f32, C>();\n    var o1_{i} = coop_mat16x16<f32, C>();\n"));
     }
     s.push_str("    for (var c0 = start; c0 < len; c0 += 32u) {");
@@ -901,9 +904,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let p11 = coopLoadT<coop_mat16x16<f16, A>>(&pb[p11i], 32u);
 "#,
     );
-    for i in 0..8 {
+    for i in 0..most {
         s.push_str(&format!(
-            r#"        if ({i}u < 16u / nsub) {{
+            r#"        if ({i}u < {chunks}u / nsub) {{
             let dc = (sg + nsub * {i}u) * 16u;
             let via = va + dc;
             let vib = vb + dc;
@@ -927,16 +930,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 "#,
     );
     // The output: each subgroup's tiles through its 256 floats of `sb`, normalised and gated.
-    for i in 0..8 {
+    for i in 0..most {
         for st in 0..2 {
             s.push_str(&format!(
-                r#"    if ({i}u < 16u / nsub) {{
+                r#"    if ({i}u < {chunks}u / nsub) {{
         let oi = sg * 256u;
         let oc = o{st}_{i};
         coopStoreT(oc, &sb[oi], 16u);
     }}
     workgroupBarrier();
-    if ({i}u < 16u / nsub) {{
+    if ({i}u < {chunks}u / nsub) {{
         let dc = (sg + nsub * {i}u) * 16u;
         // (subgroups of at least 32 lanes)
         for (var c = 0u; c < 8u; c++) {{
