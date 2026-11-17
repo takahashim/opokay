@@ -115,4 +115,18 @@ impl Gpu {
         );
         y
     }
+
+    /// `gelu(gate) * up` of rows `[gate | up]`.
+    pub(crate) fn gelu_glu(&mut self, x: &Tensor) -> Tensor {
+        let inter = x.cols / 2;
+        let y = self.tensor(x.rows, inter);
+        let total = x.rows * inter;
+        self.dispatch(
+            KernelId::GeluGlu,
+            &[y.buf(), x.buf()],
+            &[inter as u32, total as u32],
+            grid(total.div_ceil(256) as u32),
+        );
+        y
+    }
 }

@@ -14,7 +14,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - `docs/llama-cpp-baseline.md`: llama.cpp での基準値、GGUF のテンソル構成、変換器が重みに行う変形。
 - `docs/from-yaxus/`: yaxus の設計書と計測の記録 (編集しない。GPU カーネルの経緯はここ)。
 
-## 現状 (2026-11-16 時点)
+## 現状 (2026-11-18 時点)
 
 - **開発の中心は Qwen3.5-9B の Q4_K_S** (`unsloth/Qwen3.5-9B-GGUF`、ユーザーの決定、2026-11-17 に lmstudio の Q4_K_M から
   切り替え。速く perplexity も低い、HISTORY 8.27)。27B は節目の検証用。
@@ -34,6 +34,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   長い文書の要約向け。MTP 層はまだ読まない。
 - 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
   任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
+- Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
+  デコード 26〜29 tok/s、プリフィル 512 で 411、4k で 332 tok/s (llama.cpp 472、433)。`chat`、`serve`、`summarize`、`review` で使える。
 - 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
@@ -72,7 +74,7 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - モデル (HF キャッシュ `~/.cache/huggingface/hub`): Qwen/Qwen3.5-0.8B、Qwen/Qwen3.5-4B (safetensors)、
   Qwen/Qwen3.8-27B (トークナイザと設定だけ、重みなし)、lmstudio-community/Qwen3.8-27B-GGUF の Q4_K_M
   (yaxen の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので yaxen では読めない)、
-  unsloth/Qwen3.5-0.8B-GGUF の BF16、unsloth/Qwen3.5-9B-GGUF の Q4_K_S (開発の中心)、IQ4_XS、UD-IQ3_XXS (HISTORY 8.27)、unsloth/Qwen3.5-35B-A3B-GGUF の Q4_K_M (MoE、HISTORY 8.30)、lmstudio-community/Qwen3.5-2B-GGUF と
+  unsloth/Qwen3.5-0.8B-GGUF の BF16、unsloth/Qwen3.5-9B-GGUF の Q4_K_S (開発の中心)、IQ4_XS、UD-IQ3_XXS (HISTORY 8.27)、unsloth/Qwen3.5-35B-A3B-GGUF の Q4_K_M (MoE、HISTORY 8.30)、google/gemma-4-26B-A4B-it-qat-q4_0-gguf (HISTORY 8.38)、lmstudio-community/Qwen3.5-2B-GGUF と
   4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (前の開発の中心、llama.cpp との一字一句の比較の記録はこれ)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
 - 9B の MTP 層: `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。

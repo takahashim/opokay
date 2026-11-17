@@ -91,10 +91,23 @@ pub(crate) enum KernelId {
         tile: usize,
         /// 16 lanes per weight row (`gemv_int::source_moe`).
         half: bool,
+        /// GELU in place of SiLU (with `glu`).
+        gelu: bool,
     },
     /// The mixture of experts' routing, grouping into tiles and weighted sum (`ops::moe`).
     MoeRoute,
     MoeTiles {
+        tile: usize,
+    },
+    /// The integer GEMM over tiles of pairs of one expert, and the rounding of the rows it
+    /// reads (gathered from the tiles with `tile` > 0).
+    GemmMoe {
+        fmt: Format,
+        planes: usize,
+        tn: usize,
+    },
+    XquantMoe {
+        planes: usize,
         tile: usize,
     },
     MoeCombine,
@@ -118,6 +131,8 @@ pub(crate) enum KernelId {
     Argmax1,
     Argmax2,
     Swiglu,
+    GeluGlu,
+    Scale,
     Add,
     /// qwen35 (`qwen::shaders`): the DeltaNet's convolution, its state, the q/k
     /// normalisation, the gates, the recurrence and the gated norm.
@@ -147,6 +162,17 @@ pub(crate) enum KernelId {
     /// zeroing of the V it reads past the sequences' ends.
     QwAttnCoop,
     QwVTail,
+    /// Gemma 4: q/k/v norms, RoPE and the KV write; the attention without a gate, within a
+    /// window, for `g` query heads per KV head and head size `hd`; its merge.
+    GmPrep {
+        f16: bool,
+    },
+    GmAttention {
+        g: usize,
+        hd: usize,
+        f16: bool,
+    },
+    GmAttnCombine,
 }
 
 impl KernelId {
@@ -175,11 +201,17 @@ impl KernelId {
                 let rows = if inline { "1i".to_string() } else { t.to_string() };
                 format!("gemvi{planes}_{rows}x{rw}{}_{}", gl(glu), fmt.suffix())
             }
-            GemvMoe { fmt, planes, rw, glu, tile, half } => {
-                format!("gemve{planes}_{tile}x{rw}{}{}_{}", gl(glu), if half { "h" } else { "" }, fmt.suffix())
-            }
+            GemvMoe { fmt, planes, rw, glu, tile, half, gelu } => format!(
+                "gemve{planes}_{tile}x{rw}{}{}{}_{}",
+                gl(glu),
+                if half { "h" } else { "" },
+                if gelu { "e" } else { "" },
+                fmt.suffix()
+            ),
             MoeRoute => "moe_route".into(),
             MoeTiles { tile } => format!("moe_tiles{tile}"),
+            GemmMoe { fmt, planes, tn } => format!("gemme{planes}_{tn}_{}", fmt.suffix()),
+            XquantMoe { planes, tile } => format!("xquante{planes}_{tile}"),
             MoeCombine => "moe_combine".into(),
             RmsNorm { msl } => if msl { "rmsnorm_msl" } else { "rmsnorm" }.into(),
             AddNorm(AddNormKind::Plain) => "add_norm".into(),
@@ -194,6 +226,8 @@ impl KernelId {
             Argmax1 => "argmax1".into(),
             Argmax2 => "argmax2".into(),
             Swiglu => "swiglu".into(),
+            GeluGlu => "gelu_glu".into(),
+            Scale => "scale".into(),
             Add => "add".into(),
             QwConv => "qw_conv".into(),
             QwConvState => "qw_conv_state".into(),
@@ -207,6 +241,9 @@ impl KernelId {
             QwAttnTile { hd, f16 } => format!("qw_attn_tile_d{hd}{}", kv(f16)),
             QwAttnCoop => "qw_attn_coop".into(),
             QwVTail => "qw_v_tail".into(),
+            GmPrep { f16 } => format!("gm_prep{}", kv(f16)),
+            GmAttention { g, hd, f16 } => format!("gm_attention_g{g}_d{hd}{}", kv(f16)),
+            GmAttnCombine => "gm_attn_combine".into(),
         }
     }
 
@@ -226,16 +263,20 @@ impl KernelId {
             GemvMoe { tile: 0, .. } => &[false, true, true, true, true],
             // (the planes, the weights, the rows' scales and sums, the tiles)
             GemvMoe { .. } => &[false, true, true, true, true, true],
-            MoeRoute => &[false, false, true],
-            MoeTiles { .. } => &[false, true],
-            MoeCombine => &[false, true, true, true],
+            MoeRoute => &[false, false, true, true],
+            MoeTiles { .. } => &[false, true, false],
+            MoeCombine => &[false, true, true, true, true],
+            GemmMoe { .. } => &[false, true, true, true, true, true],
+            XquantMoe { tile: 0, .. } => &[false, true, false],
+            XquantMoe { .. } => &[false, true, false, true],
             RmsNorm { .. } | Embed | AttnCombine => &[false, true, true],
             AddNorm(_) => &[false, false, true, true, true],
             Attention => &[false, true, true, true, true, true],
             AttnSplit { .. } => &[false, false, true, true, true, true, true],
             AttnTile => &[false, false, false, true, true, true, true, true, true],
             EmbedQ4k => &[false, true, true, true],
-            Argmax1 | Argmax2 | Swiglu | Add => &[false, true],
+            Argmax1 | Argmax2 | Swiglu | GeluGlu | Add => &[false, true],
+            Scale => &[false],
             QwConv => &[false, true, true, true, true, false],
             QwConvState => &[false, true, true],
             QwL2Norm => &[false, true],
@@ -248,6 +289,9 @@ impl KernelId {
             // (and the queries in f16)
             QwAttnCoop => &[false, true, true, true, true, true, true, true, false],
             QwVTail => &[false, true, true, true],
+            GmPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
+            GmAttention { .. } => &[false, true, true, true, true, true, false, false],
+            GmAttnCombine => &[false, true, true],
         }
     }
 
@@ -293,7 +337,7 @@ impl KernelId {
             GemvInt { fmt, planes, t, rw, glu, inline } => {
                 gemv_int::source(fmt.gemv_int().expect("an integer GEMV format"), t, planes, rw, glu, inline)
             }
-            GemvMoe { fmt, planes, rw, glu, tile, half } => gemv_int::source_moe(
+            GemvMoe { fmt, planes, rw, glu, tile, half, gelu } => gemv_int::source_moe(
                 fmt.gemv_int().expect("an integer GEMV format"),
                 tile.max(1),
                 planes,
@@ -302,6 +346,7 @@ impl KernelId {
                 tile == 0,
                 true,
                 half,
+                gelu,
             ),
             MoeRoute => MOE_ROUTE.into(),
             MoeTiles { tile } => MOE_TILES
@@ -309,6 +354,10 @@ impl KernelId {
                 .replace("{T2}", &(tile + 1).to_string())
                 .replace("{T}", &tile.to_string()),
             MoeCombine => MOE_COMBINE.into(),
+            GemmMoe { fmt, planes, tn } => {
+                gemm_int::source_moe(fmt.gemm_int().expect("an integer GEMM format"), tn, planes, true)
+            }
+            XquantMoe { planes, tile } => gemm_int::xquant_moe(planes, tile),
             RmsNorm { msl: false } => RMSNORM.into(),
             RmsNorm { msl: true } => msl::rmsnorm_source(),
             AddNorm(AddNormKind::Plain) => ADD_NORM.into(),
@@ -327,6 +376,8 @@ impl KernelId {
             Argmax1 => ARGMAX1.into(),
             Argmax2 => ARGMAX2.into(),
             Swiglu => SWIGLU.into(),
+            GeluGlu => GELU_GLU.into(),
+            Scale => SCALE.into(),
             Add => ADD.into(),
             QwConv => crate::qwen::shaders::CONV.into(),
             QwConvState => crate::qwen::shaders::CONV_STATE.into(),
@@ -340,6 +391,9 @@ impl KernelId {
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
             QwAttnCoop => crate::qwen::shaders::attn_coop(),
             QwVTail => crate::qwen::shaders::V_TAIL.into(),
+            GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
+            GmAttention { g, hd, f16 } => crate::qwen::shaders::attention_plain(g, hd, f16),
+            GmAttnCombine => crate::qwen::shaders::ATTN_COMBINE_PLAIN.into(),
         };
         src.replace("{SPAD}", &SCALE_PAD.to_string())
     }
@@ -836,14 +890,26 @@ mod tests {
             crate::qwen::shaders::recurrence(),
             crate::qwen::shaders::attn_coop(),
             crate::qwen::shaders::V_TAIL.to_string(),
+            crate::qwen::shaders::gemma_prep(false),
+            crate::qwen::shaders::gemma_prep(true),
+            crate::qwen::shaders::attention_plain(2, 256, true),
+            crate::qwen::shaders::attention_plain(8, 512, true),
+            crate::qwen::shaders::attention_plain(8, 512, false),
+            crate::qwen::shaders::ATTN_COMBINE_PLAIN.to_string(),
+            shaders::GELU_GLU.to_string(),
+            shaders::SCALE.to_string(),
         ];
         // (the mixture of experts' kernels: the routing, the sum, the expert GEMVs)
         let tiles = shaders::MOE_TILES.replace("{T1}", "7").replace("{T2}", "9").replace("{T}", "8");
-        let mut moe = vec![shaders::MOE_ROUTE.to_string(), shaders::MOE_COMBINE.to_string(), tiles];
+        let mut moe =
+            vec![shaders::MOE_ROUTE.to_string(), shaders::MOE_COMBINE.to_string(), tiles, gemm_int::xquant_moe(1, 32)];
+        for f in gemm_int::FORMATS.iter() {
+            moe.push(gemm_int::source_moe(f, 2, 1, true).replace("{SPAD}", &SCALE_PAD.to_string()));
+        }
         for f in gemv_int::FORMATS.iter() {
             for glu in [false, true] {
                 for (t, inline, half) in [(1, true, false), (1, true, !glu), (8, false, false), (8, false, !glu)] {
-                    let src = gemv_int::source_moe(f, t, 2, 4, glu, inline, true, half);
+                    let src = gemv_int::source_moe(f, t, 2, 4, glu, inline, true, half, glu);
                     moe.push(src.replace("{SPAD}", &SCALE_PAD.to_string()));
                 }
             }

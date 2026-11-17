@@ -454,7 +454,66 @@ fn moe_matches_host() {
             assert_eq!(got.len(), want.len());
             let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
             let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-            assert!(err <= 3e-3 * scale.max(1.0), "{gu_type:?}/{down_type:?} t={t}: err {err} (scale {scale})");
+            // (from 24 pairs per expert, the expert GEMM rounds the activations to int8)
+            let tol = if t * used >= 24 * experts { 1.5e-2 } else { 3e-3 };
+            assert!(err <= tol * scale.max(1.0), "{gu_type:?}/{down_type:?} t={t}: err {err} (scale {scale})");
         }
+    }
+}
+
+/// Gemma 4's experts against the host: GELU, a factor per expert, the router on its own
+/// input, no shared expert; Q4_0 blocks and an intermediate size of 704 (22 blocks).
+#[test]
+#[ignore]
+fn gemma_moe_matches_host() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let (experts, used, h, ff) = (16, 8, 512, 704);
+    let gelu = |x: f32| 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
+    let gu = ggml_blocks(GgmlType::Q4_0, experts * 2 * ff, h, 7);
+    let dn = ggml_blocks(GgmlType::Q4_0, experts * h, ff, 8);
+    let gud = yaxen_model::ggml::dequantize(GgmlType::Q4_0, &gu, experts * 2 * ff * h);
+    let dnd = yaxen_model::ggml::dequantize(GgmlType::Q4_0, &dn, experts * h * ff);
+    let router: Vec<f32> =
+        values(experts * h, 11).iter().map(|&v| f32::from_bits((f32_to_bf16(v * 0.1) as u32) << 16)).collect();
+    let esc: Vec<f32> = (0..experts).map(|e| 0.9 + 0.01 * e as f32).collect();
+    // (64 and 100 rows: 512 and 800 pairs, 32 and 50 per expert, on the expert GEMM)
+    for t in [1, 3, 16, 40, 64, 100] {
+        let x = values(t * h, 50 + t as u64);
+        let rx = values(t * h, 60 + t as u64);
+        let mut want = vec![0f32; t * h];
+        for r in 0..t {
+            let (xr, rr) = (&x[r * h..(r + 1) * h], &rx[r * h..(r + 1) * h]);
+            let l: Vec<f32> =
+                (0..experts).map(|e| router[e * h..(e + 1) * h].iter().zip(rr).map(|(a, b)| a * b).sum()).collect();
+            let mut idx: Vec<usize> = (0..experts).collect();
+            idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+            let top = &idx[..used];
+            let z: f32 = top.iter().map(|&e| (l[e] - l[top[0]]).exp()).sum();
+            for &e in top {
+                let p = (l[e] - l[top[0]]).exp() / z * esc[e];
+                let dot = |row: usize| -> f32 { gud[row * h..(row + 1) * h].iter().zip(xr).map(|(a, b)| a * b).sum() };
+                let act: Vec<f32> = (0..ff).map(|i| gelu(dot(e * 2 * ff + i)) * dot(e * 2 * ff + ff + i)).collect();
+                for c in 0..h {
+                    let d: f32 = dnd[(e * h + c) * ff..(e * h + c + 1) * ff].iter().zip(&act).map(|(a, b)| a * b).sum();
+                    want[r * h + c] += p * d;
+                }
+            }
+        }
+        let got = gpu.debug_moe_gemma(
+            &x,
+            &rx,
+            t,
+            &router,
+            (GgmlType::Q4_0, &gu),
+            (GgmlType::Q4_0, &dn),
+            (experts, used, ff),
+            &esc,
+        );
+        assert_eq!(got.len(), want.len());
+        let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("t={t}: err {err} (scale {scale})");
+        let tol = if t * used >= 24 * experts { 1.5e-2 } else { 3e-3 };
+        assert!(err <= tol * scale, "t={t}: err {err} (scale {scale})");
     }
 }

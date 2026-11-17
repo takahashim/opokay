@@ -588,6 +588,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// `gelu(gate) * up` of rows `[gate | up]` (GELU with tanh's approximation).
+pub const GELU_GLU: &str = r#"
+struct P { inter: u32, total: u32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let idx = gid.y * nw.x * 256u + gid.x;
+    if (idx >= p.total) { return; }
+    let t = idx / p.inter;
+    let j = idx % p.inter;
+    let g = x[t * 2u * p.inter + j];
+    y[idx] = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g))) * x[t * 2u * p.inter + p.inter + j];
+}
+"#;
+
+/// `x *= s`.
+pub const SCALE: &str = r#"
+struct P { total: u32, s: f32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let idx = gid.y * nw.x * 256u + gid.x;
+    if (idx >= p.total) { return; }
+    x[idx] = x[idx] * p.s;
+}
+"#;
+
 pub const ADD: &str = r#"
 struct P { total: u32, _a: u32, _b: u32, _c: u32 }
 var<immediate> p: P;
@@ -2440,13 +2472,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 /// The experts of each row from its router logits (`ops::moe`): the `k` largest of the first
 /// `e` (ties to the lower index, largest first) into `ids [row][k]`, the softmax of their
-/// logits into `wts [row][k]`, and the sigmoid of logit `e` (the shared expert's gate) into
+/// logits (times the expert's factor `esc[id]` with `flags & 1`) into `wts [row][k]`, and the
+/// sigmoid of logit `e` (the shared expert's gate, with `flags & 2`; else 0) into
 /// `wts [rows * k + row]`. One workgroup per row.
-pub const MOE_ROUTE: &str = "struct P { e: u32, k: u32, cols: u32, rows: u32 }
+pub const MOE_ROUTE: &str = "struct P { e: u32, k: u32, cols: u32, rows: u32, flags: u32, _a: u32, _b: u32, _c: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> ids: array<u32>;
 @group(0) @binding(1) var<storage, read_write> wts: array<f32>;
 @group(0) @binding(2) var<storage, read> l: array<f32>;
+@group(0) @binding(3) var<storage, read> esc: array<f32>;
 var<workgroup> val: array<f32, 1024>;
 var<workgroup> rv: array<f32, 256>;
 var<workgroup> ri: array<u32, 256>;
@@ -2489,16 +2523,23 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         for (var j = 0u; j < p.k; j++) { sum += exp(sv[j] - sv[0]); }
         for (var j = 0u; j < p.k; j++) {
             ids[row * p.k + j] = si[j];
-            wts[row * p.k + j] = exp(sv[j] - sv[0]) / sum;
+            let f = select(1.0, esc[si[j]], (p.flags & 1u) != 0u);
+            wts[row * p.k + j] = exp(sv[j] - sv[0]) / sum * f;
         }
-        wts[p.rows * p.k + row] = 1.0 / (1.0 + exp(-l[row * p.cols + p.e]));
+        var gate = 0.0;
+        if ((p.flags & 2u) != 0u) { gate = 1.0 / (1.0 + exp(-l[row * p.cols + p.e])); }
+        wts[p.rows * p.k + row] = gate;
     }
 }
 ";
 
-/// `out [row] = wts[rows * k + row] * shared[row] + sum_j wts[row][j] * y[row * k + j]`.
-pub const MOE_COMBINE: &str = "struct P { h: u32, k: u32, rows: u32, _a: u32 }
+/// `out [row] = wts[rows * k + row] * shared[row] + sum_j wts[row][j] * y[row * k + j]` (the
+/// first term with `shared`); with `perm` the pairs' rows of `y` are `pinv[pair]` (the tiles of
+/// `MOE_TILES` laid end to end).
+pub const MOE_COMBINE: &str =
+    "struct P { h: u32, k: u32, rows: u32, has_sh: u32, perm: u32, _a: u32, _b: u32, _c: u32 }
 var<immediate> p: P;
+@group(0) @binding(4) var<storage, read> pinv: array<u32>;
 @group(0) @binding(0) var<storage, read_write> out: array<f32>;
 @group(0) @binding(1) var<storage, read> y: array<f32>;
 @group(0) @binding(2) var<storage, read> wts: array<f32>;
@@ -2509,9 +2550,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = gid.x;
     let row = gid.y;
     if (c >= p.h) { return; }
-    var v = wts[p.rows * p.k + row] * sh[row * p.h + c];
+    var v = 0.0;
+    if (p.has_sh == 1u) { v = wts[p.rows * p.k + row] * sh[row * p.h + c]; }
     for (var j = 0u; j < p.k; j++) {
-        v += wts[row * p.k + j] * y[(row * p.k + j) * p.h + c];
+        let pr = row * p.k + j;
+        let yr = select(pr, pinv[pr], p.perm == 1u);
+        v += wts[pr] * y[yr * p.h + c];
     }
     out[row * p.h + c] = v;
 }
@@ -2519,12 +2563,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// The (token, expert) pairs of a pass grouped by expert into tiles of `{T}` (`ops::moe`):
 /// `tab[0]` the number of tiles, then per tile its expert and `{T}` pairs in order of pair
-/// (`0xffffffff` past the expert's last). One workgroup, for at most 1024 experts; the
-/// experts of up to 8192 pairs are read from workgroup memory, more from `ids`.
+/// (`0xffffffff` past the expert's last), and `pinv [pair]` the pair's row in the tiles laid
+/// end to end. One workgroup, for at most 1024 experts; the experts of up to 8192 pairs are
+/// read from workgroup memory, more from `ids`.
 pub const MOE_TILES: &str = "struct P { e: u32, pairs: u32, _a: u32, _b: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> tab: array<u32>;
 @group(0) @binding(1) var<storage, read> ids: array<u32>;
+@group(0) @binding(2) var<storage, read_write> pinv: array<u32>;
 var<workgroup> wid: array<u32, 8192>;
 var<workgroup> off: array<u32, 1024>;
 
@@ -2557,6 +2603,7 @@ fn main(@builtin(local_invocation_index) li: u32) {
             if (expert(i) == e) {
                 if (slot == 0u) { tab[1u + tile * {T2}u] = e; }
                 tab[2u + tile * {T2}u + slot] = i;
+                pinv[i] = tile * {T}u + slot;
                 slot++;
                 if (slot == {T}u) { slot = 0u; tile++; }
             }

@@ -35,6 +35,7 @@ mod kernels;
 mod kinds;
 mod msl;
 mod ops;
+pub use ops::MoeArgs;
 mod plan;
 mod profile;
 mod qwen;
@@ -436,18 +437,17 @@ impl GpuBackend {
     }
     /// A mixture-of-experts layer (see `yaxen_qwen35::QwenOps::moe`).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe(
-        &mut self,
-        x: &Tensor,
-        router: &Weight,
-        gate_up: &Weight,
-        down: &Weight,
-        experts: usize,
-        used: usize,
-        shared: &Tensor,
-    ) -> Tensor {
+    pub fn moe(&mut self, x: &Tensor, router_x: &Tensor, w: &ops::MoeArgs, shared: Option<&Tensor>) -> Tensor {
         let gemv = self.gemv;
-        self.g().moe(x, router, gate_up, down, experts, used, shared, gemv)
+        self.g().moe(x, router_x, w, shared, gemv)
+    }
+    /// `gelu(gate) * up` of rows `[gate | up]`.
+    pub fn gelu_glu(&mut self, x: &Tensor) -> Tensor {
+        self.g().gelu_glu(x)
+    }
+    /// `x *= s`.
+    pub fn scale(&mut self, x: &mut Tensor, s: f32) {
+        self.g().scale(x, s)
     }
 }
 

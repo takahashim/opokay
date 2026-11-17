@@ -40,6 +40,13 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、`KHR_coopmat` あ�
 - **MoE: Qwen3.5-35B-A3B** (GGUF の architecture `qwen35moe`、HISTORY 8.30): 40 層 (DeltaNet 30、full attention 10)、hidden 2048、
   q 16、KV 2、DeltaNet の V 32。FFN の代わりに 256 個のエキスパート (中間 512) から 8 個を選び、共有エキスパート (中間 512) を
   足す。MTP 層は読まない。GGUF からだけ読む。
+- **Gemma 4 26B-A4B** (google の QAT Q4_0 GGUF、architecture `gemma4`、HISTORY 8.38、8.39): 30 層 (窓 1024 の局所 attention
+  5 層ごとに全文の attention 1 層)、hidden 2816。局所はヘッド次元 256、KV 8、RoPE θ 1e4。全文はヘッド次元 512、KV 2、v は
+  k の射影、RoPE θ 1e6 と `rope_freqs`。q/k/v の RMSNorm、スコアのスケール 1、出力のゲートなし、attention の後の RMSNorm。
+  FFN は密な GELU の MLP と 128 個から 8 個のエキスパート (中間 704、GELU、エキスパートごとの係数) を並べて足す。層の出力の
+  スカラー、埋め込みに `sqrt(2816)`、logits に `30 tanh(x/30)`、出力行列は埋め込み (Q6_K) と共有。トークナイザは
+  SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`yaxen-qwen35` の `Model` が層を持つ
+  (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 
@@ -195,13 +202,18 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 | `qw_qk_prep` | q/k の RMSNorm、部分 RoPE、K と V を KV の slot に書く (KV を読み書きする 3 つは f16 の KV 用の `_kvh` 版もある) |
 | `qw_attention_g{G}_d256` + `qw_attn_combine` | 16 行以下のパス (デコード、検証): (行, KV ヘッド) ごとに G 個の q ヘッドをまとめ、キーを 256 以上ずつワークグループに分けて (約 256 ワークグループになるまで) 後で合わせる |
 | `qw_attn_coop` + `qw_v_tail` | 17 行以上のパスで 16x16 の行列コアがあり KV が f16 のとき (780M の既定、HISTORY 8.33): (32 行のタイル, q ヘッド) ごとに `S = Q Kᵀ` と `O += P V` を行列コアで 32 キーずつ。O の累積はレジスタに置き行ごとに掛け直せないので、1 パス目で行の最大値を求め 2 パス目でその値に対して `P = exp(S - max)` (S は 2 回計算)。Q は f16 にして作業用バッファから、K と V は arena から直接行列として読み、S と P はワークグループのメモリを通す。律速は行列の読み込みで、読んだ行列を 2 回の積に使う。行列コアは 0 との積でも B の値で丸めが変わるので、`qw_v_tail` が系列の末尾から 32 の倍数までと MTP の位置 0 の V を 0 にしてから読む (`YAXEN_ATTN_COOP=0` で次の行のカーネル) |
+| `gm_prep`、`gm_attention_g{G}_d{256,512}` + `gm_attn_combine` | Gemma 4: q/k/v の RMSNorm と 2 種類の RoPE、KV への書き込み (全文の層は k を v にも)。attention はデコード型の分割で窓つき。プリフィルの局所の層 (256) は `qw_attn_coop` に窓を渡し出力ゲートを切って使う。全文の層 (512) のプリフィルはまだ分割型 |
 | `qw_attn_tile_d256` | 17 行以上のパス (プリフィル) で行列コアを使わないとき: (最大 32 行のタイル, q ヘッド) ごとに、K を 32 キーずつワークグループのメモリに載せてタイルの全行で使う。部分の内積は同じ行の 8 レーンで subgroup のシャッフルで足し、V は arena から読む。レーンは 8 vec4 おきに受け持つ (連続させると 8 重のバンク衝突、HISTORY 8.19)。subgroup が無ければ前の行のカーネル |
 
 MoE (`ops/moe.rs`): `moe_route` (行ごとに上位 8 個と重み、共有エキスパートのゲート) の後、エキスパートの積は整数の GEMV の
 変種 (`gemv_int::source_moe`) で行う。16 行未満のパスは (トークン, エキスパート) の組ごとに 1 行 (インライン、エキスパートの
 行を `ids` から引く)。16 行以上は `moe_tiles8` が組をエキスパートごとに 8 組のタイルにまとめ、タイルごとにエキスパートの行を
 1 回読んで 8 組分を計算する (perplexity の計測で 94 → 234 tok/s、HISTORY 8.30)。down (K = 512、16 ブロック) は 16 レーンで
-1 行を受け持つ (32 レーンでは半分が遊ぶ。プリフィル 512 で 1.15 倍、HISTORY 8.32)。`moe_combine` が重み付きで足す。
+1 行を受け持つ (32 レーンでは半分が遊ぶ。プリフィル 512 で 1.15 倍、HISTORY 8.32)。エキスパートあたり平均 24 組以上の
+パス (Gemma 4 の 128 個で 384 行から) は、32 組のタイルにまとめて活性を int8 に丸め、密なプリフィルと同じ整数の GEMM で計算
+する (`gemme1_2`、Gemma のプリフィル 512 で 1.08 倍、HISTORY 8.39)。`moe_combine` が重み付きで足す (GEMM の経路ではタイルの
+行の並びから)。ルーターの入力は別に取れ (Gemma は `rmsnorm(x)` に係数)、GELU、エキスパートごとの係数、共有エキスパートの
+有無を `MoeArgs` で選ぶ。
 
 行列積は yaxus のカーネル群 (f32 の GEMV/GEMM、整数の GEMV/GEMM、行列コアの GEMM、Apple の MSL)。780M の既定はプリフィルの
 GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、27B の PPL は +0.07%)、デコードの GEMV が int16。
@@ -264,8 +276,11 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 | 9B、MTP の投機、greedy (日本語 / コード) | (GGUF に MTP 層が無い) | 21.2 / 33.7 (2 段の出力つき) |
 | 35B-A3B (MoE) Q4_K_M プリフィル 512 / 4,096 / 12,288 | 388.5 / 372.2 / 338.8 | 424.8 / 412.4 / 371.3 |
 | 35B-A3B デコード (文脈 512 / 4k / 12k) | 23.3 / 22.9 / 21.6 | 25.3 / 24.6 / 21.9 (2 段の出力で 512 は 26.5) |
+| Gemma 4 26B-A4B Q4_0 プリフィル 512 / 4,096 | 472.2 / 432.6 | 410.5 / 332.2 |
+| Gemma 4 デコード (文脈 512 / 4k) | 27.70 | 26.6 / 24.6 (2 段の出力つき) |
 
 - デコードは互角 (どちらも帯域で頭打ち)。
+- Gemma 4 のプリフィルはまだ llama.cpp より遅い (全文の層の attention が分割型、HISTORY 8.39)。
 - プリフィルは 16k まで llama.cpp より速い (長い文脈は行列コアの attention、HISTORY 8.33)。表のプリフィルは f16 の KV、
   デコードの 9B と 27B の行は f32 の KV のときの値。
 - 温度 1.0 の投機は日本語で 1.1〜1.2 倍に下がる (下書きが本体の確率でしか残らない)、コードでは 2 倍前後。
@@ -289,5 +304,6 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 - 並んで生成する系列の投機、プリフィルとデコードを同じパスに混ぜること。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K と IQ4_XS の MSL (Metal) の読み方。
 - 行列コアの attention は 4k で 1 層 7 ms ほど (行列の積の上限からは 3 倍ほど遅い。読み込みが律速、HISTORY 8.33)。
-  35B-A3B の MTP 層。Gemma 4 など qwen35 以外の構造。
+  35B-A3B の MTP 層。Gemma 4 の全文の層 (ヘッド次元 512) の行列コアの attention、GELU を GLU の GEMV/GEMM に混ぜること、
+  Gemma 4 の画像入力。Gemma 4 では `qwen_vs_cpu` が許容を超える (エキスパートの選択の入れ替わり、HISTORY 8.39)。
 - IQ4_XS のプリフィルの GEMM と複数行の GEMV が Q4_K より遅い (HISTORY 8.27。llama.cpp では IQ4_XS のほうが速い)。

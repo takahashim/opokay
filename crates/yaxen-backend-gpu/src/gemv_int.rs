@@ -355,7 +355,7 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 /// `pair / div`; it stores row `pair` of `y`. Immediates: N, K, T (1), first row (0), then
 /// es, div, gpp and the number of pairs.
 pub fn source(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline: bool) -> String {
-    source_moe(f, t, planes, rw, glu, inline, false, false)
+    source_moe(f, t, planes, rw, glu, inline, false, false, false)
 }
 
 /// [`source`], with `moe` the variants over (token, expert) pairs.
@@ -368,6 +368,8 @@ pub fn source(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline:
 /// With `half` (not `glu`), 16 lanes take a weight row: for rows of at most 16 blocks
 /// (K <= 512, which `inline` requires: its steps are of 32 blocks), which would leave half of
 /// 32 lanes idle. A workgroup then takes `16 rw` rows.
+///
+/// With `gelu`, `glu` is `gelu(gate) * up` (tanh's approximation).
 #[allow(clippy::too_many_arguments)]
 pub fn source_moe(
     f: &IntFmt,
@@ -378,6 +380,7 @@ pub fn source_moe(
     inline: bool,
     moe: bool,
     half: bool,
+    gelu: bool,
 ) -> String {
     assert!(!inline || t == 1);
     assert!(!half || !glu);
@@ -733,8 +736,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
                 let (o, c) = guard(j);
                 writeln!(
                     w,
-                    "        {o}y[{} * p.n + o] = g{j} / (1.0 + exp(-g{j})) * red[((li + 4u) * {rw}u + {a}u) * {t}u + {j}u];{c}",
-                    yrow(j)
+                    "        {o}y[{} * p.n + o] = {} * red[((li + 4u) * {rw}u + {a}u) * {t}u + {j}u];{c}",
+                    yrow(j),
+                    if gelu {
+                        format!("0.5 * g{j} * (1.0 + tanh(0.7978845608 * (g{j} + 0.044715 * g{j} * g{j} * g{j})))")
+                    } else {
+                        format!("g{j} / (1.0 + exp(-g{j}))")
+                    }
                 )
                 .unwrap();
             }

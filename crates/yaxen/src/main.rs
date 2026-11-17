@@ -5,7 +5,8 @@
 //! `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]`: a reading of one with a prompt
 //! of one's own (a technical article's first reading for its editor by default).
 //!
-//! MODEL is a GGUF file or an HF checkpoint directory of a Qwen3.5 / Qwen3.8 model. The model
+//! MODEL is a GGUF file or an HF checkpoint directory of a Qwen3.5 / Qwen3.8 model (or a GGUF file
+//! of Gemma 4 26B-A4B). The model
 //! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
 
 mod doc;
@@ -17,7 +18,7 @@ mod summarize;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "yaxen", version, about = "Run Qwen3.5 / Qwen3.8 models on the GPU")]
+#[command(name = "yaxen", version, about = "Run Qwen3.5 / Qwen3.8 and Gemma 4 models on the GPU")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

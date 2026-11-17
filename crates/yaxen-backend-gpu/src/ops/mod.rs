@@ -4,6 +4,8 @@ mod attention;
 mod matmul;
 mod moe;
 
+pub use moe::MoeArgs;
+
 use anyhow::Result;
 use yaxen_model::{PAGE, PassMeta};
 
@@ -142,6 +144,13 @@ impl Gpu {
         assert_eq!(total, b.rows * b.cols);
         let (ab, bb) = (a.buf().clone(), b.buf().clone());
         self.dispatch(KernelId::Add, &[&ab, &bb], &[total as u32], grid(total.div_ceil(256) as u32));
+    }
+
+    /// `x *= s`.
+    pub(crate) fn scale(&mut self, x: &mut Tensor, s: f32) {
+        let total = x.rows * x.cols;
+        let xb = x.buf().clone();
+        self.dispatch(KernelId::Scale, &[&xb], &[total as u32, s.to_bits()], grid(total.div_ceil(256) as u32));
     }
 
     pub(crate) fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {

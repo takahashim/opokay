@@ -162,7 +162,56 @@ impl GpuBackend {
         let gu = Weight::Matrix(g.load_ggml(gu_type, gate_up, experts * 2 * ff, h).expect("a GPU layout"));
         let dn = Weight::Matrix(g.load_ggml(down_type, down, experts * h, ff).expect("a GPU layout"));
         let (xt, st) = (g.tensor_of(t, x), g.tensor_of(t, shared));
-        let y = g.moe(&xt, &router, &gu, &dn, experts, used, &st, gemv);
+        let w = crate::MoeArgs {
+            router: &router,
+            gate_up: &gu,
+            down: &dn,
+            experts,
+            used,
+            gelu: false,
+            expert_scale: None,
+            shared_gate: true,
+        };
+        let y = g.moe(&xt, &xt, &w, Some(&st), gemv);
+        g.to_host(&y)
+    }
+
+    /// Test hook: Gemma 4's experts ([`GpuBackend::debug_moe`] with GELU, the router on
+    /// `router_x` `[t, h]` and `[experts, h]`, a factor per expert, no shared expert).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn debug_moe_gemma(
+        &mut self,
+        x: &[f32],
+        router_x: &[f32],
+        t: usize,
+        router: &[f32],
+        (gu_type, gate_up): (GgmlType, &[u8]),
+        (down_type, down): (GgmlType, &[u8]),
+        (experts, used, ff): (usize, usize, usize),
+        expert_scale: &[f32],
+    ) -> Vec<f32> {
+        let h = x.len() / t;
+        let r =
+            yaxen_model::TensorRef::from_bytes(vec![experts, h], GgmlType::F32, bytemuck::cast_slice(router).to_vec());
+        let router = self.load_weight(&r, Quant::Bf16).unwrap();
+        let gemv = self.gemv;
+        let mut g = self.g();
+        let gu = Weight::Matrix(g.load_ggml(gu_type, gate_up, experts * 2 * ff, h).expect("a GPU layout"));
+        let dn = Weight::Matrix(g.load_ggml(down_type, down, experts * h, ff).expect("a GPU layout"));
+        let (xt, rt) = (g.tensor_of(t, x), g.tensor_of(t, router_x));
+        let esc = g.rec.dev.upload("expert-scale", bytemuck::cast_slice(expert_scale));
+        let w = crate::MoeArgs {
+            router: &router,
+            gate_up: &gu,
+            down: &dn,
+            experts,
+            used,
+            gelu: true,
+            expert_scale: Some(&esc),
+            shared_gate: false,
+        };
+        let y = g.moe(&xt, &rt, &w, None, gemv);
         g.to_host(&y)
     }
 

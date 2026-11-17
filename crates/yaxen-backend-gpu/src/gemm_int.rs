@@ -222,6 +222,15 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 /// Bindings: 0 `y [T][N]` f32, 1 the planes from `xquant`, 2 and 3 the weights, 4 the
 /// activation scales and sums. Immediates: N, K, T, first token row (a multiple of 4).
 pub fn source(f: &IntFmt, tn: usize, planes: usize) -> String {
+    source_moe(f, tn, planes, false)
+}
+
+/// [`source`], with `moe` the variant over tiles of pairs of one expert (`ops::moe`): row
+/// tile `wg.y` is tile `wg.y` of `MOE_TILES`'s table (binding 5; workgroups past its tiles
+/// return), whose expert `e` gives the weight rows `e * es ..`. The rows are those of the
+/// tiles laid end to end (`xquant` with `moe`). Immediates: N (rows per expert), K, T (the
+/// tiles' rows), first row (0), es.
+pub fn source_moe(f: &IntFmt, tn: usize, planes: usize, moe: bool) -> String {
     assert!(tn == 2 || tn == 4 || tn == 8);
     let nt = 16 * tn; // tokens per workgroup
     let gv = tn.div_ceil(4); // vec4 of activations per lane and u32 of K
@@ -239,7 +248,7 @@ pub fn source(f: &IntFmt, tn: usize, planes: usize) -> String {
     let w = &mut s;
     write!(
         w,
-        "struct P {{ n: u32, k: u32, t: u32, r0: u32 }}
+        "{pstruct}
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> y: array<f32>;
 @group(0) @binding(1) var<storage, read> xq: array<vec4<u32>>;
@@ -269,6 +278,7 @@ var<workgroup> wsl: array<vec2<f32>, {wslen}>;  // [sub-block][64 outputs]
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+    {moe_head}
     {init}
     let n0 = wg.x * 64u;
     let t0 = p.r0 + wg.y * {nt}u;
@@ -285,6 +295,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let xg = t0 / 4u + {xgroup};
 ",
         loader = f.loader.replace("fn load4", "fn load4_unused"),
+        pstruct = if moe {
+            "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(5) var<storage, read> tab: array<u32>;"
+        } else {
+            "struct P { n: u32, k: u32, t: u32, r0: u32 }"
+        },
+        moe_head = if moe {
+            format!("if (wg.y >= tab[0]) {{ return; }}\n    let ebase = tab[1u + wg.y * {}u] * p.es;", 16 * tn + 1)
+        } else {
+            "let ebase = 0u;".to_string()
+        },
         stage = f.stage,
         wslen = 64 * ks,
         init = if f.init.is_empty() { String::new() } else { format!("{}\n    workgroupBarrier();", f.init) },
@@ -300,15 +321,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         w,
         "    for (var kb = 0u; kb < p.k / 32u; kb++) {{
         if (li >= 128u && li < 192u) {{
-            let s0 = stage(min(n0 + sg * 4u, p.n - 1u), sc, kb);
-            let s1 = stage(min(n0 + sg * 4u + 1u, p.n - 1u), sc, kb);
-            let s2 = stage(min(n0 + sg * 4u + 2u, p.n - 1u), sc, kb);
-            let s3 = stage(min(n0 + sg * 4u + 3u, p.n - 1u), sc, kb);
+            let s0 = stage(ebase + min(n0 + sg * 4u, p.n - 1u), sc, kb);
+            let s1 = stage(ebase + min(n0 + sg * 4u + 1u, p.n - 1u), sc, kb);
+            let s2 = stage(ebase + min(n0 + sg * 4u + 2u, p.n - 1u), sc, kb);
+            let s3 = stage(ebase + min(n0 + sg * 4u + 3u, p.n - 1u), sc, kb);
             wl[(2u * sc) * 16u + sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
             wl[(2u * sc + 1u) * 16u + sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
         }}
         if (li < {wn}u) {{
-            let wr = min(n0 + li % 64u, p.n - 1u);
+            let wr = ebase + min(n0 + li % 64u, p.n - 1u);
             let h = li / 64u;
             wsl[li] = {scale};
         }}
@@ -403,14 +424,36 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// of the first 16 values, of the last 16, of all 32), token rows padded to 128. A lane
 /// handles one block of one group.
 pub fn xquant_source(planes: usize) -> String {
+    xquant_moe(planes, 0)
+}
+
+/// [`xquant_source`]; with `tile` > 0 the rows are those of `MOE_TILES`'s tiles of `tile`
+/// pairs laid end to end (binding 3): row `i` is row `pair / div` of `x` for the pair in
+/// slot `i % tile` of tile `i / tile`, zeros for padding and past the last tile.
+pub fn xquant_moe(planes: usize, tile: usize) -> String {
     let top = if planes == 2 { "16383.0" } else { "127.0" };
     let nq = 8 * planes;
+    let gather = if tile > 0 {
+        format!(
+            "@group(0) @binding(3) var<storage, read> tab: array<u32>;
+fn src_row(i: u32) -> u32 {{
+    let tile = i / {tile}u;
+    if (tile >= tab[0]) {{ return 0xffffffffu; }}
+    let pr = tab[2u + tile * {}u + i % {tile}u];
+    return select(pr / p.div, 0xffffffffu, pr == 0xffffffffu);
+}}",
+            tile + 1
+        )
+    } else {
+        "fn src_row(i: u32) -> u32 { return i; }".to_string()
+    };
     let mut s = format!(
-        "struct P {{ k: u32, t: u32, mode: u32, _a: u32 }}
+        "struct P {{ k: u32, t: u32, mode: u32, div: u32 }}
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> xq: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> xs: array<vec4<f32>>;
+{gather}
 
 fn pk(v: vec4<i32>) -> u32 {{
     let u = bitcast<vec4<u32>>(v) & vec4<u32>(255u);
@@ -431,11 +474,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     var hi = vec4<f32>(0.0);
     for (var r = 0u; r < 4u; r++) {{
         let row = tg * 4u + r;
-        if (row >= p.t) {{
+        let sr = select(0xffffffffu, src_row(row), row < p.t);
+        if (sr == 0xffffffffu) {{
             for (var i = 0u; i < {nq}u; i++) {{ q[i][r] = 0u; }}
             continue;
         }}
-        let src = row * (p.k / 4u) + b * 8u;
+        let src = sr * (p.k / 4u) + b * 8u;
         var v: array<vec4<f32>, 8>;
         var m = vec4<f32>(0.0);
         var s0 = vec4<f32>(0.0);
