@@ -355,16 +355,33 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 /// `pair / div`; it stores row `pair` of `y`. Immediates: N, K, T (1), first row (0), then
 /// es, div, gpp and the number of pairs.
 pub fn source(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline: bool) -> String {
-    source_moe(f, t, planes, rw, glu, inline, false)
+    source_moe(f, t, planes, rw, glu, inline, false, false)
 }
 
+/// [`source`], with `moe` the variants over (token, expert) pairs.
 ///
 /// With `moe` and not `inline`, the rows are tiles of `t` pairs that take the same expert
 /// (`ops::moe`'s `MOE_TILES`): binding 5 holds the number of tiles, then per tile its expert
 /// and `t` pairs (`u32::MAX` past the last). Workgroup `tile * gpp + g` reads the planes of
 /// row `pair / div` for each pair of the tile, and stores row `pair` of `y`.
-pub fn source_moe(f: &IntFmt, t: usize, planes: usize, rw: usize, glu: bool, inline: bool, moe: bool) -> String {
+///
+/// With `half` (not `glu`), 16 lanes take a weight row: for rows of at most 16 blocks
+/// (K <= 512, which `inline` requires: its steps are of 32 blocks), which would leave half of
+/// 32 lanes idle. A workgroup then takes `16 rw` rows.
+#[allow(clippy::too_many_arguments)]
+pub fn source_moe(
+    f: &IntFmt,
+    t: usize,
+    planes: usize,
+    rw: usize,
+    glu: bool,
+    inline: bool,
+    moe: bool,
+    half: bool,
+) -> String {
     assert!(!inline || t == 1);
+    assert!(!half || !glu);
+    let lanes = if half { 16 } else { 32 };
     let tiles = moe && !inline;
     let xrow = if moe { "xr" } else { "p.r0" };
     let yrow = |j: usize| match (moe, tiles) {
@@ -503,7 +520,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
             writeln!(w, "    let rw{a} = {ebase}select(0u, p.n, grp >= 4u) + min(row0 + {a}u, p.n - 1u);").unwrap();
         }
     } else {
-        writeln!(w, "    let row0 = (group * 8u + grp) * {rw}u;").unwrap();
+        if half {
+            writeln!(w, "    let row0 = ((group * 8u + grp) * 2u + lane / 16u) * {rw}u;").unwrap();
+        } else {
+            writeln!(w, "    let row0 = (group * 8u + grp) * {rw}u;").unwrap();
+        }
         for a in 0..rw {
             writeln!(w, "    let rw{a} = {ebase}min(row0 + {a}u, p.n - 1u);").unwrap();
         }
@@ -579,7 +600,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
             w,
             "        if (qi == 0u) {{ xs[qb] = vec4<f32>(amax / {top}, sv, so, sv + so); }}
         workgroupBarrier();
-        let kb = c0 + lane;
+        let kb = c0 + lane % {lanes}u;
         if (kb < nb) {{
 "
         )
@@ -588,7 +609,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
         if !tiles {
             writeln!(w, "    let xb = p.r0 * {np}u * nb;").unwrap();
         }
-        writeln!(w, "    for (var kb = lane; kb < nb; kb += 32u) {{").unwrap();
+        writeln!(w, "    for (var kb = lane % {lanes}u; kb < nb; kb += {lanes}u) {{").unwrap();
     }
     // Activations: [row][plane][2][block] of vec4<u32>, units and sums [row][block]: the
     // 32 lanes of a row read 512 contiguous bytes per load. (With the block outermost,
@@ -597,7 +618,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
         for pl in 0..planes {
             for v in 0..2 {
                 if inline {
-                    writeln!(w, "        let x{j}_{pl}_{v} = xq[lane * {np}u + {}u];", 2 * pl + v).unwrap();
+                    writeln!(w, "        let x{j}_{pl}_{v} = xq[(lane % {lanes}u) * {np}u + {}u];", 2 * pl + v)
+                        .unwrap();
                 } else {
                     if tiles {
                         writeln!(w, "        let x{j}_{pl}_{v} = xq[(xr{j} * {np}u + {}u) * nb + kb];", 2 * pl + v)
@@ -610,7 +632,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
             }
         }
         if inline {
-            writeln!(w, "        let xv{j} = xs[lane];").unwrap();
+            writeln!(w, "        let xv{j} = xs[lane % {lanes}u];").unwrap();
         } else {
             if tiles {
                 writeln!(w, "        let xv{j} = xs[xr{j} * nb + kb];").unwrap();
@@ -690,7 +712,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     writeln!(w, "    }}").unwrap();
     for a in 0..rw {
         for j in 0..t {
-            for sh in [16, 8, 4, 2, 1] {
+            for sh in [16, 8, 4, 2, 1].into_iter().filter(|&sh| sh < lanes) {
                 writeln!(w, "    r{a}_{j} += subgroupShuffleXor(r{a}_{j}, {sh}u);").unwrap();
             }
         }
@@ -720,7 +742,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
         }
     } else {
         for a in 0..rw {
-            writeln!(w, "    if (lane == 0u && row0 + {a}u < p.n) {{").unwrap();
+            writeln!(w, "    if (lane % {lanes}u == 0u && row0 + {a}u < p.n) {{").unwrap();
             for j in 0..t {
                 let (o, c) = guard(j);
                 writeln!(w, "        {o}y[{} * p.n + row0 + {a}u] = r{a}_{j};{c}", yrow(j)).unwrap();

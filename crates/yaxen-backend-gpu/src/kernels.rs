@@ -89,6 +89,8 @@ pub(crate) enum KernelId {
         rw: usize,
         glu: bool,
         tile: usize,
+        /// 16 lanes per weight row (`gemv_int::source_moe`).
+        half: bool,
     },
     /// The mixture of experts' routing, grouping into tiles and weighted sum (`ops::moe`).
     MoeRoute,
@@ -169,7 +171,9 @@ impl KernelId {
                 let rows = if inline { "1i".to_string() } else { t.to_string() };
                 format!("gemvi{planes}_{rows}x{rw}{}_{}", gl(glu), fmt.suffix())
             }
-            GemvMoe { fmt, planes, rw, glu, tile } => format!("gemve{planes}_{tile}x{rw}{}_{}", gl(glu), fmt.suffix()),
+            GemvMoe { fmt, planes, rw, glu, tile, half } => {
+                format!("gemve{planes}_{tile}x{rw}{}{}_{}", gl(glu), if half { "h" } else { "" }, fmt.suffix())
+            }
             MoeRoute => "moe_route".into(),
             MoeTiles { tile } => format!("moe_tiles{tile}"),
             MoeCombine => "moe_combine".into(),
@@ -280,7 +284,7 @@ impl KernelId {
             GemvInt { fmt, planes, t, rw, glu, inline } => {
                 gemv_int::source(fmt.gemv_int().expect("an integer GEMV format"), t, planes, rw, glu, inline)
             }
-            GemvMoe { fmt, planes, rw, glu, tile } => gemv_int::source_moe(
+            GemvMoe { fmt, planes, rw, glu, tile, half } => gemv_int::source_moe(
                 fmt.gemv_int().expect("an integer GEMV format"),
                 tile.max(1),
                 planes,
@@ -288,6 +292,7 @@ impl KernelId {
                 glu,
                 tile == 0,
                 true,
+                half,
             ),
             MoeRoute => MOE_ROUTE.into(),
             MoeTiles { tile } => MOE_TILES
@@ -815,8 +820,8 @@ mod tests {
         let mut moe = vec![shaders::MOE_ROUTE.to_string(), shaders::MOE_COMBINE.to_string(), tiles];
         for f in gemv_int::FORMATS.iter() {
             for glu in [false, true] {
-                for (t, inline) in [(1, true), (8, false)] {
-                    let src = gemv_int::source_moe(f, t, 2, 4, glu, inline, true);
+                for (t, inline, half) in [(1, true, false), (1, true, !glu), (8, false, false), (8, false, !glu)] {
+                    let src = gemv_int::source_moe(f, t, 2, 4, glu, inline, true, half);
                     moe.push(src.replace("{SPAD}", &SCALE_PAD.to_string()));
                 }
             }

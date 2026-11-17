@@ -51,16 +51,19 @@ impl Gpu {
         let act = self.tensor(pairs, ff);
         let yd = self.tensor(pairs, h);
         let bind = |m: &crate::Matrix| m.bufs(crate::steps::Layout::Decode).cloned().collect::<Vec<_>>();
+        // (16 lanes a row of the down projections where they have at most 16 blocks: 32 would
+        // leave half of them idle)
         if rows < TILED_ROWS {
             // One row per pair: each pair reads its expert's rows.
             let gpp = ff.div_ceil(4 * rw);
-            let k = KernelId::GemvMoe { fmt: gu.fmt, planes: PLANES, rw, glu: true, tile: 0 };
+            let k = KernelId::GemvMoe { fmt: gu.fmt, planes: PLANES, rw, glu: true, tile: 0, half: false };
             let imm = [ff, h, 1, 0, 2 * ff, used, gpp, pairs].map(|v| v as u32);
             let w = bind(gu);
             let bufs = [act.buf(), x.buf()].into_iter().chain(&w).chain([ids.buf()]).collect::<Vec<_>>();
             self.dispatch_matmul(k, &bufs, &imm, grid((pairs * gpp) as u32), (gu.n, gu.k));
-            let gpp = h.div_ceil(8 * rw);
-            let k = KernelId::GemvMoe { fmt: dn.fmt, planes: PLANES, rw, glu: false, tile: 0 };
+            let half = ff <= 512;
+            let gpp = h.div_ceil(if half { 16 } else { 8 } * rw);
+            let k = KernelId::GemvMoe { fmt: dn.fmt, planes: PLANES, rw, glu: false, tile: 0, half };
             let imm = [h, ff, 1, 0, h, 1, gpp, pairs].map(|v| v as u32);
             let w = bind(dn);
             let bufs = [yd.buf(), act.buf()].into_iter().chain(&w).chain([ids.buf()]).collect::<Vec<_>>();
@@ -92,14 +95,15 @@ impl Gpu {
             };
             let (xq, xs) = quant(self, x, gu.fmt);
             let gpp = ff.div_ceil(4 * rw);
-            let k = KernelId::GemvMoe { fmt: gu.fmt, planes: PLANES, rw, glu: true, tile: TILE };
+            let k = KernelId::GemvMoe { fmt: gu.fmt, planes: PLANES, rw, glu: true, tile: TILE, half: false };
             let imm = [ff, h, TILE, 0, 2 * ff, used, gpp, pairs].map(|v| v as u32);
             let w = bind(gu);
             let bufs = [act.buf(), xq.buf()].into_iter().chain(&w).chain([xs.buf(), tab.buf()]).collect::<Vec<_>>();
             self.dispatch_matmul(k, &bufs, &imm, grid((most * gpp) as u32), (gu.n, gu.k));
             let (aq, as_) = quant(self, &act, dn.fmt);
-            let gpp = h.div_ceil(8 * rw);
-            let k = KernelId::GemvMoe { fmt: dn.fmt, planes: PLANES, rw, glu: false, tile: TILE };
+            let half = ff <= 512;
+            let gpp = h.div_ceil(if half { 16 } else { 8 } * rw);
+            let k = KernelId::GemvMoe { fmt: dn.fmt, planes: PLANES, rw, glu: false, tile: TILE, half };
             let imm = [h, ff, TILE, 0, h, 1, gpp, pairs].map(|v| v as u32);
             let w = bind(dn);
             let bufs = [yd.buf(), aq.buf()].into_iter().chain(&w).chain([as_.buf(), tab.buf()]).collect::<Vec<_>>();
