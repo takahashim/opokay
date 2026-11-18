@@ -1245,6 +1245,9 @@ fn gemma_layers<B: QwenOps>(
     x: &mut B::Tensor,
     mut hidden: Option<&mut Vec<Vec<f32>>>,
 ) {
+    // (each layer's input norm is taken by the end of the layer before: `gemma_tail`)
+    let Some(first) = layers.first() else { return };
+    let mut n = b.rmsnorm(x, &first.in_norm, eps);
     for (li, layer) in layers.iter().enumerate() {
         if let Some(h) = hidden.as_deref_mut() {
             h.push(b.to_host(x));
@@ -1255,25 +1258,19 @@ fn gemma_layers<B: QwenOps>(
         let Ffn::Gemma { gate_up, down, post_mlp, experts, router_norm, pre_moe, post_moe, post } = &layer.ffn else {
             unreachable!("a Gemma 4 layer's MLP and experts")
         };
-        let n = b.rmsnorm(x, &layer.in_norm, eps);
         let (qt, kt) = (b.matmul(&n, q), b.matmul(&n, k));
         let vt = v.as_ref().map(|v| b.matmul(&n, v));
         let att = b.attention(store, li, spec, &qt, &kt, vt.as_ref(), q_norm, k_norm);
         let a = b.matmul(&att, o);
-        let a = b.rmsnorm(&a, &layer.post_norm, eps);
-        let m_in = b.add_rmsnorm(x, &a, layer.ffn_norm.as_ref().expect("a Gemma 4 layer's ffn_norm"), eps);
+        let ffn_norm = layer.ffn_norm.as_ref().expect("a Gemma 4 layer's ffn_norm");
+        let m_in = b.add_normed_rmsnorm(x, &a, &layer.post_norm, ffn_norm, eps);
         let m = b.matmul_glu_act(&m_in, gate_up, Act::Gelu);
         let m = b.matmul(&m, down);
-        let mut m = b.rmsnorm(&m, post_mlp, eps);
-        let r = b.rmsnorm(x, router_norm, eps);
-        let e_in = b.rmsnorm(x, pre_moe, eps);
+        let (r, e_in) = b.rmsnorm2(x, router_norm, pre_moe, eps);
         let e = b.moe(&e_in, &r, experts, None);
-        let e = b.rmsnorm(&e, post_moe, eps);
-        b.add_assign(&mut m, &e);
-        let f = b.rmsnorm(&m, post, eps);
-        b.add_assign(x, &f);
-        if layer.out_scale != 1.0 {
-            b.scale(x, layer.out_scale);
+        let next = layers.get(li + 1).map(|l| &l.in_norm);
+        if let Some(nn) = b.gemma_tail(x, &m, &e, (post_mlp, post_moe, post), layer.out_scale, next, eps) {
+            n = nn;
         }
     }
 }

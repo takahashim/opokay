@@ -441,6 +441,28 @@ impl GpuBackend {
     pub fn rmsnorm(&mut self, x: &Tensor, w: &Weight, offset: f32, eps: f32) -> Tensor {
         self.g().rmsnorm(x, w, offset, eps)
     }
+    /// `(rmsnorm(x, w1), rmsnorm(x, w2))` (weights `1 + w`).
+    pub fn norm2(&mut self, x: &Tensor, w1: &Weight, w2: &Weight, eps: f32) -> (Tensor, Tensor) {
+        self.g().norm2(x, w1, w2, eps)
+    }
+    /// `x += d`, then `rmsnorm(x, w)` (weight `1 + w`).
+    pub fn add_then_norm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
+        self.g().add_then_norm(x, d, w, eps)
+    }
+    /// The end of a Gemma 4 layer (see `yaxen_qwen35::QwenOps::gemma_tail`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma_tail(
+        &mut self,
+        x: &mut Tensor,
+        m: &Tensor,
+        e: &Tensor,
+        ws: (&Weight, &Weight, &Weight),
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        self.g().gemma_tail(x, m, e, ws, scale, next, eps)
+    }
     /// `x · wᵀ`.
     pub fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let gemv = self.gemv;

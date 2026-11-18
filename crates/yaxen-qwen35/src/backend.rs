@@ -155,6 +155,51 @@ pub trait QwenOps {
     /// `x += d`, then returns `rmsnorm(x, w)`.
     fn add_rmsnorm(&mut self, x: &mut Self::Tensor, d: &Self::Tensor, w: &Self::Weight, eps: f32) -> Self::Tensor;
     fn add_assign(&mut self, x: &mut Self::Tensor, d: &Self::Tensor);
+    /// `(rmsnorm(x, w1), rmsnorm(x, w2))` (a GPU takes the sum once).
+    fn rmsnorm2(
+        &mut self,
+        x: &Self::Tensor,
+        w1: &Self::Weight,
+        w2: &Self::Weight,
+        eps: f32,
+    ) -> (Self::Tensor, Self::Tensor) {
+        (self.rmsnorm(x, w1, eps), self.rmsnorm(x, w2, eps))
+    }
+    /// `x += rmsnorm(d, wd)`, then returns `rmsnorm(x, w)` (Gemma 4's post-attention norm).
+    fn add_normed_rmsnorm(
+        &mut self,
+        x: &mut Self::Tensor,
+        d: &Self::Tensor,
+        wd: &Self::Weight,
+        w: &Self::Weight,
+        eps: f32,
+    ) -> Self::Tensor {
+        let dn = self.rmsnorm(d, wd, eps);
+        self.add_rmsnorm(x, &dn, w, eps)
+    }
+    /// The end of a Gemma 4 layer: `x = (x + rmsnorm(rmsnorm(m, wm) + rmsnorm(e, we), wp)) *
+    /// scale`, and with `next` returns `rmsnorm(x, next)` (the next layer's input).
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_tail(
+        &mut self,
+        x: &mut Self::Tensor,
+        m: &Self::Tensor,
+        e: &Self::Tensor,
+        (wm, we, wp): (&Self::Weight, &Self::Weight, &Self::Weight),
+        scale: f32,
+        next: Option<&Self::Weight>,
+        eps: f32,
+    ) -> Option<Self::Tensor> {
+        let mut mn = self.rmsnorm(m, wm, eps);
+        let en = self.rmsnorm(e, we, eps);
+        self.add_assign(&mut mn, &en);
+        let f = self.rmsnorm(&mn, wp, eps);
+        self.add_assign(x, &f);
+        if scale != 1.0 {
+            self.scale(x, scale);
+        }
+        next.map(|w| self.rmsnorm(x, w, eps))
+    }
     /// `x · wᵀ`.
     fn matmul(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// `silu(g) * u` where `[g | u] = x · wᵀ` for a matrix stacked as `[gate; up]`.

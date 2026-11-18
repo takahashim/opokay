@@ -737,6 +737,168 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// The sums of the row-in-registers norms below ([`ADD_NORM_SG`]'s): shuffles within 32
+/// lanes, then the 8 groups' partial sums through `red` (slot `slot` of 8 floats).
+const NORM_SUM: &str = r#"
+fn sum256(li: u32, v: f32, slot: u32) -> f32 {
+    var s = v;
+    for (var o = 16u; o > 0u; o >>= 1u) { s += subgroupShuffleXor(s, o); }
+    if (li % 32u == 0u) { red[slot * 8u + li / 32u] = s; }
+    workgroupBarrier();
+    return ((red[slot * 8u] + red[slot * 8u + 1u]) + (red[slot * 8u + 2u] + red[slot * 8u + 3u]))
+         + ((red[slot * 8u + 4u] + red[slot * 8u + 5u]) + (red[slot * 8u + 6u] + red[slot * 8u + 7u]));
+}
+"#;
+
+/// `y1 = rmsnorm(x, w1)`, `y2 = rmsnorm(x, w2)` (weights `1 + w`) with one sum, a row per
+/// workgroup held in registers as [`ADD_NORM_SG`] (at most 4096 columns).
+pub fn norm2() -> String {
+    format!(
+        "{}{NORM_SUM}{}",
+        r#"
+struct P { cols: u32, eps: f32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> y1: array<f32>;
+@group(0) @binding(1) var<storage, read_write> y2: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read> w1: array<f32>;
+@group(0) @binding(4) var<storage, read> w2: array<f32>;
+var<workgroup> red: array<f32, 8>;
+"#,
+        r#"
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let base = wg.x * p.cols;
+    var xv: array<f32, 16>;
+    var s = 0.0;
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) { xv[e] = x[base + i]; }
+    }
+    for (var e = 0u; e < 16u; e++) { s += xv[e] * xv[e]; }
+    let r = 1.0 / sqrt(sum256(li, s, 0u) / f32(p.cols) + p.eps);
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) {
+            y1[base + i] = (1.0 + w1[i]) * (xv[e] * r);
+            y2[base + i] = (1.0 + w2[i]) * (xv[e] * r);
+        }
+    }
+}
+"#
+    )
+}
+
+/// `x += d`, then `h = rmsnorm(x, w)` (weight `1 + w`), a row per workgroup held in registers
+/// as [`ADD_NORM_SG`] (at most 4096 columns).
+pub fn add_then_norm() -> String {
+    format!(
+        "{}{NORM_SUM}{}",
+        r#"
+struct P { cols: u32, eps: f32, _a: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> h: array<f32>;
+@group(0) @binding(1) var<storage, read_write> x: array<f32>;
+@group(0) @binding(2) var<storage, read> d: array<f32>;
+@group(0) @binding(3) var<storage, read> w: array<f32>;
+var<workgroup> red: array<f32, 8>;
+"#,
+        r#"
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let base = wg.x * p.cols;
+    var xv: array<f32, 16>;
+    var s = 0.0;
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) {
+            let v = x[base + i] + d[base + i];
+            xv[e] = v;
+            x[base + i] = v;
+        }
+    }
+    for (var e = 0u; e < 16u; e++) { s += xv[e] * xv[e]; }
+    let r = 1.0 / sqrt(sum256(li, s, 0u) / f32(p.cols) + p.eps);
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) { h[base + i] = (1.0 + w[i]) * (xv[e] * r); }
+    }
+}
+"#
+    )
+}
+
+/// The end of a Gemma 4 layer: `x = (x + rmsnorm(rmsnorm(m, wm) + rmsnorm(e, we), wp)) * scale`
+/// and, with `next`, `n = rmsnorm(x, wn)` (the next layer's input; weights `1 + w`). A row per
+/// workgroup held in registers as [`ADD_NORM_SG`] (at most 4096 columns).
+pub fn gemma_tail() -> String {
+    format!(
+        "{}{NORM_SUM}{}",
+        r#"
+struct P { cols: u32, eps: f32, scale: f32, next: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> n: array<f32>;
+@group(0) @binding(1) var<storage, read_write> x: array<f32>;
+@group(0) @binding(2) var<storage, read> m: array<f32>;
+@group(0) @binding(3) var<storage, read> ev: array<f32>;
+@group(0) @binding(4) var<storage, read> wm: array<f32>;
+@group(0) @binding(5) var<storage, read> we: array<f32>;
+@group(0) @binding(6) var<storage, read> wp: array<f32>;
+@group(0) @binding(7) var<storage, read> wn: array<f32>;
+var<workgroup> red: array<f32, 32>;
+"#,
+        r#"
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let base = wg.x * p.cols;
+    var mv: array<f32, 16>;
+    var e2: array<f32, 16>;
+    var xv: array<f32, 16>;
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) {
+            mv[e] = m[base + i];
+            e2[e] = ev[base + i];
+            xv[e] = x[base + i];
+        }
+    }
+    var sm = 0.0;
+    var se = 0.0;
+    for (var e = 0u; e < 16u; e++) { sm += mv[e] * mv[e]; se += e2[e] * e2[e]; }
+    let rm = 1.0 / sqrt(sum256(li, sm, 0u) / f32(p.cols) + p.eps);
+    let re = 1.0 / sqrt(sum256(li, se, 1u) / f32(p.cols) + p.eps);
+    var st = 0.0;
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) {
+            let t = (1.0 + wm[i]) * (mv[e] * rm) + (1.0 + we[i]) * (e2[e] * re);
+            mv[e] = t;
+            st += t * t;
+        }
+    }
+    let rt = 1.0 / sqrt(sum256(li, st, 2u) / f32(p.cols) + p.eps);
+    var sx = 0.0;
+    for (var e = 0u; e < 16u; e++) {
+        let i = li + 256u * e;
+        if (i < p.cols) {
+            let v = (xv[e] + (1.0 + wp[i]) * (mv[e] * rt)) * p.scale;
+            xv[e] = v;
+            x[base + i] = v;
+            sx += v * v;
+        }
+    }
+    if (p.next == 1u) {
+        let rn = 1.0 / sqrt(sum256(li, sx, 3u) / f32(p.cols) + p.eps);
+        for (var e = 0u; e < 16u; e++) {
+            let i = li + 256u * e;
+            if (i < p.cols) { n[base + i] = (1.0 + wn[i]) * (xv[e] * rn); }
+        }
+    }
+}
+"#
+    )
+}
+
 /// Decode-time (T=1) gate/up projection fused with SwiGLU. A workgroup computes 4 outputs:
 /// lane groups 0-3 the gate rows `u`, groups 4-7 the matching up rows `n + u`
 /// (`p.n` is the intermediate size), then `y[u] = silu(gate) * up`.

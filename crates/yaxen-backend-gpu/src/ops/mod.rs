@@ -139,6 +139,91 @@ impl Gpu {
         h
     }
 
+    /// Whether rows of `cols` take the row-in-registers norms (`Norm2`, `AddThenNorm`,
+    /// `GemmaTail`): subgroups, at most `ADD_NORM_SG_MAX_COLS`, not the MSL path.
+    pub(crate) fn fused_norms(&self, cols: usize) -> bool {
+        self.caps.subgroups && cols <= ADD_NORM_SG_MAX_COLS && !plan::msl_small(&self.caps, &self.tuning)
+    }
+
+    /// `(rmsnorm(x, w1), rmsnorm(x, w2))` with weights `1 + w`.
+    pub(crate) fn norm2(&mut self, x: &Tensor, w1: &Weight, w2: &Weight, eps: f32) -> (Tensor, Tensor) {
+        if !self.fused_norms(x.cols) {
+            return (self.rmsnorm(x, w1, 1.0, eps), self.rmsnorm(x, w2, 1.0, eps));
+        }
+        let (Weight::Vector(a), Weight::Vector(b)) = (w1, w2) else { panic!("norm weights") };
+        let (y1, y2) = (self.tensor(x.rows, x.cols), self.tensor(x.rows, x.cols));
+        self.dispatch(
+            KernelId::Norm2,
+            &[y1.buf(), y2.buf(), x.buf(), a, b],
+            &[x.cols as u32, eps.to_bits()],
+            (x.rows as u32, 1),
+        );
+        (y1, y2)
+    }
+
+    /// `x += d`, then `rmsnorm(x, w)` (weight `1 + w`).
+    pub(crate) fn add_then_norm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
+        if !self.fused_norms(x.cols) {
+            self.add_assign(x, d);
+            return self.rmsnorm(x, w, 1.0, eps);
+        }
+        let Weight::Vector(wb) = w else { panic!("norm weights") };
+        assert_eq!((x.rows, x.cols), (d.rows, d.cols));
+        let h = self.tensor(x.rows, x.cols);
+        let xb = x.buf().clone();
+        self.dispatch(
+            KernelId::AddThenNorm,
+            &[h.buf(), &xb, d.buf(), wb],
+            &[x.cols as u32, eps.to_bits()],
+            (x.rows as u32, 1),
+        );
+        h
+    }
+
+    /// The end of a Gemma 4 layer (`shaders::gemma_tail`): `x = (x + rmsnorm(rmsnorm(m, wm) +
+    /// rmsnorm(e, we), wp)) * scale`, and with `next` its rmsnorm for the next layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemma_tail(
+        &mut self,
+        x: &mut Tensor,
+        m: &Tensor,
+        e: &Tensor,
+        (wm, we, wp): (&Weight, &Weight, &Weight),
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        if !self.fused_norms(x.cols) {
+            let mut mn = self.rmsnorm(m, wm, 1.0, eps);
+            let en = self.rmsnorm(e, we, 1.0, eps);
+            self.add_assign(&mut mn, &en);
+            let f = self.rmsnorm(&mn, wp, 1.0, eps);
+            self.add_assign(x, &f);
+            if scale != 1.0 {
+                self.scale(x, scale);
+            }
+            return next.map(|w| self.rmsnorm(x, w, 1.0, eps));
+        }
+        let vecs = [wm, we, wp].map(|w| match w {
+            Weight::Vector(b) => b.clone(),
+            _ => panic!("norm weights"),
+        });
+        let wn = match next {
+            Some(Weight::Vector(b)) => b.clone(),
+            Some(_) => panic!("norm weights"),
+            None => vecs[0].clone(),
+        };
+        let n = self.tensor(if next.is_some() { x.rows } else { 1 }, x.cols);
+        let xb = x.buf().clone();
+        self.dispatch(
+            KernelId::GemmaTail,
+            &[n.buf(), &xb, m.buf(), e.buf(), &vecs[0], &vecs[1], &vecs[2], &wn],
+            &[x.cols as u32, eps.to_bits(), scale.to_bits(), next.is_some() as u32],
+            (x.rows as u32, 1),
+        );
+        next.map(|_| n)
+    }
+
     pub(crate) fn add_assign(&mut self, a: &mut Tensor, b: &Tensor) {
         let total = a.rows * a.cols;
         assert_eq!(total, b.rows * b.cols);

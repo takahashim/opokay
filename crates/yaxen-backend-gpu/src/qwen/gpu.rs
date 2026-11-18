@@ -311,8 +311,28 @@ impl QwenOps for QwenGpu {
     }
 
     fn add_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
-        self.gpu.add_assign(x, d);
-        self.gpu.rmsnorm(x, w, 1.0, eps)
+        self.gpu.add_then_norm(x, d, w, eps)
+    }
+
+    fn rmsnorm2(&mut self, x: &Tensor, w1: &Weight, w2: &Weight, eps: f32) -> (Tensor, Tensor) {
+        self.gpu.norm2(x, w1, w2, eps)
+    }
+
+    fn add_normed_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, wd: &Weight, w: &Weight, eps: f32) -> Tensor {
+        self.gpu.add_norm(x, d, wd, 1.0, w, 1.0, eps)
+    }
+
+    fn gemma_tail(
+        &mut self,
+        x: &mut Tensor,
+        m: &Tensor,
+        e: &Tensor,
+        ws: (&Weight, &Weight, &Weight),
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        self.gpu.gemma_tail(x, m, e, ws, scale, next, eps)
     }
 
     fn add_assign(&mut self, x: &mut Tensor, d: &Tensor) {

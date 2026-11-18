@@ -124,6 +124,11 @@ pub(crate) enum KernelId {
         msl: bool,
     },
     AddNorm(AddNormKind),
+    /// `shaders::norm2`, `shaders::add_then_norm`, `shaders::gemma_tail` (subgroups, rows of at
+    /// most `ops::ADD_NORM_SG_MAX_COLS`).
+    Norm2,
+    AddThenNorm,
+    GemmaTail,
     /// The per-row attention.
     Attention,
     /// The split attention for `g` query heads per KV head, `hg` of them per workgroup and
@@ -230,6 +235,9 @@ impl KernelId {
             MoeCombine => "moe_combine".into(),
             RmsNorm { msl } => if msl { "rmsnorm_msl" } else { "rmsnorm" }.into(),
             AddNorm(AddNormKind::Plain) => "add_norm".into(),
+            Norm2 => "norm2".into(),
+            AddThenNorm => "add_then_norm".into(),
+            GemmaTail => "gemma_tail".into(),
             AddNorm(AddNormKind::Subgroup) => "add_norm_sg".into(),
             AddNorm(AddNormKind::Msl) => "add_norm_msl".into(),
             Attention => "attention".into(),
@@ -288,6 +296,9 @@ impl KernelId {
             XquantMoe { .. } => &[false, true, false, true],
             RmsNorm { .. } | Embed | AttnCombine => &[false, true, true],
             AddNorm(_) => &[false, false, true, true, true],
+            Norm2 => &[false, false, true, true, true],
+            AddThenNorm => &[false, false, true, true],
+            GemmaTail => &[false, false, true, true, true, true, true, true],
             Attention => &[false, true, true, true, true, true],
             AttnSplit { .. } => &[false, false, true, true, true, true, true],
             AttnTile => &[false, false, false, true, true, true, true, true, true],
@@ -379,6 +390,9 @@ impl KernelId {
             RmsNorm { msl: false } => RMSNORM.into(),
             RmsNorm { msl: true } => msl::rmsnorm_source(),
             AddNorm(AddNormKind::Plain) => ADD_NORM.into(),
+            Norm2 => shaders::norm2(),
+            AddThenNorm => shaders::add_then_norm(),
+            GemmaTail => shaders::gemma_tail(),
             AddNorm(AddNormKind::Subgroup) => ADD_NORM_SG.into(),
             AddNorm(AddNormKind::Msl) => msl::add_norm_source(),
             Attention => ATTENTION.into(),
@@ -478,7 +492,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     }
     out.extend([RmsNorm { msl: false }, AddNorm(AddNormKind::Plain)]);
     if sg {
-        out.push(AddNorm(AddNormKind::Subgroup));
+        out.extend([AddNorm(AddNormKind::Subgroup), Norm2, AddThenNorm, GemmaTail]);
     }
     out.extend([Argmax1, Argmax2, Attention, Embed, EmbedQ4k]);
     // (the split attention reduces with subgroup shuffles; without them the per-row
