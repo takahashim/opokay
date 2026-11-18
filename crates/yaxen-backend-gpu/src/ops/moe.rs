@@ -14,13 +14,14 @@ const PLANES: usize = 2;
 const TILE: usize = 8;
 const TILED_ROWS: usize = 16;
 
-/// The integer GEMM over tiles of 32 pairs (`16 tn` of `gemm_int`, `tn` 2) from `GEMM_PAIRS`
-/// pairs per expert on average, of 64 (`tn` 4) from `GEMM_PAIRS_64`: a pass of 2048 rows gives
-/// Gemma 4's 128 experts 128 on average, Qwen3.5-35B-A3B's 256 64 (HISTORY 8.41; tiles of
-/// 128 were slower).
+/// The integer GEMM from `GEMM_PAIRS` pairs per expert on average, over tiles of `BIG` pairs
+/// of one expert (`gemm_int`'s 8 rows a lane, 16 groups of lanes) and the rest of each
+/// expert's pairs in tiles of 32 (4 rows, 8 groups). Gemma 4's routing is skewed: in a
+/// pass of 512 rows a few experts take 400 to 500 pairs and half of them under 6 (HISTORY
+/// 8.42; small tiles of 64 or 128 were slower, their many rows past the expert's last).
 const GEMM_PLANES: usize = 1;
 const GEMM_PAIRS: usize = 24;
-const GEMM_PAIRS_64: usize = 48;
+const BIG: usize = 128;
 
 /// A mixture-of-experts layer's weights and choices (`yaxen_qwen35::MoeWeights`).
 pub struct MoeArgs<'a> {
@@ -147,9 +148,11 @@ impl Gpu {
         out
     }
 
-    /// The experts' products over tiles of 32 or 64 pairs of one expert on the integer
-    /// GEMM (int8 activations, as the prefill GEMM): `[tile rows, h]` and each pair's row in
-    /// it.
+    /// The experts' products on the integer GEMM (int8 activations, as the prefill GEMM)
+    /// over tiles of pairs of one expert: an expert's pairs fill big tiles (`BIG` rows,
+    /// the GEMM's widest), the rest tiles of 32 (`MOE_TILES_GEMM`); `[rows, h]` and each pair's
+    /// row in it. (The routing is skewed: in a pass of Gemma 4's 512 rows a few experts take
+    /// 400 to 500 pairs and half of them under 6, HISTORY 8.42.)
     fn moe_gemm(
         &mut self,
         x: &Tensor,
@@ -160,35 +163,33 @@ impl Gpu {
     ) -> (Tensor, Tensor) {
         let (pairs, h) = (ids.rows, x.cols);
         assert!(experts <= 1024, "{experts} experts");
-        // (at most this many tiles: a partial one per expert at worst)
-        let tn = if pairs >= GEMM_PAIRS_64 * experts { 4 } else { 2 };
-        let tile = 16 * tn;
-        let most = pairs.div_ceil(tile) + experts;
-        let trows = most * tile;
-        let tab = self.tensor(1 + most * (tile + 1), 1);
+        // (at most this many entries of 32 rows: each expert's pairs fill all but one)
+        let ne = pairs.div_ceil(32) + experts;
+        let trows = ne * 32;
+        let tab = self.tensor(2 + ne * 33, 1);
         let pinv = self.tensor(pairs, 1);
         self.dispatch(
-            KernelId::MoeTiles { tile },
+            KernelId::MoeTilesGemm { big: BIG / 32 },
             &[tab.buf(), ids.buf(), pinv.buf()],
-            &[experts as u32, pairs as u32],
+            &[experts as u32, pairs as u32, ne as u32],
             (1, 1),
         );
         // The rows rounded for the GEMM (`gemm_int::xquant_source`'s layout, rows padded to
-        // 128), gathered from `src` through the tiles (`tile` > 0) or as they are.
-        let quant = |g: &mut Gpu, src: &Tensor, fmt: crate::Format, tile: usize, div: usize| {
+        // 128), gathered from `src` through the table (`gather`) or as they are.
+        let quant = |g: &mut Gpu, src: &Tensor, fmt: crate::Format, gather: bool, div: usize| {
             let k = src.cols;
             let padded = trows.div_ceil(128) * 128;
             let xq = g.tensor(padded, GEMM_PLANES * k / 4);
             let xs = g.tensor(padded, k / 8);
             let xmode = fmt.gemm_int().unwrap().xmode;
             let mut bufs = vec![xq.buf(), src.buf(), xs.buf()];
-            if tile > 0 {
+            if gather {
                 bufs.push(tab.buf());
             }
             g.dispatch(
-                KernelId::XquantMoe { planes: GEMM_PLANES, tile },
+                KernelId::XquantMoe { planes: GEMM_PLANES, tile: if gather { 32 } else { 0 } },
                 &bufs,
-                &[k as u32, trows as u32, xmode, div as u32],
+                &[k as u32, trows as u32, xmode, div as u32, ne as u32, (BIG / 32) as u32],
                 grid(((padded / 4) * (k / 32)).div_ceil(64) as u32),
             );
             (xq, xs)
@@ -200,15 +201,22 @@ impl Gpu {
                 .chain(m.bufs(crate::steps::Layout::Prefill))
                 .chain([xs.buf(), tab.buf()])
                 .collect();
-            let k = KernelId::GemmMoe { fmt: m.fmt, planes: GEMM_PLANES, tn };
-            let imm = [n, m.k, trows, 0, n].map(|v| v as u32);
-            g.dispatch_matmul(k, &bufs, &imm, (n.div_ceil(64) as u32, most as u32), (m.n, m.k));
+            // (the big tiles, then the small ones from row `32 sb`)
+            // (the big tiles from entry 0 up, then the small ones from entry `ne - 1` down)
+            for (tn, groups, r0, most, cnt) in [(BIG / 16, 16, 0, pairs / BIG, 0), (4, 8, 32 * (ne - 1), ne, 1)] {
+                if most == 0 {
+                    continue;
+                }
+                let k = KernelId::GemmMoe { fmt: m.fmt, planes: GEMM_PLANES, tn, groups };
+                let imm = [n, m.k, trows, r0, n, cnt].map(|v| v as u32);
+                g.dispatch_matmul(k, &bufs, &imm, (n.div_ceil(64) as u32, most as u32), (m.n, m.k));
+            }
             y
         };
-        let xq = quant(self, x, gu.fmt, tile, used);
+        let xq = quant(self, x, gu.fmt, true, used);
         let gup = gemm(self, gu, &xq, 2 * ff);
         let act = if gelu { self.gelu_glu(&gup) } else { self.swiglu(&gup) };
-        let aq = quant(self, &act, dn.fmt, 0, 1);
+        let aq = quant(self, &act, dn.fmt, false, 1);
         (gemm(self, dn, &aq, h), pinv)
     }
 }

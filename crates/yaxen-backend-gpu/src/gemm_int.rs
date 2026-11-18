@@ -205,6 +205,14 @@ pub const FORMATS: [IntFmt; 11] = [
     },
 ];
 
+impl IntFmt {
+    /// Whether the kernel first fills a table in workgroup memory (with 256 lanes).
+    #[cfg(test)]
+    pub fn has_table(&self) -> bool {
+        !self.init.is_empty()
+    }
+}
+
 pub fn format(format: Format) -> Option<&'static IntFmt> {
     FORMATS.iter().find(|f| f.format == format)
 }
@@ -222,17 +230,29 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 /// Bindings: 0 `y [T][N]` f32, 1 the planes from `xquant`, 2 and 3 the weights, 4 the
 /// activation scales and sums. Immediates: N, K, T, first token row (a multiple of 4).
 pub fn source(f: &IntFmt, tn: usize, planes: usize) -> String {
-    source_moe(f, tn, planes, false)
+    source_moe(f, tn, 16, planes, false)
 }
 
-/// [`source`], with `moe` the variant over tiles of pairs of one expert (`ops::moe`): row
-/// tile `wg.y` is tile `wg.y` of `MOE_TILES`'s table (binding 5; workgroups past its tiles
-/// return), whose expert `e` gives the weight rows `e * es ..`. The rows are those of the
-/// tiles laid end to end (`xquant` with `moe`). Immediates: N (rows per expert), K, T (the
-/// tiles' rows), first row (0), es.
-pub fn source_moe(f: &IntFmt, tn: usize, planes: usize, moe: bool) -> String {
+/// Blocks of 32 staged per step (9B at 4096 rows: 320 tok/s with 1, 338 with 2, 346 with 4,
+/// 340 with 8; Gemma 4 at 512: 426, 456, 467 with 1, 2, 4, HISTORY 8.42).
+const KC: usize = 4;
+
+/// [`source`], with `moe` the variant over tiles of pairs of one expert (`ops::moe`), of
+/// `groups * tn` rows (`groups` of 16 lanes, `tn` rows each). Tile `wg.y` begins at entry
+/// `r0 / 32 + wg.y * tile / 32` of `MOE_TILES_GEMM`'s table (binding 5; workgroups past its
+/// `tab[cnt]` tiles return), whose expert `e` gives the weight rows `e * es ..`; lanes whose
+/// rows are past the expert's last pair skip the products. The rows are those of the
+/// entries laid end to end (`xquant` with `moe`). Immediates: N (rows per expert), K, T (the
+/// entries' rows), first row, es, cnt.
+pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool) -> String {
     assert!(tn == 2 || tn == 4 || tn == 8);
-    let nt = 16 * tn; // tokens per workgroup
+    assert!(!moe || (groups * tn).is_multiple_of(32), "tiles of whole entries of the table");
+    assert!(groups == 4 || groups == 8 || groups == 16);
+    assert!(groups == 16 || f.init.is_empty(), "tables filled by 256 lanes");
+    let lanes = 16 * groups;
+    let nt = groups * tn; // tokens per workgroup
+    // (the 64 lanes staging the weights)
+    let s0 = if groups == 16 { 128 } else { lanes - 64 };
     let gv = tn.div_ceil(4); // vec4 of activations per lane and u32 of K
     // With 2 tokens per lane a lane uses half of a vec4 of 4 tokens.
     let (xgroup, half) = if tn == 2 {
@@ -273,22 +293,22 @@ fn stage(wrow: u32, c: u32, kb: u32) -> vec2<u32> {{
     {stage}
     return vec2<u32>(e0, e1);
 }}
-var<workgroup> wl: array<vec4<u32>, 128>;  // [8 u32 of the block][16 groups of 4 outputs]
-var<workgroup> wsl: array<vec2<f32>, {wslen}>;  // [sub-block][64 outputs]
+var<workgroup> wl: array<vec4<u32>, {wllen}>;  // [block][8 u32 of the block][16 groups of 4 outputs]
+var<workgroup> wsl: array<vec2<f32>, {wslen}>;  // [block][sub-block][64 outputs]
 
-@compute @workgroup_size(256)
+@compute @workgroup_size({lanes})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
     {moe_head}
     {init}
     let n0 = wg.x * 64u;
-    let t0 = p.r0 + wg.y * {nt}u;
+    {t0}
     let sn = li % 16u;  // the lane's 4 outputs
     let st = li / 16u;  // the lane's tokens
     // Staging (lanes 128-191): 8 weights of the block in 4 rows each, stored transposed,
     // a whole vector per u32 of K. (Metal loses concurrent stores to different components
     // of one workgroup vector.)
-    let sc = (li - 128u) % 4u;
-    let sg = (li - 128u) / 4u;
+    let sc = (li - {s0}u) % 4u;
+    let sg = (li - {s0}u) / 4u;
     // Activations: [block][group of 4 tokens][plane][8 u32 of K], a vec4 holding the
     // u32 of the group's 4 tokens; token rows padded to 128 (`xquant`).
     let tp4 = ((p.t + 127u) / 128u) * 32u;
@@ -296,18 +316,26 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 ",
         loader = f.loader.replace("fn load4", "fn load4_unused"),
         pstruct = if moe {
-            "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, _a: u32, _b: u32, _c: u32 }
+            "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, cnt: u32, _b: u32, _c: u32 }
 @group(0) @binding(5) var<storage, read> tab: array<u32>;"
         } else {
             "struct P { n: u32, k: u32, t: u32, r0: u32 }"
         },
         moe_head = if moe {
-            format!("if (wg.y >= tab[0]) {{ return; }}\n    let ebase = tab[1u + wg.y * {}u] * p.es;", 16 * tn + 1)
+            // (big tiles from entry 0 up, small ones from entry `r0 / 32` down)
+            format!(
+                "if (wg.y >= tab[p.cnt]) {{ return; }}
+    let ti = select(p.r0 / 32u - wg.y, wg.y * {}u, p.cnt == 0u);
+    let ebase = tab[2u + ti * 33u] * p.es;",
+                nt / 32
+            )
         } else {
             "let ebase = 0u;".to_string()
         },
+        t0 = if moe { "let t0 = ti * 32u;" } else { "let t0 = p.r0 + wg.y * {nt}u;" }.replace("{nt}", &nt.to_string()),
         stage = f.stage,
-        wslen = 64 * ks,
+        wslen = 64 * ks * KC,
+        wllen = 128 * KC,
         init = if f.init.is_empty() { String::new() } else { format!("{}\n    workgroupBarrier();", f.init) },
     )
     .unwrap();
@@ -316,90 +344,125 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             writeln!(w, "    var r{i}_{j} = 0.0;").unwrap();
         }
     }
-    // Per block: the lane's share of the weights and their scales into workgroup memory.
+    // Per step: the weights and scales of `KC` blocks into workgroup memory, each row's
+    // `16 KC` bytes read at once (with one block per step, a row's cache line served 8 steps
+    // and was evicted between them while many workgroups streamed other rows: HISTORY 8.42).
+    assert!(lanes >= 64 * ks);
+    let wn = 64 * ks;
+    let mut load = String::new();
+    for u in 0..KC {
+        write!(
+            load,
+            "        if (kq + {u}u < p.k / 32u) {{
+            if (stager) {{
+                let s0 = stage(ebase + min(n0 + sg * 4u, p.n - 1u), sc, kq + {u}u);
+                let s1 = stage(ebase + min(n0 + sg * 4u + 1u, p.n - 1u), sc, kq + {u}u);
+                let s2 = stage(ebase + min(n0 + sg * 4u + 2u, p.n - 1u), sc, kq + {u}u);
+                let s3 = stage(ebase + min(n0 + sg * 4u + 3u, p.n - 1u), sc, kq + {u}u);
+                wl[{o0}u + (2u * sc) * 16u + sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
+                wl[{o0}u + (2u * sc + 1u) * 16u + sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
+            }}
+            if (li < {wn}u) {{
+                let wr = ebase + min(n0 + li % 64u, p.n - 1u);
+                let h = li / 64u;
+                let kb = kq + {u}u;
+                wsl[{o1}u + li] = {scale};
+            }}
+        }}
+",
+            o0 = u * 128,
+            o1 = u * wn,
+            scale = f.scale,
+        )
+        .unwrap();
+    }
     write!(
         w,
-        "    for (var kb = 0u; kb < p.k / 32u; kb++) {{
-        if (li >= 128u && li < 192u) {{
-            let s0 = stage(ebase + min(n0 + sg * 4u, p.n - 1u), sc, kb);
-            let s1 = stage(ebase + min(n0 + sg * 4u + 1u, p.n - 1u), sc, kb);
-            let s2 = stage(ebase + min(n0 + sg * 4u + 2u, p.n - 1u), sc, kb);
-            let s3 = stage(ebase + min(n0 + sg * 4u + 3u, p.n - 1u), sc, kb);
-            wl[(2u * sc) * 16u + sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
-            wl[(2u * sc + 1u) * 16u + sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
-        }}
-        if (li < {wn}u) {{
-            let wr = ebase + min(n0 + li % 64u, p.n - 1u);
-            let h = li / 64u;
-            wsl[li] = {scale};
-        }}
-        workgroupBarrier();
+        "    let stager = li >= {s0}u && li < {s1}u;
+    {live}
 ",
-        wn = 64 * ks,
-        scale = f.scale,
+        live = if moe {
+            format!("let live = tab[3u + (ti + (st * {tn}u) / 32u) * 33u + (st * {tn}u) % 32u] != 0xffffffffu;")
+        } else {
+            "let live = true;".to_string()
+        },
+        s1 = s0 + 64,
     )
     .unwrap();
-    // Per block and group of 4 tokens: their units, sums of the first 16 values, of the
-    // last 16, of all 32.
-    for v in 0..gv {
-        writeln!(w, "        let xb{v} = kb * tp4 + xg + {v}u;").unwrap();
-        writeln!(w, "        let xu{v} = {};", pick(format!("xs[xb{v} * 4u]"))).unwrap();
-        if f.has_min && ks == 1 {
-            writeln!(w, "        let xm0_{v} = {};", pick(format!("xs[xb{v} * 4u + 3u]"))).unwrap();
-        } else if f.has_min {
-            writeln!(w, "        let xm0_{v} = {};", pick(format!("xs[xb{v} * 4u + 1u]"))).unwrap();
-            writeln!(w, "        let xm1_{v} = {};", pick(format!("xs[xb{v} * 4u + 2u]"))).unwrap();
-        }
-    }
-    let steps = 8 / ks; // u32 of K per scale sub-block
-    for h in 0..ks {
-        for pl in 0..planes {
-            for i in 0..4 {
-                for j in 0..tn {
-                    writeln!(w, "        var a{h}{pl}_{i}_{j} = 0;").unwrap();
-                }
+    // The products of block `kb`, its weights at `wl[128 u ..]`.
+    let body = |u: usize| {
+        let mut b = String::new();
+        let w = &mut b;
+        // (lanes whose tokens are all past their expert's last pair skip the products)
+        writeln!(w, "        if (live && kb < p.k / 32u) {{").unwrap();
+        // Per block and group of 4 tokens: their units, sums of the first 16 values, of the
+        // last 16, of all 32.
+        for v in 0..gv {
+            writeln!(w, "        let xb{v} = kb * tp4 + xg + {v}u;").unwrap();
+            writeln!(w, "        let xu{v} = {};", pick(format!("xs[xb{v} * 4u]"))).unwrap();
+            if f.has_min && ks == 1 {
+                writeln!(w, "        let xm0_{v} = {};", pick(format!("xs[xb{v} * 4u + 3u]"))).unwrap();
+            } else if f.has_min {
+                writeln!(w, "        let xm0_{v} = {};", pick(format!("xs[xb{v} * 4u + 1u]"))).unwrap();
+                writeln!(w, "        let xm1_{v} = {};", pick(format!("xs[xb{v} * 4u + 2u]"))).unwrap();
             }
         }
-        for k in h * steps..(h + 1) * steps {
-            writeln!(w, "        let w{k} = wl[{}u + sn];", k * 16).unwrap();
+        let steps = 8 / ks; // u32 of K per scale sub-block
+        for h in 0..ks {
             for pl in 0..planes {
-                for v in 0..gv {
-                    let e = pick(format!("xq[(xb{v} * {planes}u + {pl}u) * 8u + {k}u]"));
-                    writeln!(w, "        let x{k}_{pl}_{v} = {e};").unwrap();
-                }
                 for i in 0..4 {
                     for j in 0..tn {
+                        writeln!(w, "        var a{h}{pl}_{i}_{j} = 0;").unwrap();
+                    }
+                }
+            }
+            for k in h * steps..(h + 1) * steps {
+                writeln!(w, "        let w{k} = wl[{}u + sn];", u * 128 + k * 16).unwrap();
+                for pl in 0..planes {
+                    for v in 0..gv {
+                        let e = pick(format!("xq[(xb{v} * {planes}u + {pl}u) * 8u + {k}u]"));
+                        writeln!(w, "        let x{k}_{pl}_{v} = {e};").unwrap();
+                    }
+                    for i in 0..4 {
+                        for j in 0..tn {
+                            writeln!(
+                                w,
+                                "        a{h}{pl}_{i}_{j} += dot4I8Packed(w{k}[{i}], x{k}_{pl}_{}[{}]);",
+                                j / 4,
+                                j % 4
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+            for i in 0..4 {
+                writeln!(w, "        let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", u * wn + h * 64).unwrap();
+                for j in 0..tn {
+                    let sum = if planes == 2 {
+                        format!("f32(a{h}0_{i}_{j} * 128 + a{h}1_{i}_{j})")
+                    } else {
+                        format!("f32(a{h}0_{i}_{j})")
+                    };
+                    let (v, c) = (j / 4, j % 4);
+                    if f.has_min {
                         writeln!(
                             w,
-                            "        a{h}{pl}_{i}_{j} += dot4I8Packed(w{k}[{i}], x{k}_{pl}_{}[{}]);",
-                            j / 4,
-                            j % 4
+                            "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]) - ws{h}_{i}.y * xm{h}_{v}[{c}];"
                         )
                         .unwrap();
+                    } else {
+                        writeln!(w, "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]);").unwrap();
                     }
                 }
             }
         }
-        for i in 0..4 {
-            writeln!(w, "        let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", h * 64).unwrap();
-            for j in 0..tn {
-                let sum = if planes == 2 {
-                    format!("f32(a{h}0_{i}_{j} * 128 + a{h}1_{i}_{j})")
-                } else {
-                    format!("f32(a{h}0_{i}_{j})")
-                };
-                let (v, c) = (j / 4, j % 4);
-                if f.has_min {
-                    writeln!(
-                        w,
-                        "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]) - ws{h}_{i}.y * xm{h}_{v}[{c}];"
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(w, "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]);").unwrap();
-                }
-            }
-        }
+        writeln!(w, "        }}").unwrap();
+        b
+    };
+    writeln!(w, "    for (var kq = 0u; kq < p.k / 32u; kq += {KC}u) {{\n{load}        workgroupBarrier();").unwrap();
+    for u in 0..KC {
+        writeln!(w, "        {{\n        let kb = kq + {u}u;\n{}        }}", body(u)).unwrap();
     }
     writeln!(w, "        workgroupBarrier();\n    }}").unwrap();
     for j in 0..tn {
@@ -434,21 +497,21 @@ pub fn xquant_moe(planes: usize, tile: usize) -> String {
     let top = if planes == 2 { "16383.0" } else { "127.0" };
     let nq = 8 * planes;
     let gather = if tile > 0 {
-        format!(
-            "@group(0) @binding(3) var<storage, read> tab: array<u32>;
-fn src_row(i: u32) -> u32 {{
-    let tile = i / {tile}u;
-    if (tile >= tab[0]) {{ return 0xffffffffu; }}
-    let pr = tab[2u + tile * {}u + i % {tile}u];
+        assert_eq!(tile, 32, "entries of 32 rows (`MOE_TILES_GEMM`)");
+        "@group(0) @binding(3) var<storage, read> tab: array<u32>;
+fn src_row(i: u32) -> u32 {
+    let j = i / 32u;
+    let live = j < tab[0] * p.big || j + tab[1] >= p.ne;
+    if (!live) { return 0xffffffffu; }
+    let pr = tab[3u + j * 33u + i % 32u];
     return select(pr / p.div, 0xffffffffu, pr == 0xffffffffu);
-}}",
-            tile + 1
-        )
+}"
+        .to_string()
     } else {
         "fn src_row(i: u32) -> u32 { return i; }".to_string()
     };
     let mut s = format!(
-        "struct P {{ k: u32, t: u32, mode: u32, div: u32 }}
+        "struct P {{ k: u32, t: u32, mode: u32, div: u32, ne: u32, big: u32, _a: u32, _b: u32 }}
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> xq: array<vec4<u32>>;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;

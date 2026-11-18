@@ -99,12 +99,18 @@ pub(crate) enum KernelId {
     MoeTiles {
         tile: usize,
     },
+    /// The table of `shaders::moe_tiles_gemm` with big tiles of `big` entries of 32.
+    MoeTilesGemm {
+        big: usize,
+    },
     /// The integer GEMM over tiles of pairs of one expert, and the rounding of the rows it
     /// reads (gathered from the tiles with `tile` > 0).
     GemmMoe {
         fmt: Format,
         planes: usize,
         tn: usize,
+        /// Groups of `tn` tokens of a workgroup (16 lanes each, a tile of `groups * tn` pairs).
+        groups: usize,
     },
     XquantMoe {
         planes: usize,
@@ -212,7 +218,8 @@ impl KernelId {
             ),
             MoeRoute => "moe_route".into(),
             MoeTiles { tile } => format!("moe_tiles{tile}"),
-            GemmMoe { fmt, planes, tn } => format!("gemme{planes}_{tn}_{}", fmt.suffix()),
+            MoeTilesGemm { big } => format!("moe_tiles_gemm{big}"),
+            GemmMoe { fmt, planes, tn, groups } => format!("gemme{planes}_{tn}x{groups}_{}", fmt.suffix()),
             XquantMoe { planes, tile } => format!("xquante{planes}_{tile}"),
             MoeCombine => "moe_combine".into(),
             RmsNorm { msl } => if msl { "rmsnorm_msl" } else { "rmsnorm" }.into(),
@@ -267,7 +274,7 @@ impl KernelId {
             // (the planes, the weights, the rows' scales and sums, the tiles)
             GemvMoe { .. } => &[false, true, true, true, true, true],
             MoeRoute => &[false, false, true, true],
-            MoeTiles { .. } => &[false, true, false],
+            MoeTiles { .. } | MoeTilesGemm { .. } => &[false, true, false],
             MoeCombine => &[false, true, true, true, true],
             GemmMoe { .. } => &[false, true, true, true, true, true],
             XquantMoe { tile: 0, .. } => &[false, true, false],
@@ -356,9 +363,10 @@ impl KernelId {
                 .replace("{T1}", &(tile - 1).to_string())
                 .replace("{T2}", &(tile + 1).to_string())
                 .replace("{T}", &tile.to_string()),
+            MoeTilesGemm { big } => shaders::moe_tiles_gemm(big),
             MoeCombine => MOE_COMBINE.into(),
-            GemmMoe { fmt, planes, tn } => {
-                gemm_int::source_moe(fmt.gemm_int().expect("an integer GEMM format"), tn, planes, true)
+            GemmMoe { fmt, planes, tn, groups } => {
+                gemm_int::source_moe(fmt.gemm_int().expect("an integer GEMM format"), tn, groups, planes, true)
             }
             XquantMoe { planes, tile } => gemm_int::xquant_moe(planes, tile),
             RmsNorm { msl: false } => RMSNORM.into(),
@@ -907,9 +915,15 @@ mod tests {
         let tiles = shaders::MOE_TILES.replace("{T1}", "7").replace("{T2}", "9").replace("{T}", "8");
         let mut moe =
             vec![shaders::MOE_ROUTE.to_string(), shaders::MOE_COMBINE.to_string(), tiles, gemm_int::xquant_moe(1, 32)];
+        for big in [2, 4] {
+            moe.push(shaders::moe_tiles_gemm(big));
+        }
         for f in gemm_int::FORMATS.iter() {
-            for tn in [2, 4] {
-                moe.push(gemm_int::source_moe(f, tn, 1, true).replace("{SPAD}", &SCALE_PAD.to_string()));
+            for (tn, groups) in [(2, 16), (4, 16), (8, 16), (4, 8)] {
+                if groups < 16 && f.has_table() {
+                    continue;
+                }
+                moe.push(gemm_int::source_moe(f, tn, groups, 1, true).replace("{SPAD}", &SCALE_PAD.to_string()));
             }
         }
         for f in gemv_int::FORMATS.iter() {

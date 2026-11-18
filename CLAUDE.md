@@ -19,7 +19,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - **開発の中心は Qwen3.5-9B の Q4_K_S** (`unsloth/Qwen3.5-9B-GGUF`、ユーザーの決定、2026-11-17 に lmstudio の Q4_K_M から
   切り替え。速く perplexity も低い、HISTORY 8.27)。27B は節目の検証用。
 - 9B と 27B が GPU で動き、llama.cpp と greedy の答えが一字一句同じ、perplexity も揃う。デコードは互角、プリフィルは 16k まで
-  llama.cpp より速い (長い文脈は行列コアの attention、HISTORY 8.33)。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
+  llama.cpp より速い (9B の Q4_K_S で 1.17〜1.19 倍、HISTORY 8.42。長い文脈は行列コアの attention、HISTORY 8.33)。MTP の投機で 9B は greedy 1.45 倍、27B は 1.8〜3 倍 (DESIGN §8)。
 - KV の既定は f16 (ユーザーの決定、`--kv-f32` で f32)。
 - 出力行列の粗い写し (Q2_K) で MTP の下書きと 2 段の出力 (HISTORY 8.24、`--exact-head` で切る)。9B の MTP つきで日本語 19〜21、
   コード 31〜34、thinking 25 tok/s。
@@ -30,13 +30,13 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - Q4_K_S 以外の量子化 (HISTORY 8.27、8.28): IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S も GPU で読める。UD-IQ3_XXS はデコード 1.15 倍、
   perplexity 23% 悪い。
 - MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30〜8.33): perplexity が llama.cpp と揃い、デコード 25 tok/s、プリフィル
-  4k で 449、12k で 393 tok/s (llama.cpp 372、339、HISTORY 8.41)。
+  4k で 518、12k で 443 tok/s (llama.cpp 372、339、HISTORY 8.42)。
   長い文書の要約向け。MTP 層はまだ読まない。
 - 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
   任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
-  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 408 / 477 / 423 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.41。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
-- 次の候補 (DESIGN §9): thinking の量の制御、16k のプリフィルの残りの差など。
+  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 490 / 537 / 466 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.42。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
+- 次の候補 (DESIGN §9): thinking の量の制御、GELU と int8 の丸めをエキスパートの GEMM に混ぜることなど。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
 ## コマンド

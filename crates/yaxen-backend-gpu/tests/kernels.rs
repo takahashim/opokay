@@ -476,8 +476,9 @@ fn gemma_moe_matches_host() {
     let router: Vec<f32> =
         values(experts * h, 11).iter().map(|&v| f32::from_bits((f32_to_bf16(v * 0.1) as u32) << 16)).collect();
     let esc: Vec<f32> = (0..experts).map(|e| 0.9 + 0.01 * e as f32).collect();
-    // (64 and 100 rows: 512 and 800 pairs, 32 and 50 per expert, on the expert GEMM)
-    for t in [1, 3, 16, 40, 64, 100] {
+    // (64 and 100 rows: 512 and 800 pairs, 32 and 50 per expert, on the expert GEMM; 300:
+    // 150 per expert, tiles of 128 and the rest in tiles of 32)
+    for t in [1, 3, 16, 40, 64, 100, 300] {
         let x = values(t * h, 50 + t as u64);
         let rx = values(t * h, 60 + t as u64);
         let mut want = vec![0f32; t * h];
@@ -508,6 +509,7 @@ fn gemma_moe_matches_host() {
             (GgmlType::Q4_0, &dn),
             (experts, used, ff),
             &esc,
+            0,
         );
         assert_eq!(got.len(), want.len());
         let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
@@ -515,5 +517,57 @@ fn gemma_moe_matches_host() {
         eprintln!("t={t}: err {err} (scale {scale})");
         let tol = if t * used >= 24 * experts { 1.5e-2 } else { 3e-3 };
         assert!(err <= tol * scale, "t={t}: err {err} (scale {scale})");
+    }
+}
+
+/// The time of Gemma 4's experts in a pass of 512 rows (128 experts, 2816 -> 704, Q4_0) with
+/// the routing skewed as text routes it (HISTORY 8.42): per layer, `hot` experts take every
+/// row and the rows' other choices are spread over the rest.
+#[test]
+#[ignore]
+fn gemma_moe_timing() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let (experts, used, h, ff, t) = (128, 8, 2816, 704, 512);
+    let gu = ggml_blocks(GgmlType::Q4_0, experts * 2 * ff, h, 7);
+    let dn = ggml_blocks(GgmlType::Q4_0, experts * h, ff, 8);
+    // (the router reads dimension `e` for expert `e`: a row picks the experts it gives the 8
+    // largest values)
+    let mut router = vec![0f32; experts * h];
+    for e in 0..experts {
+        router[e * h + e] = 1.0;
+    }
+    let x = values(t * h, 50);
+    let esc = vec![1f32; experts];
+    let spread = std::env::var("MOE_SPREAD").map(|v| v.parse().unwrap()).unwrap_or(1.0f64);
+    for hot in [0usize, 3] {
+        let mut rx = vec![0f32; t * h];
+        let mut seed = 12345u64;
+        for r in 0..t {
+            let mut chosen: Vec<usize> = (0..hot).collect();
+            while chosen.len() < used {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                // (a skew: expert `hot + (rest) u^spread`)
+                let e = hot + ((experts - hot) as f64 * u.powf(spread)) as usize;
+                if !chosen.contains(&e) {
+                    chosen.push(e);
+                }
+            }
+            for (i, &e) in chosen.iter().enumerate() {
+                rx[r * h + e] = 10.0 - i as f32 * 0.1;
+            }
+        }
+        let s = gpu.debug_moe_gemma(
+            &x,
+            &rx,
+            t,
+            &router,
+            (GgmlType::Q4_0, &gu),
+            (GgmlType::Q4_0, &dn),
+            (experts, used, ff),
+            &esc,
+            20,
+        )[0];
+        eprintln!("{hot} hot experts, spread {spread}: {:.2} ms per layer", s * 1e3);
     }
 }

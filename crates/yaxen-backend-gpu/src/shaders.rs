@@ -2561,6 +2561,77 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 ";
 
+/// The pairs of a pass grouped by expert for the integer GEMM (`ops::moe::moe_gemm`), in
+/// entries of 32 rows: an expert's first pairs in big tiles of `{B}` entries (as many as
+/// fill), the rest in entries of their own. The big tiles take entries `0 ..` (`tab[0]` of
+/// them), the other entries are counted down from entry `p.ne - 1` (`tab[1]` of them; at
+/// most `p.ne` entries in all with `p.ne` = pairs / 32 + experts). Entry `j` is at `2 + 33 j`:
+/// its expert, then 32 pairs (`0xffffffff` past the expert's last). `pinv [pair]` is the
+/// pair's row (`32 j + slot`). The order of the pairs within an expert is that of the
+/// atomics; each row's results do not depend on it. One workgroup, at most 1024 experts.
+pub fn moe_tiles_gemm(big: usize) -> String {
+    MOE_TILES_GEMM.replace("{BR}", &(32 * big).to_string()).replace("{B}", &big.to_string())
+}
+
+const MOE_TILES_GEMM: &str = "struct P { e: u32, pairs: u32, ne: u32, _b: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> tab: array<u32>;
+@group(0) @binding(1) var<storage, read> ids: array<u32>;
+@group(0) @binding(2) var<storage, read_write> pinv: array<u32>;
+var<workgroup> cnt: array<atomic<u32>, 1024>;
+var<workgroup> tot: array<u32, 1024>;
+var<workgroup> boff: array<u32, 1024>;
+var<workgroup> soff: array<u32, 1024>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) li: u32) {
+    for (var e = li; e < p.e; e += 256u) { atomicStore(&cnt[e], 0u); }
+    workgroupBarrier();
+    for (var i = li; i < p.pairs; i += 256u) { atomicAdd(&cnt[ids[i]], 1u); }
+    workgroupBarrier();
+    for (var e = li; e < p.e; e += 256u) {
+        let n = atomicLoad(&cnt[e]);
+        tot[e] = n;
+        boff[e] = n / {BR}u;
+        soff[e] = (n % {BR}u + 31u) / 32u;
+        atomicStore(&cnt[e], 0u);
+    }
+    workgroupBarrier();
+    if (li == 0u) {
+        var ab = 0u;
+        var as_ = 0u;
+        for (var e = 0u; e < p.e; e++) {
+            let b = boff[e];
+            let c = soff[e];
+            boff[e] = ab;
+            soff[e] = as_;
+            ab += b;
+            as_ += c;
+        }
+        tab[0] = ab;
+        tab[1] = as_;
+    }
+    workgroupBarrier();
+    for (var i = li; i < p.pairs; i += 256u) {
+        let e = ids[i];
+        let s = atomicAdd(&cnt[e], 1u);
+        let nb = (tot[e] / {BR}u) * {BR}u;
+        let j = select(p.ne - 1u - soff[e] - (s - nb) / 32u, boff[e] * {B}u + s / 32u, s < nb);
+        tab[2u + j * 33u] = e;
+        tab[3u + j * 33u + s % 32u] = i;
+        pinv[i] = j * 32u + s % 32u;
+    }
+    // (the slots past an expert's last pair)
+    for (var e = li; e < p.e; e += 256u) {
+        let n = tot[e];
+        if (n % 32u != 0u) {
+            let j = p.ne - 1u - soff[e] - (n % {BR}u) / 32u;
+            for (var s = n % 32u; s < 32u; s++) { tab[3u + j * 33u + s] = 0xffffffffu; }
+        }
+    }
+}
+";
+
 /// The (token, expert) pairs of a pass grouped by expert into tiles of `{T}` (`ops::moe`):
 /// `tab[0]` the number of tiles, then per tile its expert and `{T}` pairs in order of pair
 /// (`0xffffffff` past the expert's last), and `pinv [pair]` the pair's row in the tiles laid

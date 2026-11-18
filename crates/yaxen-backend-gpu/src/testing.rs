@@ -190,6 +190,7 @@ impl GpuBackend {
         (down_type, down): (GgmlType, &[u8]),
         (experts, used, ff): (usize, usize, usize),
         expert_scale: &[f32],
+        reps: usize,
     ) -> Vec<f32> {
         let h = x.len() / t;
         let r =
@@ -211,8 +212,20 @@ impl GpuBackend {
             expert_scale: Some(&esc),
             shared_gate: false,
         };
+        if reps == 0 {
+            let y = g.moe(&xt, &rt, &w, None, gemv);
+            return g.to_host(&y);
+        }
+        // (`reps` > 0: the seconds per layer, after one to warm up, as the only value)
         let y = g.moe(&xt, &rt, &w, None, gemv);
-        g.to_host(&y)
+        g.to_host(&y);
+        let t0 = std::time::Instant::now();
+        let mut y = y;
+        for _ in 0..reps {
+            y = g.moe(&xt, &rt, &w, None, gemv);
+        }
+        g.to_host(&y);
+        vec![(t0.elapsed().as_secs_f64() / reps as f64) as f32]
     }
 
     /// Test hook: `x [t, k] · W^T` (or `swiglu` of it with `glu`) for a bf16 matrix `W [n, k]`
