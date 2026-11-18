@@ -30,13 +30,13 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - Q4_K_S 以外の量子化 (HISTORY 8.27、8.28): IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S も GPU で読める。UD-IQ3_XXS はデコード 1.15 倍、
   perplexity 23% 悪い。
 - MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30〜8.33): perplexity が llama.cpp と揃い、デコード 25 tok/s、プリフィル
-  4k で 518、12k で 443 tok/s (llama.cpp 372、339、HISTORY 8.42)。
+  512 / 4k / 12k で 490 / 549 / 473 tok/s (llama.cpp 389 / 372 / 339、HISTORY 8.43)。
   長い文書の要約向け。MTP 層はまだ読まない。
 - 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
   任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
-  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 490 / 537 / 466 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.42。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
-- 次の候補 (DESIGN §9): thinking の量の制御、GELU と int8 の丸めをエキスパートの GEMM に混ぜることなど。
+  デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 546 / 480 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.43。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
+- 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
 ## コマンド
@@ -97,6 +97,8 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - 行列コア (WGSL の cooperative matrix) の演算は、ワークグループで一様な制御の流れの中でしか naga が通さない。780M の行列コアは
   0 との積でも B の値で丸めが変わる (マスクした位置の古い値が漏れる、HISTORY 8.33)。ISA は `RADV_DEBUG=shaders,shaderstats` で見られる。
 - `YAXEN_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
+- `qwen_timing` のプリフィルには、`precompile` に入っていないカーネルの初回のコンパイルが入る (`YAXEN_COMPILE_LOG=1` で見える)。
+  新しいカーネルの比較が逆に出たらまずこれを疑う (HISTORY 8.43)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方

@@ -216,8 +216,9 @@ impl Gpu {
     /// selected GEMM, ahead of use and on all cores. Their sources are long (written out,
     /// not looped) and take up to 40 ms each on a 780M; compiled on first use, they
     /// stalled the first requests (57 kernels and 1 s within the 19-sentence set).
-    fn precompile(&mut self, shapes: &[Shape], gemv: Gemv) {
-        let ids = kernels::ahead_kernels(&self.caps, &self.tuning, self.gemm, gemv, shapes);
+    fn precompile(&mut self, shapes: &[Shape], gemv: Gemv, more: &[kernels::KernelId]) {
+        let mut ids = kernels::ahead_kernels(&self.caps, &self.tuning, self.gemm, gemv, shapes);
+        ids.extend(more.iter().filter(|id| !ids.contains(id)).copied().collect::<Vec<_>>());
         self.kernels.compile_ahead(&self.rec.dev, &self.caps, &self.tuning, &ids, "kernels ahead of use");
     }
 }
@@ -248,6 +249,8 @@ pub struct GpuBackend {
     gemv: Gemv,
     /// The matrices loaded through this handle (for `precompile`).
     shapes: Vec<Shape>,
+    /// The kernels of its mixtures of experts (for `precompile`).
+    moe_kernels: Vec<kernels::KernelId>,
 }
 
 impl GpuBackend {
@@ -256,7 +259,13 @@ impl GpuBackend {
     pub fn new() -> Result<Self> {
         let gpu = Gpu::new()?;
         let gemv = gpu.tuning.gemv;
-        Ok(GpuBackend { gpu: Arc::new(Mutex::new(gpu)), weight_bytes: 0, gemv, shapes: Vec::new() })
+        Ok(GpuBackend {
+            gpu: Arc::new(Mutex::new(gpu)),
+            weight_bytes: 0,
+            gemv,
+            shapes: Vec::new(),
+            moe_kernels: Vec::new(),
+        })
     }
 
     /// Opens WebGPU in the browser (see [`Gpu::new_async`]).
@@ -264,7 +273,13 @@ impl GpuBackend {
     pub async fn new_async(need_binding: u64, need_buffer: u64) -> Result<Self> {
         let gpu = Gpu::new_async(need_binding, need_buffer).await?;
         let gemv = gpu.tuning.gemv;
-        Ok(GpuBackend { gpu: Arc::new(Mutex::new(gpu)), weight_bytes: 0, gemv, shapes: Vec::new() })
+        Ok(GpuBackend {
+            gpu: Arc::new(Mutex::new(gpu)),
+            weight_bytes: 0,
+            gemv,
+            shapes: Vec::new(),
+            moe_kernels: Vec::new(),
+        })
     }
 
     /// What the device can do.
@@ -313,7 +328,13 @@ impl GpuBackend {
 
     /// Another handle to the same context (for a second model).
     pub fn share(&self) -> Self {
-        GpuBackend { gpu: self.gpu.clone(), weight_bytes: 0, gemv: self.gemv, shapes: Vec::new() }
+        GpuBackend {
+            gpu: self.gpu.clone(),
+            weight_bytes: 0,
+            gemv: self.gemv,
+            shapes: Vec::new(),
+            moe_kernels: Vec::new(),
+        }
     }
 
     /// A handle on the same device for the draft model of a speculative pair, with the
@@ -334,7 +355,7 @@ impl GpuBackend {
     /// Compiles the kernels the model loaded through this handle will use (those that are
     /// otherwise compiled on first use). Call after loading, with the kinds selected.
     pub fn precompile(&self) {
-        self.g().precompile(&self.shapes, self.gemv);
+        self.g().precompile(&self.shapes, self.gemv, &self.moe_kernels);
     }
 
     /// Selects the kernels for this handle's passes of up to 16 rows.
@@ -375,6 +396,20 @@ impl GpuBackend {
             }
         }
         w
+    }
+    /// Notes a mixture of experts' matrices: `precompile` compiles the kernels of its passes
+    /// instead of the plain products' over them (which it never takes). Compiled on first use,
+    /// the experts' two GEMMs took 37 ms of Gemma 4's first prefill of 512 rows (HISTORY 8.43).
+    pub fn note_moe(&mut self, gate_up: &Weight, down: &Weight, gelu: bool) {
+        let (Weight::Matrix(gu), Weight::Matrix(dn)) = (gate_up, down) else { return };
+        self.shapes
+            .retain(|s| *s != Shape { fmt: gu.fmt, n: gu.n, k: gu.k } && *s != Shape { fmt: dn.fmt, n: dn.n, k: dn.k });
+        let ids = self.g().moe_kernels(gu, dn, gelu);
+        for id in ids {
+            if !self.moe_kernels.contains(&id) {
+                self.moe_kernels.push(id);
+            }
+        }
     }
     /// Uploads the embedding table (rows are looked up by token id).
     pub fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {

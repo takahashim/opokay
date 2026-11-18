@@ -125,6 +125,8 @@ pub trait QwenOps {
     fn stored_bytes(&self, w: &Self::Weight) -> usize;
     /// A vector (norm weights and the like), already as the layers use it.
     fn load_vector(&mut self, v: &[f32]) -> Result<Self::Weight>;
+    /// A mixture-of-experts layer's weights, once loaded (a GPU compiles its kernels ahead).
+    fn loaded_moe(&mut self, _w: &MoeWeights<Self::Weight>) {}
     /// A router `[experts + 1, hidden]` (kept more precisely than the other matrices where
     /// the backend can: which experts a token takes turns on its logits).
     fn load_router(&mut self, t: &TensorRef) -> Result<Self::Weight> {

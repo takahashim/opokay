@@ -334,6 +334,7 @@ impl<B: QwenOps> Model<B> {
                     expert_scale: Some(b.load_vector(&vec("ffn_down_exps.scale")?)?),
                     shared_gate: false,
                 };
+                b.loaded_moe(&experts);
                 let r = (h as f32).sqrt();
                 let router_norm: Vec<f32> = vec("ffn_gate_inp.scale")?.iter().map(|v| v / r - 1.0).collect();
                 let ffn = Ffn::Gemma {
@@ -448,6 +449,7 @@ impl<B: QwenOps> Model<B> {
                         expert_scale: None,
                         shared_gate: true,
                     };
+                    b.loaded_moe(&experts);
                     Ffn::Moe {
                         experts,
                         gate_up: stacked(

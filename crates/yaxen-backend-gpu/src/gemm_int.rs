@@ -230,7 +230,7 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 /// Bindings: 0 `y [T][N]` f32, 1 the planes from `xquant`, 2 and 3 the weights, 4 the
 /// activation scales and sums. Immediates: N, K, T, first token row (a multiple of 4).
 pub fn source(f: &IntFmt, tn: usize, planes: usize) -> String {
-    source_moe(f, tn, 16, planes, false)
+    source_moe(f, tn, 16, planes, false, 0)
 }
 
 /// Blocks of 32 staged per step (9B at 4096 rows: 320 tok/s with 1, 338 with 2, 346 with 4,
@@ -243,9 +243,18 @@ const KC: usize = 4;
 /// `tab[cnt]` tiles return), whose expert `e` gives the weight rows `e * es ..`; lanes whose
 /// rows are past the expert's last pair skip the products. The rows are those of the
 /// entries laid end to end (`xquant` with `moe`). Immediates: N (rows per expert), K, T (the
-/// entries' rows), first row, es, cnt.
-pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool) -> String {
+/// entries' rows), first row, es, cnt, and with `glu` the activation layout's `xmode`.
+///
+/// `glu` (1: SiLU, 2: GELU with tanh's approximation, 0: none) makes it the experts' gate/up
+/// GEMM with the GLU and the rounding of its output for the next GEMM: a workgroup computes
+/// 32 gate rows (`n0 ..`, lanes 0-7 of a group) and the 32 up rows of the same columns
+/// (`N + n0 ..`, lanes 8-15), then `act(gate) * up` for 32 columns, one block of 32 of the
+/// output, which it rounds to int8 as `xquant` does (the same values and the same order of
+/// the sums) and writes in its layout: binding 0 the planes, 6 the units and sums. N is then
+/// the columns of the output (`ff`), es `2 ff`.
+pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool, glu: usize) -> String {
     assert!(tn == 2 || tn == 4 || tn == 8);
+    assert!(glu == 0 || (moe && planes == 1), "the GLU in the experts' GEMM, to one plane");
     assert!(!moe || (groups * tn).is_multiple_of(32), "tiles of whole entries of the table");
     assert!(groups == 4 || groups == 8 || groups == 16);
     assert!(groups == 16 || f.init.is_empty(), "tables filled by 256 lanes");
@@ -270,7 +279,7 @@ pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool
         w,
         "{pstruct}
 var<immediate> p: P;
-@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+{out}
 @group(0) @binding(1) var<storage, read> xq: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read> xs: array<vec4<f32>>;
 {loader}
@@ -295,12 +304,14 @@ fn stage(wrow: u32, c: u32, kb: u32) -> vec2<u32> {{
 }}
 var<workgroup> wl: array<vec4<u32>, {wllen}>;  // [block][8 u32 of the block][16 groups of 4 outputs]
 var<workgroup> wsl: array<vec2<f32>, {wslen}>;  // [block][sub-block][64 outputs]
-
+// The weight row of output `o` of the workgroup's 64.
+fn orow(n0: u32, o: u32) -> u32 {{ {orow} }}
+{glu_decl}
 @compute @workgroup_size({lanes})
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
     {moe_head}
     {init}
-    let n0 = wg.x * 64u;
+    let n0 = wg.x * {ncols}u;
     {t0}
     let sn = li % 16u;  // the lane's 4 outputs
     let st = li / 16u;  // the lane's tokens
@@ -315,8 +326,34 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let xg = t0 / 4u + {xgroup};
 ",
         loader = f.loader.replace("fn load4", "fn load4_unused"),
+        out = if glu > 0 {
+            "@group(0) @binding(0) var<storage, read_write> yq: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read_write> ys: array<vec4<f32>>;"
+        } else {
+            "@group(0) @binding(0) var<storage, read_write> y: array<f32>;"
+        },
+        orow = if glu > 0 {
+            "return select(p.n + n0 + o - 32u, n0 + o, o < 32u);"
+        } else {
+            "return min(n0 + o, p.n - 1u);"
+        },
+        ncols = if glu > 0 { 32 } else { 64 },
+        glu_decl = if glu > 0 {
+            format!(
+                "// [token][32 columns]: the up rows' values, then the GLU's; per token its unit and sums.
+var<workgroup> ex: array<f32, {}>;
+var<workgroup> tq: array<vec4<f32>, {nt}>;
+fn pk(v: vec4<i32>) -> u32 {{
+    let u = bitcast<vec4<u32>>(v) & vec4<u32>(255u);
+    return u.x | (u.y << 8u) | (u.z << 16u) | (u.w << 24u);
+}}",
+                nt * 32
+            )
+        } else {
+            String::new()
+        },
         pstruct = if moe {
-            "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, cnt: u32, _b: u32, _c: u32 }
+            "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, cnt: u32, xmode: u32, _c: u32 }
 @group(0) @binding(5) var<storage, read> tab: array<u32>;"
         } else {
             "struct P { n: u32, k: u32, t: u32, r0: u32 }"
@@ -355,15 +392,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             load,
             "        if (kq + {u}u < p.k / 32u) {{
             if (stager) {{
-                let s0 = stage(ebase + min(n0 + sg * 4u, p.n - 1u), sc, kq + {u}u);
-                let s1 = stage(ebase + min(n0 + sg * 4u + 1u, p.n - 1u), sc, kq + {u}u);
-                let s2 = stage(ebase + min(n0 + sg * 4u + 2u, p.n - 1u), sc, kq + {u}u);
-                let s3 = stage(ebase + min(n0 + sg * 4u + 3u, p.n - 1u), sc, kq + {u}u);
+                let s0 = stage(ebase + orow(n0, sg * 4u), sc, kq + {u}u);
+                let s1 = stage(ebase + orow(n0, sg * 4u + 1u), sc, kq + {u}u);
+                let s2 = stage(ebase + orow(n0, sg * 4u + 2u), sc, kq + {u}u);
+                let s3 = stage(ebase + orow(n0, sg * 4u + 3u), sc, kq + {u}u);
                 wl[{o0}u + (2u * sc) * 16u + sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
                 wl[{o0}u + (2u * sc + 1u) * 16u + sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
             }}
             if (li < {wn}u) {{
-                let wr = ebase + min(n0 + li % 64u, p.n - 1u);
+                let wr = ebase + orow(n0, li % 64u);
                 let h = li / 64u;
                 let kb = kq + {u}u;
                 wsl[{o1}u + li] = {scale};
@@ -465,16 +502,102 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         writeln!(w, "        {{\n        let kb = kq + {u}u;\n{}        }}", body(u)).unwrap();
     }
     writeln!(w, "        workgroupBarrier();\n    }}").unwrap();
-    for j in 0..tn {
-        writeln!(w, "    if (t0 + st * {tn}u + {j}u < p.t) {{").unwrap();
-        writeln!(w, "        let o = (t0 + st * {tn}u + {j}u) * p.n + n0 + sn * 4u;").unwrap();
-        for i in 0..4 {
-            writeln!(w, "        if (n0 + sn * 4u + {i}u < p.n) {{ y[o + {i}u] = r{i}_{j}; }}").unwrap();
+    if glu > 0 {
+        glu_epilogue(w, tn, nt, lanes, glu);
+    } else {
+        for j in 0..tn {
+            writeln!(w, "    if (t0 + st * {tn}u + {j}u < p.t) {{").unwrap();
+            writeln!(w, "        let o = (t0 + st * {tn}u + {j}u) * p.n + n0 + sn * 4u;").unwrap();
+            for i in 0..4 {
+                writeln!(w, "        if (n0 + sn * 4u + {i}u < p.n) {{ y[o + {i}u] = r{i}_{j}; }}").unwrap();
+            }
+            writeln!(w, "    }}").unwrap();
         }
-        writeln!(w, "    }}").unwrap();
     }
     writeln!(w, "}}").unwrap();
     s
+}
+
+/// The end of [`source_moe`] with `glu`: the up rows' values to the gate rows' lanes through
+/// `ex`, the GLU, then per token the unit and sums of its 32 values (`tq`), then per group of
+/// 4 tokens and u32 of the block the int8 values, as `xquant_moe` with one plane.
+fn glu_epilogue(w: &mut String, tn: usize, nt: usize, lanes: usize, glu: usize) {
+    let act = if glu == 1 {
+        "g / (1.0 + exp(-g))"
+    } else {
+        "0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)))"
+    };
+    writeln!(w, "    if (sn >= 8u) {{").unwrap();
+    for j in 0..tn {
+        for i in 0..4 {
+            writeln!(w, "        ex[(st * {tn}u + {j}u) * 32u + (sn - 8u) * 4u + {i}u] = r{i}_{j};").unwrap();
+        }
+    }
+    writeln!(w, "    }}\n    workgroupBarrier();\n    if (sn < 8u) {{").unwrap();
+    for j in 0..tn {
+        for i in 0..4 {
+            writeln!(
+                w,
+                "        {{ let g = r{i}_{j}; let e = (st * {tn}u + {j}u) * 32u + sn * 4u + {i}u; ex[e] = {act} * ex[e]; }}"
+            )
+            .unwrap();
+        }
+    }
+    write!(
+        w,
+        "    }}
+    workgroupBarrier();
+    // (per token: as `xquant`, the values in vec4 `v[i]`, `i` < 8)
+    for (var tl = li; tl < {nt}u; tl += {lanes}u) {{
+        var m = vec4<f32>(0.0);
+        var s0 = vec4<f32>(0.0);
+        var s1 = vec4<f32>(0.0);
+        for (var i = 0u; i < 4u; i++) {{
+            let a = vec4<f32>(ex[tl * 32u + 4u * i], ex[tl * 32u + 4u * i + 1u], ex[tl * 32u + 4u * i + 2u], ex[tl * 32u + 4u * i + 3u]);
+            let c = vec4<f32>(ex[tl * 32u + 16u + 4u * i], ex[tl * 32u + 17u + 4u * i], ex[tl * 32u + 18u + 4u * i], ex[tl * 32u + 19u + 4u * i]);
+            m = max(m, max(abs(a), abs(c)));
+            s0 += a;
+            s1 += c;
+        }}
+        let amax = max(max(m.x, m.y), max(m.z, m.w));
+        tq[tl] = vec4<f32>(amax / 127.0, s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w, select(0.0, 127.0 / amax, amax > 0.0));
+    }}
+    workgroupBarrier();
+    // (per group of 4 tokens and u32 `k` of the block: values `4 k ..` as stored, or with
+    // `xmode` 1 the even ones of `8 (k / 2) ..` for even `k`, the odd ones for odd `k`)
+    let tp4w = ((p.t + 127u) / 128u) * 32u;
+    for (var q = li; q < {groups4}u; q += {lanes}u) {{
+        let g4 = q / 8u;
+        let k = q % 8u;
+        var o4 = vec4<u32>(0u);
+        for (var r = 0u; r < 4u; r++) {{
+            let tl = g4 * 4u + r;
+            let b = tl * 32u + 8u * (k / 2u);
+            let v = select(
+                vec4<f32>(ex[b + 4u * (k % 2u)], ex[b + 4u * (k % 2u) + 1u], ex[b + 4u * (k % 2u) + 2u], ex[b + 4u * (k % 2u) + 3u]),
+                vec4<f32>(ex[b + k % 2u], ex[b + k % 2u + 2u], ex[b + k % 2u + 4u], ex[b + k % 2u + 6u]),
+                p.xmode == 1u);
+            o4[r] = pk(vec4<i32>(round(v * tq[tl].w)));
+        }}
+        let o = wg.x * tp4w + t0 / 4u + g4;
+        yq[o * 8u + k] = o4;
+        if (k == 0u) {{
+            let u0 = tq[g4 * 4u];
+            let u1 = tq[g4 * 4u + 1u];
+            let u2 = tq[g4 * 4u + 2u];
+            let u3 = tq[g4 * 4u + 3u];
+            ys[o * 4u] = vec4<f32>(u0.x, u1.x, u2.x, u3.x);
+            let lo = vec4<f32>(u0.y, u1.y, u2.y, u3.y);
+            let hi = vec4<f32>(u0.z, u1.z, u2.z, u3.z);
+            ys[o * 4u + 1u] = lo;
+            ys[o * 4u + 2u] = hi;
+            ys[o * 4u + 3u] = lo + hi;
+        }}
+    }}
+",
+        groups4 = nt / 4 * 8,
+    )
+    .unwrap();
 }
 
 /// Activation rows as int8 planes for the integer GEMM. Per row and block of 32 values:

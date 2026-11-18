@@ -114,6 +114,10 @@ impl QwenOps for QwenGpu {
         self.gpu.load_weight(t, self.quant)
     }
 
+    fn loaded_moe(&mut self, w: &MoeWeights<Weight>) {
+        self.gpu.note_moe(&w.gate_up, &w.down, w.act == Act::Gelu);
+    }
+
     fn load_router(&mut self, t: &TensorRef) -> Result<Weight> {
         ensure!(t.shape.len() == 2, "expected a matrix, got shape {:?}", t.shape);
         self.gpu.load_weight(t, Quant::Bf16)

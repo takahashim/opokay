@@ -20,7 +20,9 @@ const TILED_ROWS: usize = 16;
 /// pass of 512 rows a few experts take 400 to 500 pairs and half of them under 6 (HISTORY
 /// 8.42; small tiles of 64 or 128 were slower, their many rows past the expert's last).
 const GEMM_PLANES: usize = 1;
-const GEMM_PAIRS: usize = 24;
+/// (From 6 pairs per expert on average the GEMM is faster than the tiled GEMV: Gemma 4 at 96
+/// rows 284 -> 307 tok/s, Qwen3.5-35B-A3B at 192 even, 512 430 -> 497; at 4 and 5 slower.)
+const GEMM_PAIRS: usize = 6;
 const BIG: usize = 128;
 
 /// A mixture-of-experts layer's weights and choices (`yaxen_qwen35::MoeWeights`).
@@ -148,6 +150,41 @@ impl Gpu {
         out
     }
 
+    /// The kernels [`Gpu::moe`] takes for experts `gu` and `dn` in passes of any size.
+    pub(crate) fn moe_kernels(&self, gu: &crate::Matrix, dn: &crate::Matrix, gelu: bool) -> Vec<KernelId> {
+        let (rw, ff) = (self.tuning.gemvi_rows, dn.k);
+        let half = ff <= 512;
+        let gemv = |fmt, glu, tile, half, gelu| KernelId::GemvMoe { fmt, planes: PLANES, rw, glu, tile, half, gelu };
+        let mut ids = vec![
+            KernelId::MoeRoute,
+            KernelId::MoeCombine,
+            gemv(gu.fmt, true, 0, false, gelu),
+            gemv(dn.fmt, false, 0, half, false),
+            KernelId::MoeTiles { tile: TILE },
+            KernelId::XquantRows { planes: PLANES },
+            gemv(gu.fmt, true, TILE, false, gelu),
+            gemv(dn.fmt, false, TILE, half, false),
+        ];
+        if gu.fmt.gemm_int().is_some() && dn.fmt.gemm_int().is_some() {
+            let glu = if ff.is_multiple_of(32) { if gelu { 2 } else { 1 } } else { 0 };
+            ids.extend([
+                KernelId::MoeTilesGemm { big: BIG / 32 },
+                KernelId::XquantMoe { planes: GEMM_PLANES, tile: 32 },
+            ]);
+            if glu == 0 {
+                ids.extend([
+                    if gelu { KernelId::GeluGlu } else { KernelId::Swiglu },
+                    KernelId::XquantMoe { planes: GEMM_PLANES, tile: 0 },
+                ]);
+            }
+            for (tn, groups) in [(BIG / 16, 16), (4, 8)] {
+                ids.push(KernelId::GemmMoe { fmt: gu.fmt, planes: GEMM_PLANES, tn, groups, glu });
+                ids.push(KernelId::GemmMoe { fmt: dn.fmt, planes: GEMM_PLANES, tn, groups, glu: 0 });
+            }
+        }
+        ids
+    }
+
     /// The experts' products on the integer GEMM (int8 activations, as the prefill GEMM)
     /// over tiles of pairs of one expert: an expert's pairs fill big tiles (`BIG` rows,
     /// the GEMM's widest), the rest tiles of 32 (`MOE_TILES_GEMM`); `[rows, h]` and each pair's
@@ -194,29 +231,45 @@ impl Gpu {
             );
             (xq, xs)
         };
-        let gemm = |g: &mut Gpu, m: &crate::Matrix, (xq, xs): &(Tensor, Tensor), n: usize| {
-            let y = g.tensor(trows, n);
+        // The GEMM over the big tiles, then the small ones: `y [trows, n]`, or with `glu` (the
+        // gate/up GEMM) the GLU's output rounded for the next GEMM (`aq`).
+        let gemm = |g: &mut Gpu, m: &crate::Matrix, (xq, xs): &(Tensor, Tensor), n: usize, glu: usize| {
+            let (y, aq) = if glu > 0 {
+                let padded = trows.div_ceil(128) * 128;
+                (g.tensor(padded, GEMM_PLANES * n / 4), Some(g.tensor(padded, n / 8)))
+            } else {
+                (g.tensor(trows, n), None)
+            };
             let bufs: Vec<_> = [y.buf(), xq.buf()]
                 .into_iter()
                 .chain(m.bufs(crate::steps::Layout::Prefill))
                 .chain([xs.buf(), tab.buf()])
+                .chain(aq.as_ref().map(|t| t.buf()))
                 .collect();
-            // (the big tiles, then the small ones from row `32 sb`)
+            let (es, cols) = if glu > 0 { (2 * n, 32) } else { (n, 64) };
+            let xmode = dn.fmt.gemm_int().unwrap().xmode as usize;
             // (the big tiles from entry 0 up, then the small ones from entry `ne - 1` down)
             for (tn, groups, r0, most, cnt) in [(BIG / 16, 16, 0, pairs / BIG, 0), (4, 8, 32 * (ne - 1), ne, 1)] {
                 if most == 0 {
                     continue;
                 }
-                let k = KernelId::GemmMoe { fmt: m.fmt, planes: GEMM_PLANES, tn, groups };
-                let imm = [n, m.k, trows, r0, n, cnt].map(|v| v as u32);
-                g.dispatch_matmul(k, &bufs, &imm, (n.div_ceil(64) as u32, most as u32), (m.n, m.k));
+                let k = KernelId::GemmMoe { fmt: m.fmt, planes: GEMM_PLANES, tn, groups, glu };
+                let imm = [n, m.k, trows, r0, es, cnt, xmode].map(|v| v as u32);
+                g.dispatch_matmul(k, &bufs, &imm, (n.div_ceil(cols) as u32, most as u32), (m.n, m.k));
             }
-            y
+            (y, aq)
         };
         let xq = quant(self, x, gu.fmt, true, used);
-        let gup = gemm(self, gu, &xq, 2 * ff);
-        let act = if gelu { self.gelu_glu(&gup) } else { self.swiglu(&gup) };
-        let aq = quant(self, &act, dn.fmt, false, 1);
-        (gemm(self, dn, &aq, h), pinv)
+        // (the gate/up GEMM with the GLU and the rounding: `ff` columns of 32 per workgroup)
+        let fused = ff.is_multiple_of(32);
+        let aq = if fused {
+            let (q, s) = gemm(self, gu, &xq, ff, if gelu { 2 } else { 1 });
+            (q, s.unwrap())
+        } else {
+            let (gup, _) = gemm(self, gu, &xq, 2 * ff, 0);
+            let act = if gelu { self.gelu_glu(&gup) } else { self.swiglu(&gup) };
+            quant(self, &act, dn.fmt, false, 1)
+        };
+        (gemm(self, dn, &aq, h, 0).0, pinv)
     }
 }

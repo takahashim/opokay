@@ -454,8 +454,8 @@ fn moe_matches_host() {
             assert_eq!(got.len(), want.len());
             let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
             let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-            // (from 24 pairs per expert, the expert GEMM rounds the activations to int8)
-            let tol = if t * used >= 24 * experts { 1.5e-2 } else { 3e-3 };
+            // (from 6 pairs per expert, the expert GEMM rounds the activations to int8)
+            let tol = if t >= 16 && t * used >= 6 * experts { 1.5e-2 } else { 3e-3 };
             assert!(err <= tol * scale.max(1.0), "{gu_type:?}/{down_type:?} t={t}: err {err} (scale {scale})");
         }
     }
@@ -515,7 +515,7 @@ fn gemma_moe_matches_host() {
         let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
         let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         eprintln!("t={t}: err {err} (scale {scale})");
-        let tol = if t * used >= 24 * experts { 1.5e-2 } else { 3e-3 };
+        let tol = if t >= 16 && t * used >= 6 * experts { 1.5e-2 } else { 3e-3 };
         assert!(err <= tol * scale, "t={t}: err {err} (scale {scale})");
     }
 }
