@@ -475,6 +475,14 @@ fn pk(v: vec4<i32>) -> u32 {{
     )
     .unwrap();
     // The products of block `kb`, its weights at `wl[128 u ..]`.
+    // The dense kernel of the K-quants keeps fewer registers alive: a group of 4 tokens' u32 is
+    // read just before its 16 products, a group's scales just before their use, and one
+    // register walks the lane's activations. The order of independent operations changes, no
+    // result. Measured (HISTORY 8.60, 512 rows): Q4_K 34816 x 5120 30.9 -> 30.4 ms (VGPR 128 ->
+    // 96), Q5_K and Q6_K 0 to 3% faster; Q4_0 and Q8_0 5 to 15% slower, so not for them.
+    let lean = !moe && matches!(f.format, Format::Q4K | Format::Q5K | Format::Q6);
+    // (the place of group `v`'s activations: lean, one register for the lane's groups)
+    let xb = |v: usize| if lean && v > 0 { format!("(xb0 + {v}u)") } else { format!("xb{v}") };
     let body = |u: usize| {
         let mut b = String::new();
         let w = &mut b;
@@ -489,14 +497,26 @@ fn pk(v: vec4<i32>) -> u32 {{
         }
         // Per block and group of 4 tokens: their units, sums of the first 16 values, of the
         // last 16, of all 32.
-        for v in 0..gv {
-            writeln!(w, "        let xb{v} = kb * tp4 + xg + {v}u;").unwrap();
-            writeln!(w, "        let xu{v} = {};", pick(format!("xs[xb{v} * 4u]"))).unwrap();
+        // (`h`: the sub-block whose sums are wanted; None: all of them)
+        let xs_of = |v: usize, h: Option<usize>| {
+            let mut t = format!("        let xu{v} = {};\n", pick(format!("xs[{} * 4u]", xb(v))));
             if f.has_min && ks == 1 {
-                writeln!(w, "        let xm0_{v} = {};", pick(format!("xs[xb{v} * 4u + 3u]"))).unwrap();
+                t += &format!("        let xm0_{v} = {};\n", pick(format!("xs[{} * 4u + 3u]", xb(v))));
             } else if f.has_min {
-                writeln!(w, "        let xm0_{v} = {};", pick(format!("xs[xb{v} * 4u + 1u]"))).unwrap();
-                writeln!(w, "        let xm1_{v} = {};", pick(format!("xs[xb{v} * 4u + 2u]"))).unwrap();
+                for hh in (0..2).filter(|&hh| h.is_none_or(|h| h == hh)) {
+                    t += &format!("        let xm{hh}_{v} = {};\n", pick(format!("xs[{} * 4u + {}u]", xb(v), hh + 1)));
+                }
+            }
+            t
+        };
+        for v in 0..gv {
+            if !lean {
+                writeln!(w, "        let xb{v} = kb * tp4 + xg + {v}u;").unwrap();
+            } else if v == 0 {
+                writeln!(w, "        let xb0 = xp;\n        xp += tp4;").unwrap();
+            }
+            if !lean {
+                w.push_str(&xs_of(v, None));
             }
         }
         let steps = 8 / ks; // u32 of K per scale sub-block
@@ -511,6 +531,21 @@ fn pk(v: vec4<i32>) -> u32 {{
             for k in h * steps..(h + 1) * steps {
                 writeln!(w, "        let w{k} = wl[{}u + sn];", u * 128 + k * 16).unwrap();
                 for pl in 0..planes {
+                    if lean {
+                        // (a group of 4 tokens at a time: its u32 read, then its 16 products)
+                        for v in 0..gv {
+                            let e = pick(format!("xq[({} * {planes}u + {pl}u) * 8u + {k}u]", xb(v)));
+                            writeln!(w, "        {{\n        let xv = {e};").unwrap();
+                            for i in 0..4 {
+                                for j in (0..tn).filter(|j| j / 4 == v) {
+                                    writeln!(w, "        a{h}{pl}_{i}_{j} += dot4I8Packed(w{k}[{i}], xv[{}]);", j % 4)
+                                        .unwrap();
+                                }
+                            }
+                            writeln!(w, "        }}").unwrap();
+                        }
+                        continue;
+                    }
                     for v in 0..gv {
                         let e = pick(format!("xq[(xb{v} * {planes}u + {pl}u) * 8u + {k}u]"));
                         writeln!(w, "        let x{k}_{pl}_{v} = {e};").unwrap();
@@ -528,23 +563,40 @@ fn pk(v: vec4<i32>) -> u32 {{
                     }
                 }
             }
-            for i in 0..4 {
-                writeln!(w, "        let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", u * wn + h * 64).unwrap();
-                for j in 0..tn {
-                    let sum = if planes == 2 {
-                        format!("f32(a{h}0_{i}_{j} * 128 + a{h}1_{i}_{j})")
-                    } else {
-                        format!("f32(a{h}0_{i}_{j})")
-                    };
-                    let (v, c) = (j / 4, j % 4);
-                    if f.has_min {
-                        writeln!(
-                            w,
-                            "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]) - ws{h}_{i}.y * xm{h}_{v}[{c}];"
-                        )
-                        .unwrap();
-                    } else {
-                        writeln!(w, "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]);").unwrap();
+            let update = |w: &mut String, i: usize, j: usize| {
+                let sum = if planes == 2 {
+                    format!("f32(a{h}0_{i}_{j} * 128 + a{h}1_{i}_{j})")
+                } else {
+                    format!("f32(a{h}0_{i}_{j})")
+                };
+                let (v, c) = (j / 4, j % 4);
+                if f.has_min {
+                    writeln!(
+                        w,
+                        "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]) - ws{h}_{i}.y * xm{h}_{v}[{c}];"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(w, "        r{i}_{j} += {sum} * (ws{h}_{i}.x * xu{v}[{c}]);").unwrap();
+                }
+            };
+            if lean {
+                for v in 0..gv {
+                    writeln!(w, "        {{\n{}", xs_of(v, Some(h))).unwrap();
+                    for i in 0..4 {
+                        writeln!(w, "        {{ let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", u * wn + h * 64).unwrap();
+                        for j in (0..tn).filter(|j| j / 4 == v) {
+                            update(w, i, j);
+                        }
+                        writeln!(w, "        }}").unwrap();
+                    }
+                    writeln!(w, "        }}").unwrap();
+                }
+            } else {
+                for i in 0..4 {
+                    writeln!(w, "        let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", u * wn + h * 64).unwrap();
+                    for j in 0..tn {
+                        update(w, i, j);
                     }
                 }
             }
@@ -552,6 +604,9 @@ fn pk(v: vec4<i32>) -> u32 {{
         writeln!(w, "        }}").unwrap();
         b
     };
+    if lean {
+        writeln!(w, "    var xp = xg;").unwrap();
+    }
     writeln!(w, "    for (var kq = 0u; kq < p.k / 32u; kq += {KC}u) {{\n{load}        workgroupBarrier();").unwrap();
     for u in 0..KC {
         writeln!(w, "        {{\n        let kb = kq + {u}u;\n{}        }}", body(u)).unwrap();
@@ -562,8 +617,10 @@ fn pk(v: vec4<i32>) -> u32 {{
         glu_epilogue(w, tn, nt, lanes, glu);
     } else {
         for j in 0..tn {
-            writeln!(w, "    if (t0 + st * {tn}u + {j}u < p.t) {{").unwrap();
-            writeln!(w, "        let o = (t0 + st * {tn}u + {j}u) * p.n + n0 + sn * 4u;").unwrap();
+            // (lean: the lane's tokens from `li` again, not a register kept through the loop)
+            let st = if lean { "(li / 16u)" } else { "st" };
+            writeln!(w, "    if (t0 + {st} * {tn}u + {j}u < p.t) {{").unwrap();
+            writeln!(w, "        let o = (t0 + {st} * {tn}u + {j}u) * p.n + n0 + sn * 4u;").unwrap();
             for i in 0..4 {
                 writeln!(w, "        if (n0 + sn * 4u + {i}u < p.n) {{ y[o + {i}u] = r{i}_{j}; }}").unwrap();
             }

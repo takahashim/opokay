@@ -589,6 +589,9 @@ fn gemm_int_timing() {
         (GgmlType::Q6K, 5120, 17408),
         (GgmlType::Q4K, 10240, 5120),
         (GgmlType::Q6K, 10240, 5120),
+        (GgmlType::Q4_0, 10240, 5120),
+        (GgmlType::Q8_0, 10240, 5120),
+        (GgmlType::Q5K, 10240, 5120),
     ] {
         let bytes = ggml_blocks(dtype, n, k, 9);
         let x = values(t * k, 31);

@@ -229,6 +229,10 @@ fn main() {
 /// What a part of the integer GEMM's inner loop costs (HISTORY 8.59): a kernel of its shape
 /// (256 lanes: 64 outputs x 128 tokens, a lane 4 outputs x 8 tokens, 8 u32 of K a block, 160
 /// blocks: 34816 x 5120 at 512 rows) built up from the dot products alone.
+///
+/// The buffers are not filled: the first variants read zeros, later ones what earlier ones left
+/// in the memory they get. The variants that stage weights from the buffer ran 8% faster on
+/// zeros (run alone) than after the others (HISTORY 8.60): compare within one run.
 struct Shape {
     /// The weights: registers (`r`), workgroup memory filled once (`l`), or staged every 4
     /// blocks from Q4_K-like rows by every lane, between two barriers (`s`; `c`: from values
@@ -242,11 +246,14 @@ struct Shape {
     scale: char,
     /// The activations' buffers as arrays of blocks (one bounds check a block, not a load).
     typed: bool,
+    /// The 32 results of a lane written as the kernel writes them (`y [512][34816]`, 71 MB),
+    /// not their sum.
+    out: bool,
 }
 
 fn gemm_shape(sh: &Shape) -> String {
     use std::fmt::Write;
-    let Shape { w, x, scale, typed } = *sh;
+    let Shape { w, x, scale, typed, out } = *sh;
     let lanes = 256;
     let (xqt, xst) = if typed {
         ("array<array<vec4<u32>, 8>>", "array<array<vec4<f32>, 4>>")
@@ -420,6 +427,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if w == 's' || w == 'B' || w == 'c' || w == 'S' {
         writeln!(o, "        workgroupBarrier();").unwrap();
     }
+    if out {
+        writeln!(o, "    }}").unwrap();
+        for j in 0..toks {
+            writeln!(o, "    {{ let ob = (wg.y * 128u + st * 8u + {j}u) * 34816u + wg.x * 64u + sn * 4u;").unwrap();
+            for i in 0..outs {
+                writeln!(o, "    y[ob + {i}u] = r{i}_{j} + f32(a{i}_{j});").unwrap();
+            }
+            writeln!(o, "    }}").unwrap();
+        }
+        writeln!(o, "}}").unwrap();
+        return s;
+    }
     writeln!(o, "    }}\n    var sum = 0.0;").unwrap();
     for i in 0..outs {
         for j in 0..toks {
@@ -435,7 +454,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 fn gemm_shape_costs() {
     let mut gpu = GpuBackend::new().unwrap();
     // (34816 x 5120 at 512 rows; the weights' rows of 20 Q4_K super-blocks: 100 MB)
-    let sizes = [544 * 4 * 256 * 4u64, 160 * 128 * 8 * 16, 160 * 128 * 4 * 16, 34816 * 720 * 4];
+    let sizes = [512 * 34816 * 4u64, 160 * 128 * 8 * 16, 160 * 128 * 4 * 16, 34816 * 720 * 4];
     let ro = [false, true, true, true];
     let ops = 2.0 * 34816.0 * 5120.0 * 512.0;
     let only = std::env::var("PROBE_ONLY").ok();
@@ -447,18 +466,19 @@ fn gemm_shape_costs() {
         let t = time(&mut gpu, &src, &ro, &sizes, (544, 4), 10);
         row(what, ops / t / 1e12, "TOPS", t);
     };
-    run("dots (operands in registers)", Shape { w: 'r', x: 'r', scale: '-', typed: false });
-    run("dots, scales in registers", Shape { w: 'r', x: 'r', scale: 'r', typed: false });
-    run("dots, weights from workgroup memory", Shape { w: 'l', x: 'r', scale: '-', typed: false });
-    run("dots, activations from 16 KB", Shape { w: 'r', x: 's', scale: '-', typed: false });
-    run("dots, activations from the tile", Shape { w: 'r', x: 'b', scale: '-', typed: false });
-    run("dots, both loads", Shape { w: 'l', x: 'b', scale: '-', typed: false });
-    run("dots, both loads, scales in registers", Shape { w: 'l', x: 'b', scale: 'r', typed: false });
-    run("dots, both loads, scales loaded", Shape { w: 'l', x: 'b', scale: 'l', typed: false });
-    run("all, weights staged", Shape { w: 's', x: 'b', scale: 'l', typed: false });
-    run("all, weights staged, blocks typed", Shape { w: 's', x: 'b', scale: 'l', typed: true });
-    run("no staging, blocks typed", Shape { w: 'l', x: 'b', scale: 'l', typed: true });
-    run("no staging, the step's two barriers", Shape { w: 'B', x: 'b', scale: 'l', typed: false });
-    run("staged from computed values (no reads)", Shape { w: 'c', x: 'b', scale: 'l', typed: false });
-    run("staged, the lane's places computed once", Shape { w: 'S', x: 'b', scale: 'l', typed: false });
+    run("dots (operands in registers)", Shape { w: 'r', x: 'r', scale: '-', typed: false, out: false });
+    run("dots, scales in registers", Shape { w: 'r', x: 'r', scale: 'r', typed: false, out: false });
+    run("dots, weights from workgroup memory", Shape { w: 'l', x: 'r', scale: '-', typed: false, out: false });
+    run("dots, activations from 16 KB", Shape { w: 'r', x: 's', scale: '-', typed: false, out: false });
+    run("dots, activations from the tile", Shape { w: 'r', x: 'b', scale: '-', typed: false, out: false });
+    run("dots, both loads", Shape { w: 'l', x: 'b', scale: '-', typed: false, out: false });
+    run("dots, both loads, scales in registers", Shape { w: 'l', x: 'b', scale: 'r', typed: false, out: false });
+    run("dots, both loads, scales loaded", Shape { w: 'l', x: 'b', scale: 'l', typed: false, out: false });
+    run("all, weights staged", Shape { w: 's', x: 'b', scale: 'l', typed: false, out: false });
+    run("all, weights staged, outputs written", Shape { w: 's', x: 'b', scale: 'l', typed: false, out: true });
+    run("all, weights staged, blocks typed", Shape { w: 's', x: 'b', scale: 'l', typed: true, out: false });
+    run("no staging, blocks typed", Shape { w: 'l', x: 'b', scale: 'l', typed: true, out: false });
+    run("no staging, the step's two barriers", Shape { w: 'B', x: 'b', scale: 'l', typed: false, out: false });
+    run("staged from computed values (no reads)", Shape { w: 'c', x: 'b', scale: 'l', typed: false, out: false });
+    run("staged, the lane's places computed once", Shape { w: 'S', x: 'b', scale: 'l', typed: false, out: false });
 }

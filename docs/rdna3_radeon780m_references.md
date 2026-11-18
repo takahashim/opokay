@@ -136,8 +136,9 @@ vulkaninfo | grep -i -E 'cooperativeMatrix|subgroupSize|driverName|deviceName'
 | VGPRファイル / SGPRファイル | 512 KiB / 32 KiB（RX 7900 XTXは768 KiB / 32 KiB） | ROCmの仕様表 |
 | waveあたりのレジスタ | VGPR 256本まで、SGPR 106本 | ISA 3章 |
 | SIMDあたりのwaveの枠 | 16 | Occupancy explained（RDNA 2以降） |
-| SIMDあたりのVGPR | 1,024（推定: RX 7900 XTXの1,536にVGPRファイルの比512 / 768を掛けた） | Occupancy explained、ROCmの仕様表 |
-| SIMDの数 | 24（推定: RX 7900 XTXが96 CUで192 SIMD、WGPあたり4 SIMD。780Mは6 WGP相当） | Occupancy explained |
+| SIMDあたりのVGPR | 1,024（wave64のwaveは2本分を使うので512本分。MesaのACOがNAVI31 / 32以外のGFX11にこの値を使う。RX 7900 XTXは1,536） | Mesa `src/amd/compiler/aco_ir.cpp`（25.2.8）、Occupancy explained |
+| SIMDの数 | 24（CUあたり2。RX 7900 XTXは96 CUで192 SIMD、WGPあたり4 SIMD） | Mesa `aco_ir.cpp`（`simd_per_cu` = 2）、Occupancy explained |
+| ドライバ（ACO）の割り当ての見積もり | wave64のVGPRは128本まで、割り当ては8本刻み。CUあたりのLDSは64 KiB。workgroupはCUに丸ごと載る数だけ: 4 waveのworkgroupはVGPR 81〜128本でCUに2つ、80本以下で3つ | Mesa `aco_ir.cpp`、`aco_live_var_analysis.cpp`（`max_suitable_waves`） |
 | wave64 | 1命令を2サイクルで実行。2命令の同時発行（VOPD）はwave32だけで、f32のFMAや加減乗などが対象（int8の内積は対象外） | Occupancy explained、ISA 7.6 |
 | バリア | SIMDの組あたり同時に16個まで追える。workgroupは1つのWGPにまとめて割り当てられる | Occupancy explained |
 | 理論上の演算数（1クロック、1 CUあたり） | FP16 512、BF16 512、IU8 512、IU4 1,024（表はRX 7900 XTXのもの。WMMAは内部でDOT命令を使う） | WMMAの解説、ISA |
