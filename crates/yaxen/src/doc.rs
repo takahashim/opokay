@@ -49,7 +49,10 @@ fn pdf(path: &Path, stem: &str) -> Result<Document> {
         .context("running pdftotext (poppler-utils) to read the PDF")?;
     ensure!(out.status.success(), "pdftotext failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     let text = String::from_utf8_lossy(&out.stdout);
-    let title = pdf_title(path).unwrap_or_else(|| stem.to_string());
+    let title = pdf_title(path)
+        .filter(|t| !garbled(t, &text))
+        .or_else(|| first_line(&text))
+        .unwrap_or_else(|| stem.to_string());
     let doc = Document { title, sections: pdf_pages(&text) };
     let chars: usize = doc.sections.iter().map(|s| s.text.chars().count()).sum();
     let pages = text.matches('\u{c}').count().max(1);
@@ -69,6 +72,21 @@ fn pdf_title(path: &Path) -> Option<String> {
     let info = String::from_utf8_lossy(&out.stdout);
     let t = info.lines().find_map(|l| l.strip_prefix("Title:"))?.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Whether a PDF's `Title` is a CJK title in a legacy encoding (EUC-JP, Shift_JIS) that
+/// `pdfinfo` read as PDFDocEncoding: Latin-1 letters (or U+FFFD) and no CJK, while the text
+/// has CJK.
+fn garbled(title: &str, text: &str) -> bool {
+    let cjk = |c: char| matches!(c, '\u{3000}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
+    let latin = title.chars().any(|c| ('\u{80}'..='\u{ff}').contains(&c) || c == '\u{fffd}');
+    latin && !title.chars().any(cjk) && text.chars().any(cjk)
+}
+
+/// The text's first line, as a title (a PDF's first page usually starts with it).
+fn first_line(text: &str) -> Option<String> {
+    let l = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    (l.chars().count() <= 80).then(|| l.to_string())
 }
 
 /// `pdftotext`'s output as sections of one page each (`p. N`), empty pages left out.
@@ -446,6 +464,10 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].text, "見出し\n一行目の途中で折り返した文。\n\nNext line of words in English.");
         assert_eq!(pages[1].title.as_deref(), Some("p. 3"));
+        assert!(garbled("Book \u{cb}\u{dc}\u{fffd}", "本文"));
+        assert!(!garbled("はじめる！Cucumber", "本文"));
+        assert!(!garbled("Caf\u{e9}", "plain text"));
+        assert_eq!(first_line("\n  題名 \n著者").as_deref(), Some("題名"));
     }
 
     #[test]

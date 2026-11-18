@@ -174,13 +174,17 @@ pub fn outputs(
     if let Some(d) = out_dir {
         std::fs::create_dir_all(d).map_err(|e| anyhow!("making {}: {e}", d.display()))?;
     }
+    // (named by the file's stem; by its whole name when another file has the same stem)
+    let stem = |f: &std::path::Path| f.file_stem().map_or_else(|| "out".into(), |s| s.to_string_lossy().into_owned());
+    let name = |f: &std::path::Path| f.file_name().map_or_else(|| "out".into(), |s| s.to_string_lossy().into_owned());
     let mut todo = Vec::new();
     for f in files {
         let dest = match (out, out_dir) {
             (Some(o), _) => Some(o.to_path_buf()),
             (None, Some(d)) => {
-                let stem = f.file_stem().map_or_else(|| "out".into(), |s| s.to_string_lossy().into_owned());
-                Some(d.join(format!("{stem}.{suffix}.md")))
+                let shared = files.iter().filter(|g| stem(g) == stem(f)).count() > 1;
+                let base = if shared { name(f) } else { stem(f) };
+                Some(d.join(format!("{base}.{suffix}.md")))
             }
             (None, None) => None,
         };
@@ -219,4 +223,19 @@ pub fn finish(mut results: Vec<Result<()>>) -> Result<()> {
     let failed = results.iter().filter(|r| r.is_err()).count();
     anyhow::ensure!(failed == 0, "{failed} of {} documents failed", results.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_sharing_a_stem_keep_their_extensions() {
+        let d = std::env::temp_dir().join(format!("yaxen-outputs-{}", std::process::id()));
+        let files: Vec<std::path::PathBuf> = ["a/b.epub", "c/b.pdf", "d.txt"].iter().map(Into::into).collect();
+        let todo = outputs(&files, None, Some(&d), "summary", false).unwrap();
+        let names: Vec<_> = todo.iter().map(|(_, o)| o.as_ref().unwrap().file_name().unwrap().to_owned()).collect();
+        assert_eq!(names, ["b.epub.summary.md", "b.pdf.summary.md", "d.summary.md"]);
+        let _ = std::fs::remove_dir(&d);
+    }
 }
