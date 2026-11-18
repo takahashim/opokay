@@ -387,7 +387,55 @@ fn pk(v: vec4<i32>) -> u32 {{
     assert!(lanes >= 64 * ks);
     let wn = 64 * ks;
     let mut load = String::new();
-    for u in 0..KC {
+    // With 256 lanes every lane stages: lane `li` the 4 rows of group `sg` and u32 pair `sc`
+    // of block `li / 64` of the step, then `ks` of the scales, past the end zeros. (One wave
+    // staging them all while the others waited at the barrier was slower: HISTORY 8.57.)
+    let all = lanes == 64 * KC;
+    if all {
+        write!(
+            load,
+            "        {{
+            let u = li / 64u;
+            let sc = li % 4u;
+            let sg = (li / 4u) % 16u;
+            var e0 = vec4<u32>(0u);
+            var e1 = vec4<u32>(0u);
+            if (kq + u < p.k / 32u) {{
+                let s0 = stage(ebase + orow(n0, sg * 4u), sc, kq + u);
+                let s1 = stage(ebase + orow(n0, sg * 4u + 1u), sc, kq + u);
+                let s2 = stage(ebase + orow(n0, sg * 4u + 2u), sc, kq + u);
+                let s3 = stage(ebase + orow(n0, sg * 4u + 3u), sc, kq + u);
+                e0 = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
+                e1 = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
+            }}
+            wl[u * 128u + (2u * sc) * 16u + sg] = e0;
+            wl[u * 128u + (2u * sc + 1u) * 16u + sg] = e1;
+        }}
+"
+        )
+        .unwrap();
+        for rep in 0..ks {
+            write!(
+                load,
+                "        {{
+            let q = li + {off}u;
+            let kb = kq + q / {wn}u;
+            var sm = vec2<f32>(0.0);
+            if (kb < p.k / 32u) {{
+                let wr = ebase + orow(n0, q % 64u);
+                let h = (q % {wn}u) / 64u;
+                sm = {scale};
+            }}
+            wsl[q] = sm;
+        }}
+",
+                off = rep * lanes,
+                scale = f.scale,
+            )
+            .unwrap();
+        }
+    }
+    for u in (0..KC).filter(|_| !all) {
         write!(
             load,
             "        if (kq + {u}u < p.k / 32u) {{
@@ -431,7 +479,14 @@ fn pk(v: vec4<i32>) -> u32 {{
         let mut b = String::new();
         let w = &mut b;
         // (lanes whose tokens are all past their expert's last pair skip the products)
-        writeln!(w, "        if (live && kb < p.k / 32u) {{").unwrap();
+        // (where every lane stages, blocks past the end have zero weights and scales, and the
+        // reads of the activations past theirs stay in bounds: no branch splits the step)
+        let checked = moe || !all;
+        if checked {
+            writeln!(w, "        if (live && kb < p.k / 32u) {{").unwrap();
+        } else {
+            writeln!(w, "        {{").unwrap();
+        }
         // Per block and group of 4 tokens: their units, sums of the first 16 values, of the
         // last 16, of all 32.
         for v in 0..gv {
@@ -502,6 +557,7 @@ fn pk(v: vec4<i32>) -> u32 {{
         writeln!(w, "        {{\n        let kb = kq + {u}u;\n{}        }}", body(u)).unwrap();
     }
     writeln!(w, "        workgroupBarrier();\n    }}").unwrap();
+
     if glu > 0 {
         glu_epilogue(w, tn, nt, lanes, glu);
     } else {

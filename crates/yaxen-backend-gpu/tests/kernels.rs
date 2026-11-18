@@ -221,7 +221,8 @@ fn ggml_matmul_kernels_match_host() {
     let mut gpu = GpuBackend::new().unwrap();
     // K a multiple of 256 (K-quant super-blocks); K = 4096 and 8192 pad the per-16 scale
     // rows, K = 8192 and 16384 the Q4_K header rows.
-    for (n, k) in [(256, 1536), (200, 1536), (128, 8192), (64, 4096), (64, 16384)] {
+    // (K = 1120: 35 blocks of 32, not whole steps of the integer GEMM's 4 blocks)
+    for (n, k) in [(256, 1536), (200, 1536), (128, 8192), (64, 4096), (64, 16384), (96, 1120)] {
         let types = [
             GgmlType::Q2K,
             GgmlType::Q3K,
@@ -236,6 +237,9 @@ fn ggml_matmul_kernels_match_host() {
             GgmlType::Q4_0,
         ];
         for dtype in types {
+            if k % dtype.block().0 != 0 {
+                continue;
+            }
             let bytes = ggml_blocks(dtype, n, k, 3);
             let wd = yaxen_model::ggml::dequantize(dtype, &bytes, n * k);
             for t in [1, 2, 3, 5, 8, 16, 20, 40, 70, 150] {
@@ -569,5 +573,26 @@ fn gemma_moe_timing() {
             20,
         )[0];
         eprintln!("{hot} hot experts, spread {spread}: {:.2} ms per layer", s * 1e3);
+    }
+}
+
+/// The prefill GEMM's speed on 27B's matrices (512 rows, Q4_K and Q6_K): TOPS per shape.
+#[test]
+#[ignore]
+fn gemm_int_timing() {
+    let mut gpu = GpuBackend::new().unwrap();
+    gpu.set_gemm(GemmKind::Int8);
+    let t = 512;
+    for (dtype, n, k) in [
+        (GgmlType::Q4K, 34816, 5120),
+        (GgmlType::Q4K, 5120, 17408),
+        (GgmlType::Q6K, 5120, 17408),
+        (GgmlType::Q4K, 10240, 5120),
+        (GgmlType::Q6K, 10240, 5120),
+    ] {
+        let bytes = ggml_blocks(dtype, n, k, 9);
+        let x = values(t * k, 31);
+        let s = gpu.debug_matmul_ggml_timing(&x, t, dtype, &bytes, n, k, 40);
+        eprintln!("{dtype:?} {n}x{k}, {t} rows: {:.2} ms, {:.2} TOPS", s * 1e3, 2.0 * (n * k * t) as f64 / s / 1e12);
     }
 }

@@ -135,6 +135,35 @@ impl GpuBackend {
         g.to_host(&y)
     }
 
+    /// Test hook: the seconds of `x [t, k] · W^T` for `W` in GGUF blocks of `dtype` (after one
+    /// to warm up, the mean of `reps`, the input quantized in each).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn debug_matmul_ggml_timing(
+        &mut self,
+        x: &[f32],
+        t: usize,
+        dtype: GgmlType,
+        bytes: &[u8],
+        n: usize,
+        k: usize,
+        reps: usize,
+    ) -> f64 {
+        let gemv = self.gemv;
+        let mut g = self.g();
+        let w = Weight::Matrix(g.load_ggml(dtype, bytes, n, k).expect("a type with a GPU layout"));
+        let xt = g.tensor_of(t, x);
+        let y = g.matmul(&xt, &w, gemv);
+        g.to_host(&y);
+        let t0 = std::time::Instant::now();
+        let mut y = y;
+        for _ in 0..reps {
+            y = g.matmul(&xt, &w, gemv);
+        }
+        g.to_host(&y);
+        t0.elapsed().as_secs_f64() / reps as f64
+    }
+
     /// Test hook: a mixture-of-experts layer (`ops::moe`) on `x [t, h]` with an f32 router
     /// `[experts + 1, h]` and expert matrices in GGUF blocks of `dtype`: `gate_up`
     /// `[experts * 2 ff, h]`, `down` `[experts * h, ff]`.
