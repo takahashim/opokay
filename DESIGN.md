@@ -114,6 +114,10 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、`KHR_coopmat` あ�
   1 パスで検証し、受理したものと 1 つ多くを返す。検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`、最大
   `MAX_CHECKPOINTS` = 7 行)、外れたら受理した行の後の状態をスロットに写し (`Model::rollback`)、KV は `truncate` する。本体を
   流し直すことはない。次のラウンドの MTP は、検証で得た本物の隠れ状態から始める (`Pending`)。
+- 複数の系列をまとめたラウンド (`Model::spec_rounds`、最大 `SPEC_SEQS` = 3 系列、`Model::spec_seqs`): 各系列の下書きは MTP を
+  全系列の 1 パスで回し (`mtp_batch`)、検証も全系列の 1 パス (`verify_batch`)。チェックポイントは系列 (パスの run) ごとに 7 行
+  (`[run][row]`、GPU では `QwRows` のメタデータの `.z` が run の番号、CONV と RECURRENCE のカーネルは `stride` で引く)、
+  巻き戻しも系列ごと (`rollback_run`)。`Model::spec_round` は 1 系列の場合。
 - MTP の下書きの logits は出力行列の粗い写し (Q2_K、3.4) で出す。
 - 下書きは要求のサンプラーで MTP の分布から引く (`Sampler::draft`、分布 `q` を添えた `Draft`。`--argmax-drafts` で最も確からしい
   トークン)。受理は `Sampler::sample_draft`: 本体の分布 `p` で `min(1, p/q)` の確率で残し、外れたら `max(0, p − q)` から引く
@@ -142,7 +146,9 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、`KHR_coopmat` あ�
 - 要求 (`Request`: プロンプトのトークン、サンプラー、`max_new`、停止トークン) を受け付け、イベント (`Token`、`Done`、`Error`) を
   sink に送る。sink が `false` を返すと打ち切る。
 - 1 ステップ: 待ちの要求を 1 つ始め (`resume`)、そのプロンプトを 512 トークン流し、生成中の全系列を 1 パスで 1 トークン進める。
-  生成中が 1 系列だけで待ちもプリフィルも無く、MTP があれば投機のラウンドにする (MTP があればプリフィルでも MTP を流す)。
+  MTP があり、生成中の系列がどれも MTP の入力 (`Pending`) を持っていて `Model::spec_seqs` 以下なら、全系列で 1 つの投機の
+  ラウンドにする (MTP があればプリフィルでも MTP を流す)。一度投機なしで進んだ系列 (系列が多すぎたとき) は、その後も投機しない。
+  ラウンドの系列数ごとの回数は `Engine::rounds_of`。
 - プロンプトの終わりと、停止トークンで終わった答えの終わりでスナップショットを取る (ラウンドの途中で停止したときは、状態が
   答えより先まで進んでいるので取らない)。
 
@@ -234,7 +240,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 ### 4.4 メモリ (27B、見積もり)
 
 重み 15.8 GB、KV 64 KB/トークン (f16、32k で 2 GiB、MTP で 1 層分増える)、DeltaNet のスロット 約 150 MB × (slots + snapshots)、
-検証のチェックポイント 約 1 GB (7 行)、活性 1 GB 未満。GTT の上限 (約 31 GiB) に収まる。
+検証のチェックポイント 約 1 GB × 投機の系列数 (1 系列 7 行)、活性 1 GB 未満。GTT の上限 (約 31 GiB) に収まる。
 
 ## 5. 精度と再現性
 
@@ -258,6 +264,7 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 - `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]` (`review.rs`、HISTORY 8.35): 同じ読み込みで、自分のプロンプト (既定は
   技術記事の編集者向けの下読み、`review_prompt.md`) をシステムプロンプトに、文書をユーザーのメッセージにして出力させる。
   `--part-tokens` (16000) を超える文書は部分ごとに「指示の各項目に使える材料のメモ」を取り、メモ全体から出力を作る。
+  `--chars` (4000): 出力をおよそ何字にするかをプロンプトで頼む (部分のメモはその半分、0 で頼まない)。
   `--max-tokens` (6000)、`--think`、`--dry-run`。
 - `summarize` と `review` の `--log FILE.jsonl` (`runlog.rs`、HISTORY 8.51): 応答 1 回ごとに 1 行の JSON を追記する。呼び出しの種類
   (`part`、`group`、`whole`) と部分の名前、入力と出力のトークン数、出力の文字数、最初のトークンまでの秒数 (プロンプトの読み込みと
