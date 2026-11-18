@@ -22,7 +22,13 @@ pub struct Outcome {
     pub total_s: f64,
 }
 
-type Asks = (Vec<Request>, Sender<Result<Vec<Outcome>, String>>);
+/// What the engine tells a call: a request done (by its index), or the call failed.
+enum Msg {
+    Done(usize, Outcome),
+    Failed(String),
+}
+
+type Asks = (Vec<Request>, Sender<Msg>);
 
 /// A document's handle on the engine: requests go to the engine's thread, which answers when
 /// all of a call's are done.
@@ -34,18 +40,30 @@ pub struct EngineClient {
 }
 
 impl EngineClient {
-    /// Submits `reqs` together and waits for all of them.
-    pub fn call(&self, reqs: Vec<Request>) -> Result<Vec<Outcome>> {
+    /// Submits `reqs` together and waits for all of them, calling `on_done` with each
+    /// request's index and outcome as it ends.
+    pub fn call(&self, reqs: Vec<Request>, on_done: &mut dyn FnMut(usize, &Outcome)) -> Result<Vec<Outcome>> {
+        let n = reqs.len();
         let (tx, rx) = channel();
         self.tx.send((reqs, tx)).map_err(|_| anyhow!("the engine has stopped"))?;
-        rx.recv().map_err(|_| anyhow!("the engine has stopped"))?.map_err(|e| anyhow!("{e}"))
+        let mut out: Vec<Option<Outcome>> = (0..n).map(|_| None).collect();
+        for _ in 0..n {
+            match rx.recv().map_err(|_| anyhow!("the engine has stopped"))? {
+                Msg::Done(i, o) => {
+                    on_done(i, &o);
+                    out[i] = Some(o);
+                }
+                Msg::Failed(e) => return Err(anyhow!("{e}")),
+            }
+        }
+        Ok(out.into_iter().map(|o| o.expect("every request ended")).collect())
     }
 }
 
 /// A call in flight: its replies so far and where the answer goes.
 struct Call {
-    reply: Sender<Result<Vec<Outcome>, String>>,
-    out: Vec<Outcome>,
+    reply: Sender<Msg>,
+    out: Vec<Option<Outcome>>,
     left: usize,
     start: Instant,
     error: Option<String>,
@@ -92,32 +110,37 @@ fn drive<B: QwenOps>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
     let mut calls: HashMap<usize, Call> = HashMap::new();
     let mut next = 0usize;
     let mut open = true;
+    // (while a reply is long in coming, a line every minute says how far the engine is)
+    let mut last_news = Instant::now();
     loop {
         // The events of the last step (a call is answered when all its requests are done).
         for (id, i, ev) in erx.try_iter() {
             let Some(c) = calls.get_mut(&id) else { continue };
             let t = c.start.elapsed().as_secs_f64();
+            let Some(o) = c.out[i].as_mut() else { continue };
             match ev {
                 Event::Token(tok) => {
-                    c.out[i].first_s.get_or_insert(t);
-                    c.out[i].tokens.push(tok);
+                    o.first_s.get_or_insert(t);
+                    o.tokens.push(tok);
                 }
                 Event::Done { .. } => {
-                    c.out[i].total_s = t;
+                    o.total_s = t;
                     c.left -= 1;
+                    if c.error.is_none() {
+                        let _ = c.reply.send(Msg::Done(i, c.out[i].take().unwrap()));
+                    }
+                    last_news = Instant::now();
                 }
                 Event::Error(e) => {
-                    c.out[i].total_s = t;
-                    c.error.get_or_insert(e);
                     c.left -= 1;
+                    if c.error.is_none() {
+                        let _ = c.reply.send(Msg::Failed(e.clone()));
+                    }
+                    c.error.get_or_insert(e);
                 }
             }
             if c.left == 0 {
-                let c = calls.remove(&id).unwrap();
-                let _ = c.reply.send(match c.error {
-                    Some(e) => Err(e),
-                    None => Ok(c.out),
-                });
+                calls.remove(&id);
             }
         }
         // New calls: waiting for one only when nothing is in flight.
@@ -140,10 +163,11 @@ fn drive<B: QwenOps>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
             next += 1;
             let k = reqs.len();
             if k == 0 {
-                let _ = reply.send(Ok(Vec::new()));
+                // (a call of nothing: answered as it waits for no reply)
+                drop(reply);
                 continue;
             }
-            let out = (0..k).map(|_| Outcome { tokens: Vec::new(), first_s: None, total_s: 0.0 }).collect();
+            let out = (0..k).map(|_| Some(Outcome { tokens: Vec::new(), first_s: None, total_s: 0.0 })).collect();
             calls.insert(id, Call { reply, out, left: k, start: Instant::now(), error: None });
             for (i, req) in reqs.into_iter().enumerate() {
                 let etx = etx.clone();
@@ -152,6 +176,16 @@ fn drive<B: QwenOps>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
         }
         if !open && !engine.busy() && calls.is_empty() {
             return Ok(());
+        }
+        if last_news.elapsed().as_secs() >= 60 && !calls.is_empty() {
+            last_news = Instant::now();
+            let outs = || calls.values().flat_map(|c| c.out.iter().flatten());
+            let writing = outs().filter(|o| o.first_s.is_some()).count();
+            let tokens: usize = outs().map(|o| o.tokens.len()).sum();
+            let waiting = outs().count() - writing;
+            eprintln!(
+                "[working: {writing} replies being written ({tokens} tokens so far), {waiting} prompts waiting or being read]"
+            );
         }
         if engine.busy() {
             // (a failure of the model ends every call: their senders drop with `calls`)

@@ -19,7 +19,7 @@ use crate::batch::EngineClient;
 use crate::doc::{self, Document};
 use crate::load::{OnModel, with_model};
 use crate::runlog::RunLog;
-use crate::summarize::{Ask, Gen, GenOpts, Part, fit_parallel, split};
+use crate::summarize::{Ask, Gen, GenOpts, Part, fit_parallel, note_as, split};
 
 /// The default prompt: a first reading of a technical article for its editor.
 const DEFAULT_PROMPT: &str = include_str!("review_prompt.md");
@@ -193,19 +193,24 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
                 label: p.label.clone(),
             })
             .collect();
-        let mut notes = Vec::new();
-        for (i, (s, secs)) in g.ask_each(&asks)?.into_iter().enumerate() {
+        let name = g.name.clone();
+        let replies = g.ask_each(&asks, &mut |i, s, secs| {
             let p = &parts[i];
-            g.note(&format!(
-                "[{}/{}] {}: {} tokens -> {} characters of notes ({secs:.1} s)",
+            let n = s.chars().count();
+            let msg = format!(
+                "[{}/{}] {}: {} tokens -> {n} characters of notes ({secs:.1} s)",
                 i + 1,
                 parts.len(),
                 p.label,
-                p.tokens,
-                s.chars().count()
-            ));
-            notes.push(format!("### 部分 {}（{}）のメモ\n{s}", i + 1, p.label));
-        }
+                p.tokens
+            );
+            note_as(name.as_deref(), &msg);
+        })?;
+        let notes: Vec<String> = replies
+            .into_iter()
+            .enumerate()
+            .map(|(i, (s, _))| format!("### 部分 {}（{}）のメモ\n{s}", i + 1, parts[i].label))
+            .collect();
         let user = format!(
             "対象の文書「{title}」は長いため、部分ごとに読んでメモを取りました。以下がそのメモです。これをもとに、文書全体について\
              指示に従って出力してください。\n\n---\n{}",

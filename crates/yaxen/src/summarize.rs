@@ -314,28 +314,24 @@ pub(crate) struct Gen<'a> {
 impl Gen<'_> {
     /// A note on stderr (with the document's name when many are read at once).
     pub fn note(&self, msg: &str) {
-        match &self.name {
-            Some(n) => eprintln!("[{n}] {msg}"),
-            None => eprintln!("{msg}"),
-        }
+        note_as(self.name.as_deref(), msg);
     }
 
     /// The reply to `user` (after the system prompt), its thinking left out, and the seconds
     /// it took. `kind` and `label` name the call in the log.
     pub fn ask(&mut self, user: &str, max_new: usize, (kind, label): (&str, &str)) -> Result<(String, f64)> {
-        let mut r = self.ask_many(&[Ask {
-            user: user.to_string(),
-            max_new,
-            kind: kind.to_string(),
-            label: label.to_string(),
-        }])?;
+        let mut r = self.ask_many(
+            &[Ask { user: user.to_string(), max_new, kind: kind.to_string(), label: label.to_string() }],
+            &mut |_, _, _| {},
+        )?;
         Ok(r.remove(0))
     }
 
     /// The replies to `asks`, submitted together: the engine reads their prompts one at a
     /// time and generates those it has read side by side (up to its slots), each row's
-    /// results as alone. With the seconds each took from the submission.
-    pub fn ask_many(&mut self, asks: &[Ask]) -> Result<Vec<(String, f64)>> {
+    /// results as alone. With the seconds each took from the submission; `on_done` is told
+    /// of each reply (its index, text and seconds) as it ends.
+    pub fn ask_many(&mut self, asks: &[Ask], on_done: &mut dyn FnMut(usize, &str, f64)) -> Result<Vec<(String, f64)>> {
         let tok = self.tok;
         let format = self.client.format;
         let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
@@ -353,7 +349,10 @@ impl Gen<'_> {
             reqs.push(Request { prompt, sampler: sampler.clone(), max_new: a.max_new, stop: stop.clone() });
         }
         let prompt_tokens: Vec<usize> = reqs.iter().map(|r| r.prompt.len()).collect();
-        let outcomes = self.client.call(reqs)?;
+        let outcomes = self.client.call(reqs, &mut |i, o| {
+            let text = tok.decode(&o.tokens, true);
+            on_done(i, format.split_reasoning(&text).1.as_str(), o.total_s);
+        })?;
         let n = asks.len();
         let mut replies = Vec::with_capacity(n);
         for (i, (a, o)) in asks.iter().zip(outcomes).enumerate() {
@@ -378,11 +377,24 @@ impl Gen<'_> {
 
     /// The replies to `asks`: one at a time (each timed alone), or with `parallel` > 1 all
     /// submitted together ([`Gen::ask_many`]: the engine generates up to its slots side by side).
-    pub fn ask_each(&mut self, asks: &[Ask]) -> Result<Vec<(String, f64)>> {
+    /// `on_done` is told of each reply as it ends.
+    pub fn ask_each(&mut self, asks: &[Ask], on_done: &mut dyn FnMut(usize, &str, f64)) -> Result<Vec<(String, f64)>> {
         if self.parallel > 1 {
-            return self.ask_many(asks);
+            return self.ask_many(asks, on_done);
         }
-        asks.iter().map(|a| Ok(self.ask_many(std::slice::from_ref(a))?.remove(0))).collect()
+        let mut out = Vec::new();
+        for (i, a) in asks.iter().enumerate() {
+            out.push(self.ask_many(std::slice::from_ref(a), &mut |_, s, t| on_done(i, s, t))?.remove(0));
+        }
+        Ok(out)
+    }
+}
+
+/// A note on stderr, after the document's `name` if any.
+pub(crate) fn note_as(name: Option<&str>, msg: &str) {
+    match name {
+        Some(n) => eprintln!("[{n}] {msg}"),
+        None => eprintln!("{msg}"),
     }
 }
 
@@ -442,17 +454,17 @@ fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, par
             label: p.label.clone(),
         })
         .collect();
+    let name = g.name.clone();
     let mut sums: Vec<(String, String)> = Vec::new();
-    for (i, (s, secs)) in g.ask_each(&asks)?.into_iter().enumerate() {
+    let replies = g.ask_each(&asks, &mut |i, s, secs| {
         let p = &parts[i];
-        g.note(&format!(
-            "[{}/{}] {}: {} tokens -> {} characters ({secs:.1} s)",
-            i + 1,
-            parts.len(),
-            p.label,
-            p.tokens,
-            s.chars().count()
-        ));
+        let n = s.chars().count();
+        note_as(
+            name.as_deref(),
+            &format!("[{}/{}] {}: {} tokens -> {n} characters ({secs:.1} s)", i + 1, parts.len(), p.label, p.tokens),
+        );
+    })?;
+    for (p, (s, _)) in parts.iter().zip(replies) {
         sums.push((p.label.clone(), s));
     }
     // The whole from the parts' summaries; in rounds while they are too long for one prompt.
@@ -500,11 +512,14 @@ fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, par
                 label: grp.label.clone(),
             })
             .collect();
-        let mut next = Vec::new();
-        for (grp, (s, secs)) in groups.iter().zip(g.ask_each(&asks)?) {
-            g.note(&format!("[{}: {} characters in {secs:.1} s]", grp.label, s.chars().count()));
-            next.push((grp.label.clone(), s));
-        }
+        let name = g.name.clone();
+        let replies = g.ask_each(&asks, &mut |i, s, secs| {
+            note_as(
+                name.as_deref(),
+                &format!("[{}: {} characters in {secs:.1} s]", groups[i].label, s.chars().count()),
+            );
+        })?;
+        let next: Vec<_> = groups.iter().zip(replies).map(|(grp, (s, _))| (grp.label.clone(), s)).collect();
         ensure!(next.len() < level.len(), "the summaries do not get shorter");
         level = next;
     }
