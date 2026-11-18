@@ -36,6 +36,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
   デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 582 / 519 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.47。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
+- 手元の書籍 6 ファイルでの試行 (HISTORY 8.55): 1 冊あたり summarize は 35B / Gemma で約 2.5 分、review は Gemma 5.5 分、35B 11 分、27B (`--mtp`) 24 分。
 - 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
@@ -47,7 +48,7 @@ cargo build --release -p yaxen && ./target/release/yaxen serve MODEL.gguf   # Op
 ./target/release/yaxen review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)
 ./target/release/yaxen summarize MODEL.gguf A.epub B.pdf ... --out-dir OUT --parallel 3 --skip-existing   # 多くの文書を並べて
 # (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分と文書を N 個並べて生成、
-#  --mtp 27B.gguf: 27B の MTP の投機 (生成中が 1 系列のときだけ))
+#  --mtp 27B.gguf: 27B の MTP の投機 (lmstudio の 27B の GGUF に MTP 層が入っているので同じファイルを渡す。生成中が 1 系列のときだけ効く)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer
