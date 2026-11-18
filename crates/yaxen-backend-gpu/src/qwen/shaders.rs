@@ -714,9 +714,9 @@ pub fn attention(g: usize, hd: usize, f16: bool) -> String {
 }
 
 /// Workgroup memory of [`attn_coop`]: the scores (f32) of the tile's 32 rows and 32 keys, one
-/// plane per subgroup (up to 4; also the output tiles at the end), their probabilities (f16),
-/// and per row its sum and position.
-pub const ATTN_COOP_BYTES: u32 = 4 * 32 * 32 * 4 + 32 * 32 * 2 + 2 * 32 * 4 + 4;
+/// plane per subgroup (up to 4; also the output tiles at the end and when they are scaled),
+/// their probabilities (f16), per row its sum, position and scale, and the flags.
+pub const ATTN_COOP_BYTES: u32 = 4 * 32 * 32 * 4 + 32 * 32 * 2 + 3 * 32 * 4 + 3 * 4;
 
 /// The prefill attention of [`ATTN_TILE`] (a tile of up to 32 rows of one sequence, one query
 /// head, f16 KV of head size 256) on 16x16x16 cooperative matrices (f16 operands, f32
@@ -726,10 +726,12 @@ pub const ATTN_COOP_BYTES: u32 = 4 * 32 * 32 * 4 + 32 * 32 * 2 + 2 * 32 * 4 + 4;
 ///   matrices; K and V are loaded as matrices straight from the arena (16 keys of a block are
 ///   16 consecutive slots of one page: blocks start at multiples of 32, a page holds 128).
 ///   S and P go through workgroup memory.
-/// - The accumulators of `O` stay in the subgroups' registers, which cannot be rescaled row by
-///   row as an online softmax would: a first pass over the keys finds each row's maximum score
-///   (`S` alone), and the second takes `P = exp(S - max)` against it, so nothing is rescaled
-///   (`S` is computed twice).
+/// - One pass over the keys with the rows' running maxima. The accumulators of `O` stay in the
+///   subgroups' registers, which cannot be rescaled row by row: where a row's maximum grows by
+///   more than e^8 in a block, all of the tile's go through workgroup memory and are scaled
+///   there (in practice in the first blocks); otherwise `P = exp(S - max)` is taken against the
+///   old maximum (at most e^8, within f16). (A first pass finding the maxima, `S` computed
+///   twice, took a third of the time: HISTORY 8.47.)
 /// - The loads of the operands, not the products, bound it (a wave64 operand is 32 bytes a
 ///   lane): each matrix loaded serves two products. The 4 tiles of `S` (2 strips of 16 rows
 ///   x 2 halves of the keys) are computed by every subgroup over its share of the dimensions
@@ -765,6 +767,9 @@ var<workgroup> pb: array<f16, 1024>;  // [32 rows][32 keys]
 var<workgroup> lrow: array<f32, 32>;
 var<workgroup> rpos: array<u32, 32>;
 var<workgroup> nsub_s: u32;
+var<workgroup> rcorr: array<f32, 32>;
+var<workgroup> rflag: atomic<u32>;
+var<workgroup> rflag_u: u32;
 
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32,
@@ -856,22 +861,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             var sv = 0.0;
             for (var pl = 0u; pl < nsub; pl++) {{ sv += sb[pl * 1024u + row * 32u + k]; }}
             sv *= p.scale;"#;
-    // Pass 1: the rows' maxima.
-    s.push_str("    for (var c0 = start; c0 < len; c0 += 32u) {");
-    s.push_str(&scores);
-    s.push_str(&format!(
-        r#"
-        for (var e = 0u; e < 8u; e++) {{
-            {score}
-            if (ok) {{ m = max(m, sv); }}
-        }}
-        m = max(m, subgroupShuffleXor(m, 1u));
-        m = max(m, subgroupShuffleXor(m, 2u));
-        workgroupBarrier();
-    }}
-"#
-    ));
-    // Pass 2: P against the maxima, O += P V.
+    // One pass over the keys: per block the rows' maxima; where a row's grows by more than
+    // `TAU` the running maximum moves and the rows' sums and outputs are scaled (the outputs
+    // through workgroup memory, all of them, when any row of the tile moves: about only in
+    // the first blocks); otherwise P is taken against the old maximum (at most e^TAU, in
+    // f16's range).
     for i in 0..most {
         s.push_str(&format!("    var o0_{i} = coop_mat16x16<f32, C>();\n    var o1_{i} = coop_mat16x16<f32, C>();\n"));
     }
@@ -879,6 +873,21 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     s.push_str(&scores);
     s.push_str(&format!(
         r#"
+        var bm = -3.0e38;
+        for (var e = 0u; e < 8u; e++) {{
+            {score}
+            if (ok) {{ bm = max(bm, sv); }}
+        }}
+        bm = max(bm, subgroupShuffleXor(bm, 1u));
+        bm = max(bm, subgroupShuffleXor(bm, 2u));
+        var corr = 1.0;
+        if (bm > m + {TAU}) {{
+            corr = exp(m - bm);
+            if (part == 0u && m > -1.0e38) {{ atomicStore(&rflag, 1u); }}
+            m = bm;
+            l *= corr;
+        }}
+        if (part == 0u) {{ rcorr[row] = corr; }}
         for (var e = 0u; e < 8u; e++) {{
             {score}
             var pv = 0.0;
@@ -887,8 +896,35 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             pb[row * 32u + k] = f16(pv);
         }}
         workgroupBarrier();
-"#
+        if (li == 0u) {{ rflag_u = atomicExchange(&rflag, 0u); }}
+        let resc = workgroupUniformLoad(&rflag_u);
+"#,
+        TAU = "8.0"
     ));
+    s.push_str("        if (resc != 0u) {\n");
+    for i in 0..most {
+        for st in 0..2 {
+            s.push_str(&format!(
+                r#"            if ({i}u < {chunks}u / nsub) {{
+                coopStoreT(o{st}_{i}, &sb[sg * 256u], 16u);
+            }}
+            workgroupBarrier();
+            if ({i}u < {chunks}u / nsub) {{
+                for (var c = 0u; c < 8u; c++) {{
+                    let e = sl + c * ssz;
+                    if (e < 256u) {{ sb[sg * 256u + e] *= rcorr[{st}u * 16u + e / 16u]; }}
+                }}
+            }}
+            workgroupBarrier();
+            if ({i}u < {chunks}u / nsub) {{
+                o{st}_{i} = coopLoadT<coop_mat16x16<f32, C>>(&sb[sg * 256u], 16u);
+            }}
+            workgroupBarrier();
+"#
+            ));
+        }
+    }
+    s.push_str("        }\n");
     // O: the subgroup's chunks of 16 dimensions `dc = sg + nsub i`, for both strips (tiles
     // `o{strip}_{i}`), each matrix of V serving both; P's 4 matrices loaded once a block.
     s.push_str(
