@@ -225,3 +225,240 @@ fn main() {
         eprintln!("B rows past A's columns = {fill}: max difference {diff:e}");
     }
 }
+
+/// What a part of the integer GEMM's inner loop costs (HISTORY 8.59): a kernel of its shape
+/// (256 lanes: 64 outputs x 128 tokens, a lane 4 outputs x 8 tokens, 8 u32 of K a block, 160
+/// blocks: 34816 x 5120 at 512 rows) built up from the dot products alone.
+struct Shape {
+    /// The weights: registers (`r`), workgroup memory filled once (`l`), or staged every 4
+    /// blocks from Q4_K-like rows by every lane, between two barriers (`s`; `c`: from values
+    /// computed, not read; `S`: with the lane's places computed once before the loop), or
+    /// filled once with the two barriers of a step kept (`B`).
+    w: char,
+    /// The activations: registers (`r`), 16 KB every workgroup reads (`s`), or the kernel's
+    /// planes (`b`: a tile of 128 tokens x 5120, read once by each workgroup).
+    x: char,
+    /// The scales: none (`-`), registers (`r`), or loaded as the kernel does (`l`).
+    scale: char,
+    /// The activations' buffers as arrays of blocks (one bounds check a block, not a load).
+    typed: bool,
+}
+
+fn gemm_shape(sh: &Shape) -> String {
+    use std::fmt::Write;
+    let Shape { w, x, scale, typed } = *sh;
+    let lanes = 256;
+    let (xqt, xst) = if typed {
+        ("array<array<vec4<u32>, 8>>", "array<array<vec4<f32>, 4>>")
+    } else {
+        ("array<vec4<u32>>", "array<vec4<f32>>")
+    };
+    // (what one lane stages of the step at `kf` into buffer `b`: block `q / 64`'s u32 pair `q % 4` of 4 rows)
+    let stage_q = "let u = q / 64u;
+            let sc = q % 4u;
+            let sg = (q / 4u) % 16u;
+            let row = wg.x * 64u + sg * 4u;
+            let s0 = stage(row, sc, kf + u);
+            let s1 = stage(row + 1u, sc, kf + u);
+            let s2 = stage(row + 2u, sc, kf + u);
+            let s3 = stage(row + 3u, sc, kf + u);
+            wl[b * 512u + u * 128u + (2u * sc) * 16u + sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
+            wl[b * 512u + u * 128u + (2u * sc + 1u) * 16u + sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
+            let h = wq[(wg.x * 64u + q % 64u) * 720u + ((kf + u) / 8u) * 36u + 1u + ((kf + u) % 8u) / 4u];
+            wsl[b * 256u + q] = vec2<f32>(f32(h & 63u), f32((h >> 6u) & 63u));";
+    let (outs, toks) = (4, 8);
+    let mut s = String::new();
+    let o = &mut s;
+    let gv = toks / 4;
+    write!(
+        o,
+        "@group(0) @binding(0) var<storage, read_write> y: array<f32>;
+@group(0) @binding(1) var<storage, read> xq: {xqt};
+@group(0) @binding(2) var<storage, read> xs: {xst};
+@group(0) @binding(3) var<storage, read> wq: array<u32>;
+var<workgroup> wl: array<vec4<u32>, 1024>;
+var<workgroup> wsl: array<vec2<f32>, 512>;
+fn stage(row: u32, c: u32, kb: u32) -> vec2<u32> {{
+    let v = {rawv};
+    let e0 = (((v & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+    let e1 = ((((v >> 4u) & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+    return vec2<u32>(e0, e1);
+}}
+@compute @workgroup_size({lanes})
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+    let sn = li % 16u;
+    let st = li / 16u;
+    for (var i = li; i < 512u; i += {lanes}u) {{ wl[i] = vec4<u32>(i, i + 1u, i + 2u, i + 3u); }}
+    for (var i = li; i < 256u; i += {lanes}u) {{ wsl[i] = vec2<f32>(f32(i), 1.0); }}
+    workgroupBarrier();
+    var wr = vec4<u32>(li + 7u, li + 9u, li + 11u, li + 13u);
+",
+        rawv = if w == 'c' {
+            "(row * 720u + (kb / 8u) * 36u + 4u + (kb % 8u) * 4u + c) * 2654435761u"
+        } else {
+            "wq[row * 720u + (kb / 8u) * 36u + 4u + (kb % 8u) * 4u + c]"
+        },
+    )
+    .unwrap();
+    for i in 0..outs {
+        for j in 0..toks {
+            writeln!(o, "    var r{i}_{j} = 0.0;\n    var a{i}_{j} = 0;").unwrap();
+        }
+    }
+    for v in 0..gv {
+        writeln!(o, "    let xc{v} = vec4<u32>(li * 3u + {v}u, li * 5u + {v}u, li * 7u + {v}u, li * 11u + {v}u);")
+            .unwrap();
+        writeln!(o, "    let xuc{v} = vec4<f32>(f32(li) + {v}.0, 2.0, 3.0, 4.0);").unwrap();
+    }
+    for i in 0..outs {
+        writeln!(o, "    let wsc{i} = vec2<f32>(f32(li) + {i}.5, 0.25);").unwrap();
+    }
+    if w == 'S' {
+        // (the lane's rows' first u32 of the step, its two places in `wl`, its scale's row)
+        writeln!(
+            o,
+            "    let wb = (wg.x * 64u + ((li / 4u) % 16u) * 4u) * 720u + 4u + (li / 64u) * 4u + li % 4u;
+    let lw = (li / 64u) * 128u + (li % 4u) * 32u + (li / 4u) % 16u;
+    let hb = (wg.x * 64u + li % 64u) * 720u + 1u;"
+        )
+        .unwrap();
+    }
+    writeln!(o, "    for (var kq = 0u; kq < 160u; kq += 4u) {{\n        let cur = (kq / 4u) % 2u;").unwrap();
+    if w == 'B' {
+        writeln!(o, "        workgroupBarrier();").unwrap();
+    }
+    if w == 'S' {
+        writeln!(
+            o,
+            "        {{
+            let so = (kq / 8u) * 36u + (kq % 8u) * 4u;
+            let v = vec4<u32>(wq[wb + so], wq[wb + 720u + so], wq[wb + 1440u + so], wq[wb + 2160u + so]);
+            let m = vec4<u32>(0x0f0f0f0fu);
+            let hi = vec4<u32>(0x80808080u);
+            let c8 = vec4<u32>(0x08080808u);
+            wl[cur * 512u + lw] = (((v & m) | hi) - c8) ^ hi;
+            wl[cur * 512u + lw + 16u] = ((((v >> vec4<u32>(4u)) & m) | hi) - c8) ^ hi;
+            let h = wq[hb + (kq / 8u) * 36u + (kq % 8u) / 4u];
+            wsl[cur * 256u + li] = vec2<f32>(f32(h & 63u), f32((h >> 6u) & 63u));
+        }}
+        workgroupBarrier();"
+        )
+        .unwrap();
+    }
+    if w == 's' || w == 'c' {
+        writeln!(
+            o,
+            "        if (li < 256u) {{\n            let q = li;\n            let kf = kq;\n            let b = cur;\n            {stage_q}\n        }}\n        workgroupBarrier();"
+        )
+        .unwrap();
+    }
+    writeln!(o, "        for (var u = 0u; u < 4u; u++) {{\n        let kb = kq + u;").unwrap();
+    // (the activations' place: as the kernel's, [block][group of 4 tokens][8 u32])
+    let xbase = match x {
+        's' => "(kb % 4u) * 32u + (st % 16u) * 2u".to_string(),
+        _ => "kb * 128u + wg.y * 32u + st * 2u".to_string(),
+    };
+    for v in 0..gv {
+        writeln!(o, "        let xb{v} = {xbase} + {v}u;").unwrap();
+        if typed {
+            writeln!(o, "        let pq{v} = &xq[xb{v}];\n        let ps{v} = &xs[xb{v}];").unwrap();
+        }
+    }
+    if scale != '-' {
+        for i in 0..outs {
+            for j in 0..toks {
+                writeln!(o, "        a{i}_{j} = 0;").unwrap();
+            }
+        }
+    }
+    for k in 0..8 {
+        match w {
+            'r' => writeln!(o, "        wr += vec4<u32>(0x01010101u);\n        let w{k} = wr;").unwrap(),
+            _ => writeln!(o, "        let w{k} = wl[cur * 512u + u * 128u + {}u + sn];", k * 16).unwrap(),
+        }
+        for v in 0..gv {
+            match x {
+                'r' => writeln!(o, "        let x{k}_{v} = xc{v};").unwrap(),
+                _ if typed => writeln!(o, "        let x{k}_{v} = (*pq{v})[{k}];").unwrap(),
+                _ => writeln!(o, "        let x{k}_{v} = xq[xb{v} * 8u + {k}u];").unwrap(),
+            }
+        }
+        for i in 0..outs {
+            for j in 0..toks {
+                writeln!(o, "        a{i}_{j} += dot4I8Packed(w{k}[{i}], x{k}_{}[{}]);", j / 4, j % 4).unwrap();
+            }
+        }
+    }
+    if scale != '-' {
+        for v in 0..gv {
+            match (scale, x) {
+                ('l', 's' | 'b') if typed => {
+                    writeln!(o, "        let xu{v} = (*ps{v})[0];\n        let xm{v} = (*ps{v})[3];").unwrap()
+                }
+                ('l', 's' | 'b') => {
+                    writeln!(o, "        let xu{v} = xs[xb{v} * 4u];\n        let xm{v} = xs[xb{v} * 4u + 3u];")
+                        .unwrap()
+                }
+                _ => writeln!(o, "        let xu{v} = xuc{v};\n        let xm{v} = xuc{v}.wzyx;").unwrap(),
+            }
+        }
+        for i in 0..outs {
+            match (scale, w) {
+                ('l', 'l' | 's' | 'B' | 'c' | 'S') => {
+                    writeln!(o, "        let ws{i} = wsl[cur * 256u + u * 64u + sn * 4u + {i}u];").unwrap()
+                }
+                _ => writeln!(o, "        let ws{i} = wsc{i};").unwrap(),
+            }
+            for j in 0..toks {
+                let (v, c) = (j / 4, j % 4);
+                writeln!(o, "        r{i}_{j} += f32(a{i}_{j}) * (ws{i}.x * xu{v}[{c}]) - ws{i}.y * xm{v}[{c}];")
+                    .unwrap();
+            }
+        }
+    }
+    writeln!(o, "        }}").unwrap();
+    if w == 's' || w == 'B' || w == 'c' || w == 'S' {
+        writeln!(o, "        workgroupBarrier();").unwrap();
+    }
+    writeln!(o, "    }}\n    var sum = 0.0;").unwrap();
+    for i in 0..outs {
+        for j in 0..toks {
+            writeln!(o, "    sum += r{i}_{j} + f32(a{i}_{j});").unwrap();
+        }
+    }
+    writeln!(o, "    y[(wg.y * 544u + wg.x) * {lanes}u + li] = sum;\n}}").unwrap();
+    s
+}
+
+#[test]
+#[ignore]
+fn gemm_shape_costs() {
+    let mut gpu = GpuBackend::new().unwrap();
+    // (34816 x 5120 at 512 rows; the weights' rows of 20 Q4_K super-blocks: 100 MB)
+    let sizes = [544 * 4 * 256 * 4u64, 160 * 128 * 8 * 16, 160 * 128 * 4 * 16, 34816 * 720 * 4];
+    let ro = [false, true, true, true];
+    let ops = 2.0 * 34816.0 * 5120.0 * 512.0;
+    let only = std::env::var("PROBE_ONLY").ok();
+    let mut run = |what: &str, sh: Shape| {
+        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
+            return;
+        }
+        let src = gemm_shape(&sh);
+        let t = time(&mut gpu, &src, &ro, &sizes, (544, 4), 10);
+        row(what, ops / t / 1e12, "TOPS", t);
+    };
+    run("dots (operands in registers)", Shape { w: 'r', x: 'r', scale: '-', typed: false });
+    run("dots, scales in registers", Shape { w: 'r', x: 'r', scale: 'r', typed: false });
+    run("dots, weights from workgroup memory", Shape { w: 'l', x: 'r', scale: '-', typed: false });
+    run("dots, activations from 16 KB", Shape { w: 'r', x: 's', scale: '-', typed: false });
+    run("dots, activations from the tile", Shape { w: 'r', x: 'b', scale: '-', typed: false });
+    run("dots, both loads", Shape { w: 'l', x: 'b', scale: '-', typed: false });
+    run("dots, both loads, scales in registers", Shape { w: 'l', x: 'b', scale: 'r', typed: false });
+    run("dots, both loads, scales loaded", Shape { w: 'l', x: 'b', scale: 'l', typed: false });
+    run("all, weights staged", Shape { w: 's', x: 'b', scale: 'l', typed: false });
+    run("all, weights staged, blocks typed", Shape { w: 's', x: 'b', scale: 'l', typed: true });
+    run("no staging, blocks typed", Shape { w: 'l', x: 'b', scale: 'l', typed: true });
+    run("no staging, the step's two barriers", Shape { w: 'B', x: 'b', scale: 'l', typed: false });
+    run("staged from computed values (no reads)", Shape { w: 'c', x: 'b', scale: 'l', typed: false });
+    run("staged, the lane's places computed once", Shape { w: 'S', x: 'b', scale: 'l', typed: false });
+}
