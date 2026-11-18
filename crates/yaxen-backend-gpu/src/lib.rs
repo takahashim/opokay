@@ -500,6 +500,10 @@ impl GpuBackend {
     pub fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.g().select_rows(x, rows)
     }
+    /// The rows of `xs` one after another.
+    pub fn concat_rows(&mut self, xs: &[&Tensor]) -> Tensor {
+        self.g().concat_rows(xs)
+    }
     /// A mixture-of-experts layer (see `yaxen_qwen35::QwenOps::moe`).
     #[allow(clippy::too_many_arguments)]
     pub fn moe(&mut self, x: &Tensor, router_x: &Tensor, w: &ops::MoeArgs, shared: Option<&Tensor>) -> Tensor {

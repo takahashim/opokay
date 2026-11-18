@@ -339,6 +339,57 @@ fn mtp_drafts_and_speculation_match() {
     check("cpu", c, &ids);
 }
 
+/// Sequences speculating together (one round for all, their verification in one pass, a
+/// third waiting for a slot): each one's greedy tokens are plain greedy's, on both.
+#[test]
+#[ignore]
+fn speculation_of_many_sequences_matches() {
+    use yaxen_qwen35::SamplerConfig;
+    use yaxen_qwen35::engine::{Engine, Event, Request};
+    let Some((mut g, mut c, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let path = model_path().unwrap();
+    if !path.is_dir() {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+        return;
+    }
+    g.load_mtp(&path).unwrap();
+    c.load_mtp(&path).unwrap();
+    let prompts: Vec<Vec<u32>> = [30, 45, 38].iter().map(|&n| prompt(n)).collect();
+    fn check<B: QwenOps>(name: &str, m: Model<B>, prompts: &[Vec<u32>]) {
+        assert!(m.spec_seqs() >= 2, "two sequences per round");
+        let mut e = Engine::new(m, 2);
+        e.drafts = 3;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, p) in prompts.iter().enumerate() {
+            let req = Request { prompt: p.clone(), sampler: SamplerConfig::greedy(), max_new: 24, stop: vec![] };
+            let tx = tx.clone();
+            e.submit(req, Box::new(move |ev| tx.send((i, ev)).is_ok()));
+        }
+        while e.busy() {
+            e.step().unwrap();
+        }
+        eprintln!("{name}: speculative rounds by sequences {:?}", e.rounds_of);
+        assert!(e.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
+        let mut m = e.model;
+        let mut toks = vec![Vec::new(); prompts.len()];
+        for (i, ev) in rx.try_iter() {
+            if let Event::Token(t) = ev {
+                toks[i].push(t);
+            }
+        }
+        for (i, (p, spec)) in prompts.iter().zip(toks).enumerate() {
+            let plain = m.generate(p, 24).unwrap();
+            eprintln!("{name} {i}: same as plain: {}", spec == plain);
+            assert_eq!(spec, plain, "{name} {i}");
+        }
+    }
+    check("gpu", g, &prompts);
+    check("cpu", c, &prompts);
+}
+
 /// How often the MTP head's draft is the token greedy decoding then picks, over a few chat
 /// prompts. The conventions of reading the head (the halves of `fc`, the norms' `1 + w`, the
 /// positions of its rows) leave the output right when they are wrong, through verification,

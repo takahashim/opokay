@@ -19,6 +19,6 @@ pub use backend::{Act, AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, P
 pub use chat::{ChatOptions, Effort, Format, Message, Role};
 pub use config::{Config, Gemma4, LayerKind, Moe, VOrder};
 pub use cpu::Cpu;
-pub use model::{Forward, Model, Options, Pending, Speculate, State, argmax};
+pub use model::{Forward, Model, Options, Pending, SPEC_SEQS, SpecRound, Speculate, State, argmax};
 pub use sampler::{Draft, Sampler, SamplerConfig};
 pub use tokenizer::{AddedToken, StreamDecoder, Tokenizer};

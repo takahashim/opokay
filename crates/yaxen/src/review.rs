@@ -40,6 +40,10 @@ pub struct ReviewArgs {
     /// At most this many tokens of output.
     #[arg(long, default_value_t = 6000)]
     pub max_tokens: usize,
+    /// About how many characters the output should have (asked in the prompt; a long
+    /// document's notes on each part, half of it). 0: not asked.
+    #[arg(long, default_value_t = 4000)]
+    pub chars: usize,
     /// Let the model think first (slower).
     #[arg(long)]
     pub think: bool,
@@ -126,6 +130,11 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
     crate::batch::finish(results)
 }
 
+/// The request for an output of about `chars` characters (none for 0).
+fn length(chars: usize) -> String {
+    if chars == 0 { String::new() } else { format!("出力は全体で{chars}字程度にしてください。") }
+}
+
 /// One document read with the prompt, written to `out` (or stdout).
 #[allow(clippy::too_many_arguments)]
 fn review_file(
@@ -150,7 +159,7 @@ fn review_file(
             load,
             serde_json::json!({
                 "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed, "part_tokens": args.part_tokens,
-                "max_tokens": args.max_tokens, "doc_tokens": total, "parts": parts.len(), "parallel": parallel,
+                "max_tokens": args.max_tokens, "chars": args.chars, "doc_tokens": total, "parts": parts.len(), "parallel": parallel,
                 "prompt": args.prompt.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
             }),
         )?),
@@ -170,7 +179,11 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
     let think = if args.think { 8192 } else { 0 };
     let mut md = format!("# 「{title}」\n\n({name}、{total} トークン)\n\n");
     let body = if parts.len() == 1 {
-        let user = format!("以下が対象の文書「{title}」です。指示に従って出力してください。\n\n---\n{}", parts[0].text);
+        let user = format!(
+            "以下が対象の文書「{title}」です。指示に従って出力してください。{}\n\n---\n{}",
+            length(args.chars),
+            parts[0].text
+        );
         let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;
         g.note(&format!("[{} tokens read: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count()));
         s
@@ -182,10 +195,11 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
                 user: format!(
                     "以下は対象の文書「{title}」の一部（{}/{}：{}）です。文書は長いので部分ごとに読んでいます。この部分について、\
                      指示の出力内容の各項目に使えそうな材料（具体的な記述、主張、例、数値、コード、印象的な箇所）を、項目ごとに\
-                     箇条書きのメモにしてください。文書全体についての結論はまだ出さないでください。\n\n---\n{}",
+                     箇条書きのメモにしてください。文書全体についての結論はまだ出さないでください。{}\n\n---\n{}",
                     i + 1,
                     parts.len(),
                     p.label,
+                    length(args.chars / 2),
                     p.text
                 ),
                 max_new: args.max_tokens / 2 + think,
@@ -213,7 +227,8 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
             .collect();
         let user = format!(
             "対象の文書「{title}」は長いため、部分ごとに読んでメモを取りました。以下がそのメモです。これをもとに、文書全体について\
-             指示に従って出力してください。\n\n---\n{}",
+             指示に従って出力してください。{}\n\n---\n{}",
+            length(args.chars),
             notes.join("\n\n")
         );
         let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;

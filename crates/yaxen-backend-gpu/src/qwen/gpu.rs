@@ -61,6 +61,8 @@ pub struct QwenStore {
     /// pass with `Pass::ckpt`, `[row][conv_dim][kernel - 1]` and `[row][v_heads][k][v]`.
     ck_conv: Vec<Buf>,
     ck_rec: Vec<Buf>,
+    /// The runs a pass with checkpoints may have (`MAX_CHECKPOINTS` rows each).
+    ck_runs: usize,
     max_pos: usize,
 }
 
@@ -214,7 +216,7 @@ impl QwenOps for QwenGpu {
         self.gpu.load(|g| Ok(Weight::Vector(g.upload_weight("vector", bytemuck::cast_slice(v)))))
     }
 
-    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<QwenStore> {
+    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<QwenStore> {
         // (the attention and DeltaNet kernels are compiled here, not on first use: Gemma 4's
         // took 38 ms of its first prefill of 4,096 rows, HISTORY 8.45)
         ensure!(
@@ -245,12 +247,25 @@ impl QwenOps for QwenGpu {
             let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
             let rope_global = tab_global.as_ref().map(|t| g.rec.dev.upload("rope-global", bytemuck::cast_slice(t)));
             let scratch = g.rec.dev.storage("slot-scratch", rec_bytes / slots as u64);
-            let n = MAX_CHECKPOINTS as u64;
+            let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
             let ck_conv =
                 (0..lin).map(|_| g.rec.dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
             let ck_rec =
                 (0..lin).map(|_| g.rec.dev.storage("deltanet-checkpoints", rec_bytes / slots as u64 * n)).collect();
-            Ok(QwenStore { cfg: cfg.clone(), kv, conv, rec, rope, rope_global, scratch, ck_conv, ck_rec, max_pos })
+            let ck_runs = ck_runs.max(1);
+            Ok(QwenStore {
+                cfg: cfg.clone(),
+                kv,
+                conv,
+                rec,
+                rope,
+                rope_global,
+                scratch,
+                ck_conv,
+                ck_rec,
+                ck_runs,
+                max_pos,
+            })
         })
     }
 
@@ -280,7 +295,9 @@ impl QwenOps for QwenGpu {
         }
     }
 
-    fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, row: usize) {
+    fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, run: usize, row: usize) {
+        assert!(run < store.ck_runs && row < MAX_CHECKPOINTS, "a checkpoint the store keeps");
+        let row = run * MAX_CHECKPOINTS + row;
         let c = &store.cfg;
         let conv = (c.conv_dim() * (c.conv_kernel - 1) * 4) as u64;
         let rec = (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4) as u64;
@@ -300,17 +317,18 @@ impl QwenOps for QwenGpu {
         self.gpu.begin_pass(&pass.meta);
         let runs = pass.runs();
         let mut rows = vec![[0u32; 4]; pass.rows()];
-        for &(r0, n) in &runs {
+        for (ri, &(r0, n)) in runs.iter().enumerate() {
             for row in &mut rows[r0..r0 + n] {
-                *row = [pass.slot[r0], r0 as u32, 0, 0];
+                *row = [pass.slot[r0], r0 as u32, ri as u32, 0];
             }
         }
         let runs: Vec<[u32; 4]> = runs.iter().map(|&(r0, n)| [r0 as u32, n as u32, pass.slot[r0], 0]).collect();
         let mut g = self.gpu.g();
         g.upload_ordered(MetaBuf::QwRows, bytemuck::cast_slice(&rows));
         g.upload_ordered(MetaBuf::QwRuns, bytemuck::cast_slice(&runs));
-        assert!(!pass.ckpt || runs.len() == 1, "checkpoints are of a pass of one sequence");
-        self.ckrows = if pass.ckpt { pass.rows().min(MAX_CHECKPOINTS) } else { 0 };
+        // (with checkpoints, each run's first `MAX_CHECKPOINTS` rows; the store's room is
+        // checked by `deltanet`, which has it)
+        self.ckrows = if pass.ckpt { MAX_CHECKPOINTS } else { 0 };
         self.runs = runs.len();
     }
 
@@ -361,6 +379,10 @@ impl QwenOps for QwenGpu {
 
     fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.gpu.select_rows(x, rows)
+    }
+
+    fn concat_rows(&mut self, xs: &[&Tensor]) -> Tensor {
+        self.gpu.concat_rows(xs)
     }
 
     fn moe(&mut self, x: &Tensor, router_x: &Tensor, w: &MoeWeights<Weight>, shared: Option<&Tensor>) -> Tensor {
@@ -509,6 +531,7 @@ impl QwenOps for QwenGpu {
         let (t, cd, kern) = (qkv.rows, c.conv_dim(), c.conv_kernel);
         let (nk, nv, dk, dv) = (c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim);
         let runs = self.runs as u32;
+        assert!(self.ckrows == 0 || self.runs <= store.ck_runs, "more runs than the store keeps checkpoints of");
         let mut g = self.gpu.g();
         let (rows_meta, runs_meta) = (g.meta_buf(MetaBuf::QwRows), g.meta_buf(MetaBuf::QwRuns));
         let (conv_st, rec_st) = (&store.conv[lin], &store.rec[lin]);
@@ -518,7 +541,7 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             KernelId::QwConv,
             &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta, &store.ck_conv[lin]],
-            &[cd as u32, kern as u32, self.ckrows as u32],
+            &[cd as u32, kern as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
             (cgroups, t as u32),
         );
         g.dispatch(
@@ -547,7 +570,7 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             KernelId::QwRecurrence,
             &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
-            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32],
+            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
             (nv as u32, runs),
         );
         let core = g.tensor(t, nv * dv);

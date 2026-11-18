@@ -160,6 +160,9 @@ pub struct Model<B: QwenOps> {
     mtp_full: usize,
     /// The next pass keeps the DeltaNet state after each row (`Model::verify`).
     ckpt_next: bool,
+    /// Sequences generating at once (`Options::slots`): with the MTP head, up to
+    /// [`SPEC_SEQS`] of them verify their drafts in one pass.
+    seqs: usize,
     clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
@@ -198,6 +201,21 @@ pub trait Speculate {
     /// `Sampler::sample_draft`); `draft` is `None` after every draft was kept.
     fn choose(&mut self, logits: &[f32], draft: Option<&Draft>) -> (u32, bool);
 }
+
+/// One sequence of [`Model::spec_rounds`]: its state, what it continues from, the drafts the
+/// head is to make (`k`) or those `given` (from the context, the head then drafts none), and
+/// its sampler.
+pub struct SpecRound<'a, T> {
+    pub st: &'a mut State,
+    pub pend: &'a mut Pending<T>,
+    pub k: usize,
+    pub given: &'a [u32],
+    pub sp: &'a mut dyn Speculate,
+}
+
+/// The most sequences of one speculative round ([`Model::spec_rounds`]): the store keeps
+/// [`MAX_CHECKPOINTS`] DeltaNet states of each (27B: about 1 GB a sequence).
+pub const SPEC_SEQS: usize = 3;
 
 /// What a speculative round continues from: hidden states of the main model (final-normed)
 /// at positions `first_pos - 1..`, each paired with the token after it (`next`, whose last one
@@ -472,7 +490,7 @@ impl<B: QwenOps> Model<B> {
         let embed_scale = if cfg.gemma.is_some() { (cfg.hidden_size as f32).sqrt() } else { 1.0 };
         let kv_pages = opts.kv_tokens.div_ceil(PAGE);
         let slots = opts.slots + opts.snapshots;
-        let store = b.new_store(&cfg, kv_pages, slots)?;
+        let store = b.new_store(&cfg, kv_pages, slots, 1)?;
         let mut kv = KvCache::new(kv_pages, opts.kv_tokens);
         // (a DeltaNet state cannot be resumed from the middle of another sequence)
         kv.set_prefix_reuse(false);
@@ -499,6 +517,7 @@ impl<B: QwenOps> Model<B> {
             mtp: None,
             mtp_full: 0,
             ckpt_next: false,
+            seqs: opts.slots.max(1),
             clock: 0,
             weight_bytes: weight_bytes.get(),
             embed_scale,
@@ -523,7 +542,7 @@ impl<B: QwenOps> Model<B> {
         self.drop_snapshots();
         let slots = self.free_slots.len();
         ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
-        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;
+        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots, self.spec_seqs())?;
         Ok(())
     }
 
@@ -610,7 +629,7 @@ impl<B: QwenOps> Model<B> {
         self.mtp = Some(mtp);
         self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let slots = self.free_slots.len();
-        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots)?;
+        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots, self.spec_seqs())?;
         Ok(())
     }
 
@@ -660,6 +679,12 @@ impl<B: QwenOps> Model<B> {
         self.mtp.is_some()
     }
 
+    /// The most sequences a speculative round ([`Model::spec_rounds`]) may take at once (the
+    /// store keeps the DeltaNet checkpoints of that many runs).
+    pub fn spec_seqs(&self) -> usize {
+        if self.mtp.is_some() { self.seqs.min(SPEC_SEQS) } else { 1 }
+    }
+
     /// Feeds `ids` (one pass: at most `chunk` tokens) and returns the logits of `rows` and the
     /// final-normed hidden states of every row (the MTP head's input).
     pub fn forward_hidden(&mut self, st: &mut State, ids: &[u32], rows: &[usize]) -> Result<(Vec<f32>, B::Tensor)> {
@@ -673,37 +698,51 @@ impl<B: QwenOps> Model<B> {
     /// may lie ahead of it). Returns the logits of the last row (the draft of the token after
     /// it) and the head's hidden state of that row (the input of a chained draft).
     pub fn mtp(&mut self, st: &State, h: &B::Tensor, next: &[u32], first_pos: usize) -> Result<(Vec<f32>, B::Tensor)> {
-        let (l, last) = self.mtp_rows(st, h, next, first_pos, true)?;
+        let (l, last) = self.mtp_batch(h, &[(st, next, first_pos)], true)?;
         Ok((l.expect("asked for"), last))
     }
 
-    /// [`Model::mtp`], with the logits only if `logits` (without, the rows just go into the
-    /// head's KV cache).
-    fn mtp_rows(
+    /// [`Model::mtp`] over several sequences in one pass: item `i` is `(state, next,
+    /// first_pos)`, its rows following the earlier items' in `h`. Returns, if `logits`, the
+    /// logits of each item's last row (`[items, vocab]`; without, the rows just go into the
+    /// head's KV cache), and the head's hidden states of those rows (`[items, hidden]`).
+    fn mtp_batch(
         &mut self,
-        st: &State,
         h: &B::Tensor,
-        next: &[u32],
-        first_pos: usize,
+        items: &[(&State, &[u32], usize)],
         logits: bool,
     ) -> Result<(Option<Vec<f32>>, B::Tensor)> {
-        let n = next.len();
-        ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
-        let end = first_pos + n;
-        let len = self.kv.seq_len(st.seq);
-        let mut copies = Vec::new();
-        if end > len {
-            self.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
+        ensure!(!items.is_empty(), "MTP rows of at least one sequence");
+        let mut meta = yaxen_model::PassMeta::default();
+        let mut slot = Vec::new();
+        let mut lasts = Vec::with_capacity(items.len());
+        for &(st, next, first_pos) in items {
+            let n = next.len();
+            ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
+            let end = first_pos + n;
+            let len = self.kv.seq_len(st.seq);
+            let mut copies = Vec::new();
+            if end > len {
+                self.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
+            }
+            for c in copies {
+                self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
+            }
+            let pages = self.kv.seq_pages(st.seq);
+            let off = meta.pages.len() as u32;
+            for p in first_pos..end {
+                meta.ids.push(next[p - first_pos]);
+                meta.pos.push(p as u32);
+                meta.kv_slot.push(yaxen_model::kv::slot(pages, p) as u32);
+                meta.pt_off.push(off);
+                slot.push(st.slot);
+            }
+            meta.pages.extend_from_slice(pages);
+            lasts.push(meta.ids.len() - 1);
         }
+        let rows = meta.ids.len();
         let b = &mut self.backend;
-        for c in copies {
-            b.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
-        let pages = self.kv.seq_pages(st.seq).to_vec();
-        let pos: Vec<u32> = (first_pos..end).map(|p| p as u32).collect();
-        let kv_slot = pos.iter().map(|&p| yaxen_model::kv::slot(&pages, p as usize) as u32).collect();
-        let meta = yaxen_model::PassMeta { ids: next.to_vec(), pos, kv_slot, pt_off: vec![0; n], pages };
-        b.begin_pass(&Pass { meta, slot: vec![st.slot; n], ckpt: false });
+        b.begin_pass(&Pass { meta, slot, ckpt: false });
         let m = self.mtp.as_ref().context("no MTP head loaded")?;
         let eps = self.cfg.rms_norm_eps;
         let e = b.embed(&self.embed);
@@ -720,7 +759,7 @@ impl<B: QwenOps> Model<B> {
         let act = b.matmul_glu(&n2, &m.gate_up);
         let d = b.matmul(&act, &m.down);
         let hm = b.add_rmsnorm(&mut y, &d, &m.norm, eps);
-        let last = if n == 1 { hm } else { b.select_rows(&hm, &[n - 1]) };
+        let last = if lasts.len() == rows { hm } else { b.select_rows(&hm, &lasts) };
         if !logits {
             return Ok((None, last));
         }
@@ -753,10 +792,19 @@ impl<B: QwenOps> Model<B> {
     /// state after each row: the verification of drafts. Returns every row's logits and
     /// final-normed hidden state; [`Model::rollback`] then keeps the accepted ones.
     pub fn verify(&mut self, st: &mut State, ids: &[u32]) -> Result<(Vec<f32>, B::Tensor)> {
-        ensure!(!ids.is_empty() && ids.len() <= MAX_CHECKPOINTS + 1, "verify 1..={} tokens", MAX_CHECKPOINTS + 1);
-        let rows: Vec<usize> = (0..ids.len()).collect();
+        self.verify_batch(&mut [(st, ids)])
+    }
+
+    /// [`Model::verify`] of several sequences in one pass (at most [`Model::spec_seqs`]),
+    /// their rows one after another; [`Model::rollback_run`] then keeps each one's accepted
+    /// ones (run `i` is item `i`).
+    pub fn verify_batch(&mut self, items: &mut [(&mut State, &[u32])]) -> Result<(Vec<f32>, B::Tensor)> {
+        let max = MAX_CHECKPOINTS + 1;
+        ensure!(items.iter().all(|(_, ids)| (1..=max).contains(&ids.len())), "verify 1..={max} tokens");
+        ensure!(items.len() <= self.spec_seqs(), "verify at most {} sequences at once", self.spec_seqs());
+        let rows: Vec<usize> = (0..items.iter().map(|(_, ids)| ids.len()).sum()).collect();
         self.ckpt_next = true;
-        let r = self.pass(&mut [(st, ids)], &rows, false, true);
+        let r = self.pass(items, &rows, false, true);
         self.ckpt_next = false;
         let (logits, _, h) = r?;
         Ok((logits, h.expect("kept")))
@@ -765,11 +813,16 @@ impl<B: QwenOps> Model<B> {
     /// Keeps the first `keep` of the `n` tokens of the last [`Model::verify`] of `st`: the
     /// sequence and its state return to what they were after them.
     pub fn rollback(&mut self, st: &mut State, n: usize, keep: usize) {
+        self.rollback_run(st, 0, n, keep);
+    }
+
+    /// [`Model::rollback`] of the sequence of run `run` of the last [`Model::verify_batch`].
+    pub fn rollback_run(&mut self, st: &mut State, run: usize, n: usize, keep: usize) {
         assert!((1..=n).contains(&keep), "keep 1..=n tokens");
         if keep == n {
             return;
         }
-        self.backend.restore_checkpoint(&mut self.store, st.slot, keep - 1);
+        self.backend.restore_checkpoint(&mut self.store, st.slot, run, keep - 1);
         st.pos -= n - keep;
         self.kv.truncate(st.seq, st.pos);
     }
@@ -790,7 +843,7 @@ impl<B: QwenOps> Model<B> {
                 return Ok((logits, Pending { h, next: ids[start + 1..end].to_vec(), first_pos: p0 + 1 }));
             }
             // (each row pairs with the token after it, the last with the next piece's first)
-            self.mtp(st, &h, &ids[start + 1..=end], p0 + 1)?;
+            self.mtp_batch(&h, &[(&*st, &ids[start + 1..=end], p0 + 1)], false)?;
             start = end;
         }
     }
@@ -808,51 +861,106 @@ impl<B: QwenOps> Model<B> {
         given: &[u32],
         sp: &mut dyn Speculate,
     ) -> Result<Vec<u32>> {
+        let mut r = self.spec_rounds(&mut [SpecRound { st, pend, k, given, sp }])?;
+        Ok(r.remove(0))
+    }
+
+    /// [`Model::spec_round`] for several sequences at once (at most [`Model::spec_seqs`]):
+    /// their drafts by the head in passes of all of them, and their verification in one pass.
+    /// Returns each one's new tokens.
+    pub fn spec_rounds(&mut self, rounds: &mut [SpecRound<'_, B::Tensor>]) -> Result<Vec<Vec<u32>>> {
         let vocab = self.cfg.vocab_size;
-        let z = *pend.next.last().context("nothing to continue from")?;
-        let drafts: Vec<Draft> = if given.is_empty() {
-            let k = k.clamp(1, MAX_CHECKPOINTS);
-            // Drafts: the head over the pending pairs, then on its own hidden state.
-            let (mut logits, mut hm) = self.mtp(st, &pend.h, &pend.next, pend.first_pos)?;
-            let mut drafts = Vec::with_capacity(k);
-            let mut pos = pend.first_pos + pend.next.len();
-            loop {
-                let d = sp.draft(&logits);
-                let t = d.token;
-                drafts.push(d);
-                if drafts.len() == k {
-                    break;
-                }
-                (logits, hm) = self.mtp(st, &hm, &[t], pos)?;
-                pos += 1;
-            }
-            drafts
-        } else {
-            ensure!(given.len() <= MAX_CHECKPOINTS, "at most {MAX_CHECKPOINTS} drafts");
-            // (the head still takes the pending pairs, for its KV cache)
-            self.mtp_rows(st, &pend.h, &pend.next, pend.first_pos, false)?;
-            given.iter().map(|&t| Draft::one_hot(t)).collect()
+        let n = rounds.len();
+        ensure!((1..=self.spec_seqs()).contains(&n), "a round of 1..={} sequences", self.spec_seqs());
+        for r in rounds.iter() {
+            ensure!(!r.pend.next.is_empty(), "nothing to continue from");
+            ensure!(r.given.len() <= MAX_CHECKPOINTS, "at most {MAX_CHECKPOINTS} drafts");
+        }
+        let ks: Vec<usize> =
+            rounds.iter().map(|r| if r.given.is_empty() { r.k.clamp(1, MAX_CHECKPOINTS) } else { 0 }).collect();
+        // Drafts: the head over each one's pending pairs (in one pass), then on its own hidden
+        // states, for those that draft (those given drafts only feed the head's KV cache).
+        let drafting = ks.iter().any(|&k| k > 0);
+        let (logits, mut hm) = {
+            let hs: Vec<&B::Tensor> = rounds.iter().map(|r| &r.pend.h).collect();
+            let joined;
+            let h = if n == 1 {
+                hs[0]
+            } else {
+                joined = self.backend.concat_rows(&hs);
+                &joined
+            };
+            let items: Vec<(&State, &[u32], usize)> =
+                rounds.iter().map(|r| (&*r.st, &r.pend.next[..], r.pend.first_pos)).collect();
+            self.mtp_batch(h, &items, drafting)?
         };
-        let k = drafts.len();
-        let z_pos = st.pos;
-        let mut ids = vec![z];
-        ids.extend(drafts.iter().map(|d| d.token));
-        let (logits, h) = self.verify(st, &ids)?;
-        let mut out = Vec::with_capacity(k + 1);
-        for i in 0..=k {
-            let (tok, kept) = sp.choose(&logits[i * vocab..(i + 1) * vocab], drafts.get(i));
-            out.push(tok);
-            if i == k || !kept {
+        let mut drafts: Vec<Vec<Draft>> = Vec::with_capacity(n);
+        for (i, r) in rounds.iter_mut().enumerate() {
+            drafts.push(if ks[i] == 0 {
+                r.given.iter().map(|&t| Draft::one_hot(t)).collect()
+            } else {
+                let l = logits.as_ref().expect("asked for");
+                vec![r.sp.draft(&l[i * vocab..(i + 1) * vocab])]
+            });
+        }
+        let mut pos: Vec<usize> = rounds.iter().map(|r| r.pend.first_pos + r.pend.next.len()).collect();
+        // (the items `hm`'s rows are of)
+        let mut cur: Vec<usize> = (0..n).collect();
+        loop {
+            let want: Vec<usize> = (0..n).filter(|&i| ks[i] > 0 && drafts[i].len() < ks[i]).collect();
+            if want.is_empty() {
                 break;
             }
+            let at: Vec<usize> = want.iter().map(|i| cur.iter().position(|c| c == i).expect("drafted")).collect();
+            let h = if at.len() == cur.len() { hm } else { self.backend.select_rows(&hm, &at) };
+            let toks: Vec<[u32; 1]> = want.iter().map(|&i| [drafts[i].last().expect("one").token]).collect();
+            let items: Vec<(&State, &[u32], usize)> =
+                want.iter().zip(&toks).map(|(&i, t)| (&*rounds[i].st, &t[..], pos[i])).collect();
+            let (l, h2) = self.mtp_batch(&h, &items, true)?;
+            let l = l.expect("asked for");
+            for (j, &i) in want.iter().enumerate() {
+                let d = rounds[i].sp.draft(&l[j * vocab..(j + 1) * vocab]);
+                drafts[i].push(d);
+                pos[i] += 1;
+            }
+            hm = h2;
+            cur = want;
         }
-        let keep = out.len();
-        self.rollback(st, k + 1, keep);
-        let rows: Vec<usize> = (0..keep).collect();
-        pend.h = if keep == k + 1 { h } else { self.backend.select_rows(&h, &rows) };
-        pend.next = out.clone();
-        pend.first_pos = z_pos + 1;
-        Ok(out)
+        // Verification: each one's last token and its drafts, all in one pass.
+        let z_pos: Vec<usize> = rounds.iter().map(|r| r.st.pos).collect();
+        let ids: Vec<Vec<u32>> = rounds
+            .iter()
+            .zip(&drafts)
+            .map(|(r, d)| std::iter::once(*r.pend.next.last().unwrap()).chain(d.iter().map(|d| d.token)).collect())
+            .collect();
+        let (logits, h) = {
+            let mut items: Vec<(&mut State, &[u32])> =
+                rounds.iter_mut().zip(&ids).map(|(r, ids)| (&mut *r.st, &ids[..])).collect();
+            self.verify_batch(&mut items)?
+        };
+        let mut news = Vec::with_capacity(n);
+        let mut r0 = 0;
+        for (i, r) in rounds.iter_mut().enumerate() {
+            let k = drafts[i].len();
+            let mut out = Vec::with_capacity(k + 1);
+            for j in 0..=k {
+                let row = r0 + j;
+                let (tok, kept) = r.sp.choose(&logits[row * vocab..(row + 1) * vocab], drafts[i].get(j));
+                out.push(tok);
+                if j == k || !kept {
+                    break;
+                }
+            }
+            let keep = out.len();
+            self.rollback_run(r.st, i, k + 1, keep);
+            let rows: Vec<usize> = (r0..r0 + keep).collect();
+            r.pend.h = self.backend.select_rows(&h, &rows);
+            r.pend.next = out.clone();
+            r.pend.first_pos = z_pos[i] + 1;
+            news.push(out);
+            r0 += k + 1;
+        }
+        Ok(news)
     }
 
     /// A new, empty sequence.

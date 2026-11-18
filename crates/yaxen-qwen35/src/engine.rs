@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use anyhow::Result;
 
 use crate::backend::{MAX_CHECKPOINTS, QwenOps};
-use crate::model::{Model, Pending, State};
+use crate::model::{Model, Pending, SpecRound, State};
 use crate::sampler::{Draft, Sampler, SamplerConfig};
 
 pub struct Request {
@@ -146,6 +146,8 @@ pub struct Engine<B: QwenOps> {
     /// The most drafts taken from the context in a round (0: none), when they promise more
     /// than the head's (HISTORY 8.26).
     pub context_drafts: usize,
+    /// Speculative rounds so far by the sequences they took (`[n]`: rounds of `n`).
+    pub rounds_of: Vec<usize>,
 }
 
 /// A sequence's sampler in a speculative round.
@@ -182,6 +184,7 @@ impl<B: QwenOps> Engine<B> {
             adaptive: true,
             sampled_drafts: true,
             context_drafts: MAX_CHECKPOINTS,
+            rounds_of: Vec::new(),
         }
     }
 
@@ -316,8 +319,10 @@ impl<B: QwenOps> Engine<B> {
         if self.active.is_empty() {
             return Ok(());
         }
-        let alone = self.active.len() == 1 && self.queue.is_empty() && self.prefill.is_none();
-        if self.spec_on() && alone && self.active[0].pend.is_some() {
+        // (speculation while every sequence has kept the head's input, as many as a round
+        // takes; once one is decoded without the head, it goes on without)
+        let all = self.active.iter().all(|a| a.pend.is_some());
+        if self.spec_on() && all && self.active.len() <= self.model.spec_seqs() {
             return self.spec_decode();
         }
         for a in &mut self.active {
@@ -340,55 +345,94 @@ impl<B: QwenOps> Engine<B> {
         Ok(())
     }
 
-    /// A speculative round for the one generating sequence.
+    /// A speculative round for the generating sequences (in one [`Model::spec_rounds`]).
     fn spec_decode(&mut self) -> Result<()> {
-        let mut a = self.active.pop().expect("one sequence");
-        let mut pend = a.pend.take().expect("a pending round");
-        let left = a.req.max_new.saturating_sub(a.out.len()).max(1);
         let max = self.drafts.min(MAX_CHECKPOINTS);
-        let (k, mtp_rate) = if self.adaptive {
-            best(a.kept / a.tried, 0.0, self.model.draft_cost(), max)
-        } else {
-            (max, f64::INFINITY)
-        };
-        let k = k.min(left);
-        let ctx = context_drafts(&a.req.prompt, &a.out, self.context_drafts.min(MAX_CHECKPOINTS));
-        let mut given: &[u32] = &[];
-        if !ctx.is_empty() {
-            let fixed = self.model.mtp_feed_cost();
-            let (kc, r) = best(a.ctx_kept / a.ctx_tried, fixed, crate::model::ROW_COST, ctx.len().min(left));
-            if r > mtp_rate {
-                given = &ctx[..kc];
+        let cost = self.model.draft_cost();
+        let fixed = self.model.mtp_feed_cost();
+        let mut pends = Vec::with_capacity(self.active.len());
+        // Each one's drafts: the head's, or the context's when they promise more.
+        let mut plans: Vec<(usize, Vec<u32>, usize)> = Vec::with_capacity(self.active.len());
+        for a in &mut self.active {
+            pends.push(a.pend.take().expect("a pending round"));
+            let left = a.req.max_new.saturating_sub(a.out.len()).max(1);
+            let (k, mtp_rate) =
+                if self.adaptive { best(a.kept / a.tried, 0.0, cost, max) } else { (max, f64::INFINITY) };
+            let k = k.min(left);
+            let ctx = context_drafts(&a.req.prompt, &a.out, self.context_drafts.min(MAX_CHECKPOINTS));
+            let mut given = 0;
+            if !ctx.is_empty() {
+                let (kc, r) = best(a.ctx_kept / a.ctx_tried, fixed, crate::model::ROW_COST, ctx.len().min(left));
+                if r > mtp_rate {
+                    given = kc;
+                }
             }
+            plans.push((k, ctx, given));
         }
-        let new = {
-            let mut sp = Spec { sampler: &mut a.sampler, seen: a.out.clone(), sampled: self.sampled_drafts };
-            self.model.spec_round(&mut a.st, &mut pend, k, given, &mut sp)?
+        let news = {
+            let sampled = self.sampled_drafts;
+            // (each sequence's state and sampler, borrowed apart)
+            let (sts, mut sps): (Vec<&mut State>, Vec<Spec>) = self
+                .active
+                .iter_mut()
+                .map(|a| (&mut a.st, Spec { sampler: &mut a.sampler, seen: a.out.clone(), sampled }))
+                .unzip();
+            let mut rounds: Vec<SpecRound<B::Tensor>> = sts
+                .into_iter()
+                .zip(sps.iter_mut())
+                .zip(pends.iter_mut())
+                .zip(&plans)
+                .map(|(((st, sp), pend), plan)| SpecRound {
+                    st,
+                    pend,
+                    k: plan.0,
+                    given: &plan.1[..plan.2],
+                    sp: sp as &mut dyn crate::model::Speculate,
+                })
+                .collect();
+            let n = rounds.len();
+            if self.rounds_of.len() <= n {
+                self.rounds_of.resize(n + 1, 0);
+            }
+            self.rounds_of[n] += 1;
+            self.model.spec_rounds(&mut rounds)?
         };
-        // (drafts kept: all but the last token; tried: up to the first not kept)
         let decay = 0.9;
-        if given.is_empty() {
-            let kept = new.len() - 1;
-            a.kept = a.kept * decay + kept as f64;
-            a.tried = a.tried * decay + (kept + 1).min(k) as f64;
-        }
-        if !ctx.is_empty() {
-            // (the context's drafts against the tokens chosen, as far as they go)
-            let same = ctx.iter().zip(&new).take_while(|(x, y)| x == y).count();
-            let seen = new.len().min(ctx.len());
-            a.ctx_kept = a.ctx_kept * decay + same as f64;
-            a.ctx_tried = a.ctx_tried * decay + (same + 1).min(seen) as f64;
-        }
-        for (i, &tok) in new.iter().enumerate() {
-            // (only the round's last token is not fed: a stop before it leaves the state past
-            // the reply, which is then not kept)
-            if let Some(finish) = Self::emit(&mut a, tok) {
-                let clean = i + 1 == new.len();
-                return self.finish(a, finish, clean);
+        let mut still = Vec::with_capacity(self.active.len());
+        for ((mut a, (new, pend)), (k, ctx, given)) in
+            std::mem::take(&mut self.active).into_iter().zip(news.into_iter().zip(pends)).zip(plans)
+        {
+            // (drafts kept: all but the last token; tried: up to the first not kept)
+            if given == 0 {
+                let kept = new.len() - 1;
+                a.kept = a.kept * decay + kept as f64;
+                a.tried = a.tried * decay + (kept + 1).min(k) as f64;
+            }
+            if !ctx.is_empty() {
+                // (the context's drafts against the tokens chosen, as far as they go)
+                let same = ctx.iter().zip(&new).take_while(|(x, y)| x == y).count();
+                let seen = new.len().min(ctx.len());
+                a.ctx_kept = a.ctx_kept * decay + same as f64;
+                a.ctx_tried = a.ctx_tried * decay + (same + 1).min(seen) as f64;
+            }
+            let mut ended = None;
+            for (i, &tok) in new.iter().enumerate() {
+                // (only the round's last token is not fed: a stop before it leaves the state
+                // past the reply, which is then not kept)
+                if let Some(finish) = Self::emit(&mut a, tok) {
+                    ended = Some((finish, i + 1 == new.len()));
+                    break;
+                }
+            }
+            match ended {
+                Some((finish, clean)) => self.finish(a, finish, clean)?,
+                None => {
+                    a.pend = Some(pend);
+                    still.push(a);
+                }
             }
         }
-        a.pend = Some(pend);
-        self.active.push(a);
+        self.active = still;
         Ok(())
     }
 

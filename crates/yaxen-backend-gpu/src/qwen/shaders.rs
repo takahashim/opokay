@@ -7,10 +7,10 @@
 
 /// Causal depthwise convolution (kernel `kern`) over the state's last `kern - 1` inputs and
 /// the pass's rows, then SiLU. One lane per (channel, row); reads the state, which
-/// `CONV_STATE` updates afterwards. Rows `< ckrows` also write the window after them to
-/// `ck` (`[row][cd][kern - 1]`, a checkpoint of a pass of one sequence).
+/// `CONV_STATE` updates afterwards. Rows `< ckrows` of each run also write the window after
+/// them to `ck` (`[run][row < stride][cd][kern - 1]`, the checkpoints of a verification).
 pub const CONV: &str = r#"
-struct P { cd: u32, kern: u32, ckrows: u32, _b: u32 }
+struct P { cd: u32, kern: u32, ckrows: u32, stride: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> y: array<f32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
@@ -32,7 +32,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let e = i + 1u + m;
             var v: f32;
             if (e < hist) { v = st[(info.x * p.cd + ch) * hist + e]; } else { v = x[(info.y + e - hist) * p.cd + ch]; }
-            ck[(i * p.cd + ch) * hist + m] = v;
+            ck[((info.z * p.stride + i) * p.cd + ch) * hist + m] = v;
         }
     }
     var s = 0.0;
@@ -173,7 +173,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// `[r0, r0 + 64)`). `S *= exp(g); delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`.
 /// The loops over a lane's 64 entries are written out (see [`recurrence`]).
 const RECURRENCE: &str = r#"
-struct P { nv: u32, nk: u32, tiled: u32, cd: u32, vofs: u32, ckrows: u32, _b: u32, _c: u32 }
+struct P { nv: u32, nk: u32, tiled: u32, cd: u32, vofs: u32, ckrows: u32, stride: u32, _c: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read_write> s: array<f32>;
@@ -224,9 +224,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         if (li < 128u) {
             o[hv * 128u + j] = part[j] + part[j + 128u];
         }
-        // (a checkpoint: the state after this row, `[row][nv][128][128]`)
+        // (a checkpoint: the state after this row, `[run][row < stride][nv][128][128]`)
         if (t < p.ckrows) {
-            let cb = (t * p.nv + h) * 16384u;
+            let cb = ((wg.y * p.stride + t) * p.nv + h) * 16384u;
             CKPT
         }
     }

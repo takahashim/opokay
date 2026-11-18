@@ -29,7 +29,12 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
         model.backend.name(),
         t.elapsed().as_secs_f64(),
         if model.has_mtp() {
-            format!(", MTP drafts up to {}, a draft costs {:.2} of a step", a.drafts, model.draft_cost())
+            format!(
+                ", MTP drafts up to {}, a draft costs {:.2} of a step, rounds of up to {} sequences",
+                a.drafts,
+                model.draft_cost(),
+                model.spec_seqs()
+            )
         } else {
             String::new()
         }

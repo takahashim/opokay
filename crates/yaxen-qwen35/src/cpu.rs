@@ -117,7 +117,7 @@ impl QwenOps for Cpu {
         Ok(Weight::Vector(v.to_vec()))
     }
 
-    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<Store> {
+    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<Store> {
         ensure!(slots > 0, "at least one state slot");
         let dim = cfg.rotary_dim as f32;
         let inv_freq =
@@ -145,7 +145,7 @@ impl QwenOps for Cpu {
             v: vec![Vec::new(); full],
             kv_pages,
             slots: (0..slots).map(|_| slot()).collect(),
-            ckpt: (0..crate::backend::MAX_CHECKPOINTS).map(|_| slot()).collect(),
+            ckpt: (0..crate::backend::MAX_CHECKPOINTS * ck_runs.max(1)).map(|_| slot()).collect(),
         })
     }
 
@@ -165,8 +165,9 @@ impl QwenOps for Cpu {
         }
     }
 
-    fn restore_checkpoint(&mut self, store: &mut Store, slot: u32, row: usize) {
-        let from: Vec<(Vec<f32>, Vec<f32>)> = store.ckpt[row].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
+    fn restore_checkpoint(&mut self, store: &mut Store, slot: u32, run: usize, row: usize) {
+        let i = run * crate::backend::MAX_CHECKPOINTS + row;
+        let from: Vec<(Vec<f32>, Vec<f32>)> = store.ckpt[i].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
         for (l, (conv, rec)) in store.slots[slot as usize].iter_mut().zip(from) {
             l.conv = conv;
             l.rec = rec;
@@ -288,6 +289,12 @@ impl QwenOps for Cpu {
         tensor(rows.len(), x.cols, data)
     }
 
+    fn concat_rows(&mut self, xs: &[&Tensor]) -> Tensor {
+        let cols = xs.first().map_or(0, |x| x.cols);
+        assert!(xs.iter().all(|x| x.cols == cols), "rows of one width");
+        tensor(xs.iter().map(|x| x.rows).sum(), cols, xs.iter().flat_map(|x| x.data.iter().copied()).collect())
+    }
+
     fn deltanet(
         &mut self,
         store: &mut Store,
@@ -301,8 +308,11 @@ impl QwenOps for Cpu {
         let (nv, dv) = (c.lin_v_heads, c.lin_v_dim);
         let mut core = vec![0f32; qkv.rows * nv * dv];
         let runs = self.pass.runs();
-        assert!(!self.pass.ckpt || runs.len() == 1, "checkpoints are of a pass of one sequence");
-        for (r0, n) in runs {
+        assert!(
+            !self.pass.ckpt || runs.len() * crate::backend::MAX_CHECKPOINTS <= store.ckpt.len(),
+            "more runs than the store keeps checkpoints of"
+        );
+        for (ri, (r0, n)) in runs.into_iter().enumerate() {
             let st = &mut store.slots[self.pass.slot[r0] as usize][lin];
             fn rows(t: &Tensor, r0: usize, n: usize) -> &[f32] {
                 &t.data[r0 * t.cols..(r0 + n) * t.cols]
@@ -311,7 +321,7 @@ impl QwenOps for Cpu {
             let keep = if self.pass.ckpt { n.min(crate::backend::MAX_CHECKPOINTS) } else { 0 };
             let saved = linear_run(c, st, rows(qkv, r0, n), rows(z, r0, n), rows(ba, r0, n), n, w, out, keep);
             for (row, s) in saved.into_iter().enumerate() {
-                store.ckpt[row][lin] = s;
+                store.ckpt[ri * crate::backend::MAX_CHECKPOINTS + row][lin] = s;
             }
         }
         tensor(qkv.rows, nv * dv, core)

@@ -19,8 +19,9 @@ pub struct Pass {
     pub meta: PassMeta,
     /// The DeltaNet state slot of each row's sequence.
     pub slot: Vec<u32>,
-    /// Keep the DeltaNet state after each of the first [`MAX_CHECKPOINTS`] rows (a pass of
-    /// one sequence that verifies drafts), for [`QwenOps::restore_checkpoint`].
+    /// Keep the DeltaNet state after each of the first [`MAX_CHECKPOINTS`] rows of each run
+    /// (a pass that verifies drafts, of at most the store's checkpoint runs), for
+    /// [`QwenOps::restore_checkpoint`].
     pub ckpt: bool,
 }
 
@@ -135,15 +136,16 @@ pub trait QwenOps {
 
     /// The KV arena (`kv_pages` pages for each full-attention layer) and `slots` DeltaNet
     /// state slots, zeroed.
-    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<Self::Store>;
+    /// `ck_runs`: the runs (sequences) a pass with `Pass::ckpt` may have.
+    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<Self::Store>;
     /// Zeroes the DeltaNet state of `slot` (a new sequence).
     fn clear_slot(&mut self, store: &mut Self::Store, slot: u32);
     /// Copies the DeltaNet state of slot `src` to `dst` (a snapshot, or a sequence resumed
     /// from one).
     fn copy_slot(&mut self, store: &mut Self::Store, src: u32, dst: u32);
-    /// Sets the DeltaNet state of `slot` to the one after row `row` of the last pass with
-    /// `Pass::ckpt` (which ran that slot's sequence alone).
-    fn restore_checkpoint(&mut self, store: &mut Self::Store, slot: u32, row: usize);
+    /// Sets the DeltaNet state of `slot` to the one after row `row` of run `run` of the last
+    /// pass with `Pass::ckpt` (the run of that slot's sequence).
+    fn restore_checkpoint(&mut self, store: &mut Self::Store, slot: u32, run: usize, row: usize);
     /// Copies KV page `src` of every layer to `dst` (copy on write).
     fn copy_kv_page(&mut self, store: &mut Self::Store, src: u32, dst: u32);
 
@@ -210,6 +212,8 @@ pub trait QwenOps {
     fn scale(&mut self, x: &mut Self::Tensor, s: f32);
     /// The given rows of `x`.
     fn select_rows(&mut self, x: &Self::Tensor, rows: &[usize]) -> Self::Tensor;
+    /// The rows of `xs` one after another (tensors of the same width).
+    fn concat_rows(&mut self, xs: &[&Self::Tensor]) -> Self::Tensor;
     /// A mixture-of-experts layer on `x` `[rows, hidden]`: with `l = router_x · routerᵀ`, the
     /// `used` experts of the largest `l[..experts]` (ties to the lower index), each
     /// `scale_e * down_e · act(gate_e · x) * (up_e · x)` weighted by the softmax of their

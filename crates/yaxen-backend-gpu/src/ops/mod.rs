@@ -255,6 +255,19 @@ impl Gpu {
         y
     }
 
+    pub(crate) fn concat_rows(&mut self, xs: &[&Tensor]) -> Tensor {
+        let cols = xs.first().map_or(0, |x| x.cols);
+        assert!(xs.iter().all(|x| x.cols == cols), "rows of one width");
+        let y = self.tensor(xs.iter().map(|x| x.rows).sum(), cols);
+        let bytes = (cols * 4) as u64;
+        let mut at = 0u64;
+        for x in xs {
+            self.rec.dev.copy(x.buf(), 0, y.buf(), at * bytes, x.rows as u64 * bytes);
+            at += x.rows as u64;
+        }
+        y
+    }
+
     // The synchronous read-backs (native; the browser awaits `read_async` instead).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn argmax_rows(&mut self, logits: &Tensor) -> Vec<u32> {
