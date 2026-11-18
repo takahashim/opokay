@@ -1,9 +1,11 @@
 //! `yaxen chat MODEL [options] [PROMPT]`: a conversation in the terminal.
 //! `yaxen serve MODEL [--addr HOST:PORT]`: an OpenAI-compatible HTTP API (`/v1/chat/completions`,
 //! `/v1/models`).
-//! `yaxen summarize MODEL FILE [-o OUT.md]`: a summary of a PDF, EPUB or text file.
+//! `yaxen summarize MODEL FILE [-o OUT.md]`: a summary of a PDF, EPUB or text file
+//! (`FILE... --out-dir DIR [--parallel N]`: of many, side by side).
 //! `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]`: a reading of one with a prompt
-//! of one's own (a technical article's first reading for its editor by default).
+//! of one's own (a technical article's first reading for its editor by default; many as
+//! `summarize`).
 //!
 //! MODEL is a GGUF file or an HF checkpoint directory of a Qwen3.5 / Qwen3.8 model (or a GGUF file
 //! of Gemma 4 26B-A4B). The model
@@ -37,14 +39,14 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Summarize a PDF, EPUB or text file (in Markdown: the whole, then part by part).
+    /// Summarize PDF, EPUB or text files (in Markdown: the whole, then part by part).
     Summarize {
         #[command(flatten)]
         load: LoadArgs,
         #[command(flatten)]
         args: summarize::SummarizeArgs,
     },
-    /// Read a PDF, EPUB or text file with a prompt of one's own (by default, a first reading of
+    /// Read PDF, EPUB or text files with a prompt of one's own (by default, a first reading of
     /// a technical article for its editor), in Markdown.
     Review {
         #[command(flatten)]
