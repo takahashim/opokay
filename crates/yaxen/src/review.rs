@@ -18,6 +18,7 @@ use yaxen_qwen35::{QwenOps, Tokenizer};
 use crate::LoadArgs;
 use crate::doc::{self, Document};
 use crate::load::{OnModel, with_model};
+use crate::runlog::RunLog;
 use crate::summarize::{Gen, GenOpts, Part, split};
 
 /// The default prompt: a first reading of a technical article for its editor.
@@ -50,6 +51,10 @@ pub struct ReviewArgs {
     /// Only show the parts the document is read in (without loading the model).
     #[arg(long)]
     pub dry_run: bool,
+    /// Append a line of JSON per reply to this file (the tokens in and out, the seconds to the
+    /// first token and in all, the model and settings).
+    #[arg(long)]
+    pub log: Option<PathBuf>,
 }
 
 pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
@@ -76,17 +81,31 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
         "a part of {} tokens and the output need --kv-tokens of at least {need}",
         args.part_tokens
     );
-    struct Job<'a>(&'a ReviewArgs, Tokenizer, Document, Vec<Part>, String);
+    let log = match &args.log {
+        Some(p) => Some(RunLog::open(
+            p,
+            "review",
+            &args.file,
+            load,
+            serde_json::json!({
+                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed, "part_tokens": args.part_tokens,
+                "max_tokens": args.max_tokens, "doc_tokens": total, "parts": parts.len(),
+                "prompt": args.prompt.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
+            }),
+        )?),
+        None => None,
+    };
+    struct Job<'a>(&'a ReviewArgs, Tokenizer, Document, Vec<Part>, String, Option<RunLog>);
     impl OnModel for Job<'_> {
         type Out = String;
         fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<String> {
-            let Job(args, tok, doc, parts, prompt) = self;
+            let Job(args, tok, doc, parts, prompt, log) = self;
             let opts = GenOpts { system: prompt, think: args.think, temp: args.temp, seed: args.seed };
-            review(&mut Gen { engine: &mut engine, tok: &tok, opts }, args, &doc, &parts)
+            review(&mut Gen { engine: &mut engine, tok: &tok, opts, log }, args, &doc, &parts)
         }
     }
     let load = LoadArgs { slots: 1, ..load.clone() };
-    let md = with_model(&load, Job(args, tok, doc, parts, prompt))?;
+    let md = with_model(&load, Job(args, tok, doc, parts, prompt, log))?;
     match &args.out {
         Some(p) => {
             std::fs::write(p, &md)?;
@@ -108,7 +127,7 @@ fn review<B: QwenOps>(g: &mut Gen<B>, args: &ReviewArgs, doc: &Document, parts: 
     let mut md = format!("# 「{title}」\n\n({name}、{total} トークン)\n\n");
     let body = if parts.len() == 1 {
         let user = format!("以下が対象の文書「{title}」です。指示に従って出力してください。\n\n---\n{}", parts[0].text);
-        let (s, secs) = g.ask(&user, args.max_tokens + think, false)?;
+        let (s, secs) = g.ask(&user, args.max_tokens + think, false, ("whole", ""))?;
         eprintln!("[{} tokens read: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count());
         s
     } else {
@@ -123,7 +142,7 @@ fn review<B: QwenOps>(g: &mut Gen<B>, args: &ReviewArgs, doc: &Document, parts: 
                 p.label,
                 p.text
             );
-            let (s, secs) = g.ask(&user, args.max_tokens / 2 + think, false)?;
+            let (s, secs) = g.ask(&user, args.max_tokens / 2 + think, false, ("part", &p.label))?;
             eprintln!(
                 "[{}/{}] {}: {} tokens -> {} characters of notes ({secs:.1} s)",
                 i + 1,
@@ -139,7 +158,7 @@ fn review<B: QwenOps>(g: &mut Gen<B>, args: &ReviewArgs, doc: &Document, parts: 
              指示に従って出力してください。\n\n---\n{}",
             notes.join("\n\n")
         );
-        let (s, secs) = g.ask(&user, args.max_tokens + think, false)?;
+        let (s, secs) = g.ask(&user, args.max_tokens + think, false, ("whole", ""))?;
         eprintln!("[the whole from {} parts' notes: {} characters in {secs:.1} s]", parts.len(), s.chars().count());
         s
     };

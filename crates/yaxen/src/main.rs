@@ -12,6 +12,7 @@
 mod doc;
 mod load;
 mod review;
+mod runlog;
 mod server;
 mod summarize;
 

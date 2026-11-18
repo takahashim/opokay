@@ -250,7 +250,8 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
 - `yaxen summarize MODEL FILE [-o OUT.md]` (`summarize.rs`、`doc.rs`、HISTORY 8.34): PDF (poppler の `pdftotext`、ページごと。
   ページの最長の行の 8 割に満たない行で段落を切る。文字がほとんど無ければスキャンとみなし OCR を案内する)、EPUB
   (`container.xml` → OPF の spine の順の XHTML、`h1`〜`h5` で章に分け、ルビ (`rt`、`rp`) は落とす)、UTF-8 のテキストを読む。
-  章やページを順に `--part-tokens` (12000) 以下で同じくらいの大きさの部分にまとめ (長い章は段落で切る)、部分ごとに要約
+  章やページを順に `--part-tokens` (12000) 以下で同じくらいの大きさの部分にまとめ (長い章は段落で切る。目安の 4 分の 1 に満たない
+  部分は、上限に収まる限り次とまとめる: 章番号だけの部分を作らない)、部分ごとに要約
   (`--part-chars` 400 字程度) し、部分の要約から全体 (`--summary-chars` 800 字程度と 5〜10 項目の箇条書き) を書く。部分の要約が
   1 つのプロンプトに収まらなければ段階的にまとめる。1 部分の文書は 1 回で要約する。温度 0.7、top_p 0.8、top_k 20、thinking なし
   (`--think`)。`--instruction` で要約への注文を足す、`--dry-run` は部分の分け方だけを見せる。出力は Markdown (全体、部分ごと)。
@@ -258,6 +259,10 @@ GEMM が int8 (活性を 8 ビットに丸める。int16 より 1.5 倍速く、
   技術記事の編集者向けの下読み、`review_prompt.md`) をシステムプロンプトに、文書をユーザーのメッセージにして出力させる。
   `--part-tokens` (16000) を超える文書は部分ごとに「指示の各項目に使える材料のメモ」を取り、メモ全体から出力を作る。
   `--max-tokens` (6000)、`--think`、`--dry-run`。
+- `summarize` と `review` の `--log FILE.jsonl` (`runlog.rs`、HISTORY 8.51): 応答 1 回ごとに 1 行の JSON を追記する。呼び出しの種類
+  (`part`、`group`、`whole`) と部分の名前、入力と出力のトークン数、出力の文字数、最初のトークンまでの秒数 (プロンプトの読み込みと
+  1 ステップ) と全体の秒数、そこから求めた読み込みと生成の速さ。どの行にもコマンド、文書、モデル、MTP の有無、温度、thinking、
+  seed、部分の大きさ、文書のトークン数、時刻。多くの文書でモデルと設定を比べるため。
 - `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。

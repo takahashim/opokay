@@ -19,6 +19,7 @@ use yaxen_qwen35::{QwenOps, SamplerConfig, StreamDecoder, Tokenizer};
 use crate::LoadArgs;
 use crate::doc::{self, Document, Section};
 use crate::load::{OnModel, with_model};
+use crate::runlog::{Reply, RunLog};
 
 #[derive(Args, Clone)]
 pub struct SummarizeArgs {
@@ -50,6 +51,10 @@ pub struct SummarizeArgs {
     /// Only show the parts the document is read in (without loading the model).
     #[arg(long)]
     pub dry_run: bool,
+    /// Append a line of JSON per reply to this file (the tokens in and out, the seconds to the
+    /// first token and in all, the model and settings).
+    #[arg(long)]
+    pub log: Option<PathBuf>,
 }
 
 /// A part of the document: its label (the first and last headings or pages) and text.
@@ -89,17 +94,31 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
         "a part of {} tokens and its summary need --kv-tokens of at least {need}",
         args.part_tokens
     );
-    struct Job<'a>(&'a SummarizeArgs, Tokenizer, Document, Vec<Part>);
+    let log = match &args.log {
+        Some(p) => Some(RunLog::open(
+            p,
+            "summarize",
+            &args.file,
+            load,
+            serde_json::json!({
+                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed,
+                "part_tokens": args.part_tokens, "part_chars": args.part_chars, "summary_chars": args.summary_chars, "doc_tokens": total,
+                "parts": parts.len(),
+            }),
+        )?),
+        None => None,
+    };
+    struct Job<'a>(&'a SummarizeArgs, Tokenizer, Document, Vec<Part>, Option<RunLog>);
     impl OnModel for Job<'_> {
         type Out = String;
         fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<String> {
-            let Job(args, tok, doc, parts) = self;
+            let Job(args, tok, doc, parts, log) = self;
             let opts = GenOpts { system: SYSTEM.into(), think: args.think, temp: args.temp, seed: args.seed };
-            summarize(&mut Gen { engine: &mut engine, tok: &tok, opts }, args, &doc, &parts)
+            summarize(&mut Gen { engine: &mut engine, tok: &tok, opts, log }, args, &doc, &parts)
         }
     }
     let load = LoadArgs { slots: 1, ..load.clone() };
-    let md = with_model(&load, Job(args, tok, doc, parts))?;
+    let md = with_model(&load, Job(args, tok, doc, parts, log))?;
     match &args.out {
         Some(p) => {
             std::fs::write(p, &md)?;
@@ -155,7 +174,10 @@ pub(crate) fn split(sections: &[Section], limit: usize, count: &dyn Fn(&str) -> 
         *tokens = 0;
     };
     for (label, t, n) in pieces {
-        if tokens > 0 && tokens + n > cap {
+        // (a part is closed when the next piece would pass `cap`, unless it is still tiny, as a
+        // chapter's number alone, and the two fit in `limit`)
+        let tiny = tokens < cap / 4 && tokens + n <= limit;
+        if tokens > 0 && tokens + n > cap && !tiny {
             close(&mut first, &last, &mut text, &mut tokens);
         }
         if first.is_none() {
@@ -212,17 +234,25 @@ pub(crate) struct GenOpts {
     pub seed: u64,
 }
 
-/// Generation of one reply at a time on the engine.
+/// Generation of one reply at a time on the engine (each recorded in `log`, if any).
 pub(crate) struct Gen<'a, B: QwenOps> {
     pub engine: &'a mut Engine<B>,
     pub tok: &'a Tokenizer,
     pub opts: GenOpts,
+    pub log: Option<RunLog>,
 }
 
 impl<B: QwenOps> Gen<'_, B> {
     /// The reply to `user` (after the system prompt), its thinking left out, and the seconds
-    /// it took; with `echo` it goes to stderr as it comes.
-    pub fn ask(&mut self, user: &str, max_new: usize, echo: bool) -> Result<(String, f64)> {
+    /// it took; with `echo` it goes to stderr as it comes. `kind` and `label` name the call in
+    /// the log.
+    pub fn ask(
+        &mut self,
+        user: &str,
+        max_new: usize,
+        echo: bool,
+        (kind, label): (&str, &str),
+    ) -> Result<(String, f64)> {
         let tok = self.tok;
         let format = yaxen_qwen35::Format::of(&self.engine.model.cfg);
         let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
@@ -235,15 +265,18 @@ impl<B: QwenOps> Gen<'_, B> {
             seed: self.opts.seed,
             ..SamplerConfig::default()
         };
+        let prompt_tokens = prompt.len();
         let (tx, rx) = std::sync::mpsc::channel();
         self.engine.submit(Request { prompt, sampler, max_new, stop }, Box::new(move |ev| tx.send(ev).is_ok()));
         let start = Instant::now();
+        let mut first = None;
         let (mut out, mut dec) = (Vec::new(), StreamDecoder::new());
         while self.engine.busy() {
             self.engine.step()?;
             for ev in rx.try_iter() {
                 match ev {
                     Event::Token(t) => {
+                        first.get_or_insert_with(|| start.elapsed().as_secs_f64());
                         out.push(t);
                         if echo {
                             eprint!("{}", dec.push(tok, t, false));
@@ -259,7 +292,19 @@ impl<B: QwenOps> Gen<'_, B> {
         }
         let text = tok.decode(&out, true);
         let reply = format.split_reasoning(&text).1;
-        Ok((reply, start.elapsed().as_secs_f64()))
+        let total_s = start.elapsed().as_secs_f64();
+        if let Some(log) = &mut self.log {
+            log.record(&Reply {
+                kind,
+                label,
+                prompt_tokens,
+                output_tokens: out.len(),
+                chars: reply.chars().count(),
+                first_s: first.unwrap_or(total_s),
+                total_s,
+            })?;
+        }
+        Ok((reply, total_s))
     }
 }
 
@@ -285,7 +330,7 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
             extra(args),
             parts[0].text
         );
-        let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), false)?;
+        let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), false, ("whole", ""))?;
         eprintln!("[the whole, {} tokens: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count());
         md.push_str(&s);
         md.push('\n');
@@ -303,7 +348,7 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
             extra(args),
             p.text
         );
-        let (s, secs) = g.ask(&user, max_new(args, args.part_chars), false)?;
+        let (s, secs) = g.ask(&user, max_new(args, args.part_chars), false, ("part", &p.label))?;
         eprintln!(
             "[{}/{}] {}: {} tokens -> {} characters ({secs:.1} s)",
             i + 1,
@@ -326,7 +371,7 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
                 whole(args.summary_chars),
                 extra(args)
             );
-            let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), false)?;
+            let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), false, ("whole", ""))?;
             eprintln!("[the whole from {} summaries: {} characters in {secs:.1} s]", level.len(), s.chars().count());
             md.push_str("## 全体\n\n");
             md.push_str(&s);
@@ -349,7 +394,7 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
                 extra(args),
                 grp.text
             );
-            let (s, secs) = g.ask(&user, max_new(args, args.part_chars * 2), false)?;
+            let (s, secs) = g.ask(&user, max_new(args, args.part_chars * 2), false, ("group", &grp.label))?;
             eprintln!("[{}: {} characters in {secs:.1} s]", grp.label, s.chars().count());
             next.push((grp.label.clone(), s));
         }
@@ -371,6 +416,10 @@ mod tests {
         // (a character a token)
         let count = |s: &str| s.chars().count();
         let secs = [sec("一", "aaaa"), sec("二", "bbb"), sec("三", "cc"), sec("四", "dddddddddd")];
+        // (a chapter's number alone goes with what follows)
+        let lone = [sec("一", "x"), sec("二", "yyyyyyyy"), sec("三", "zzzzzzzz")];
+        let got: Vec<usize> = split(&lone, 10, &count).iter().map(|p| p.tokens).collect();
+        assert_eq!(got, [9, 8]);
         let parts = split(&secs, 8, &count);
         let got: Vec<(&str, usize)> = parts.iter().map(|p| (p.label.as_str(), p.tokens)).collect();
         assert_eq!(got, [("一 〜 二", 7), ("三", 2), ("四 (1)", 8), ("四 (2)", 2)]);
