@@ -543,7 +543,7 @@ pub(crate) struct Shape {
 
 /// Passes of up to this many rows have their kernels compiled ahead of use. Longer ones
 /// take the kernels of a shorter pass: the GEMMs' tiles and rests repeat every 128 rows.
-const AHEAD_ROWS: usize = 256;
+pub(crate) const AHEAD_ROWS: usize = 256;
 
 /// The kernels the matrix products over `shapes` take (their [`steps`]), as plain
 /// products and as GLUs, in passes of any size, with `gemm` and `gemv`.

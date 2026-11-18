@@ -395,6 +395,15 @@ var<workgroup> mst: array<f32, {G}>;
 var<workgroup> lst: array<f32, {G}>;
 var<workgroup> slots: array<u32, 32>;
 
+// Keys per split: `span`, or with 0 the row's own (its `keys` in about 256 / nkv splits of at
+// least 256, as the host splits a pass of one row): the row's splits are then those it has
+// alone, whatever the other rows of the pass (the extra splits are empty, weighted 0).
+fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
+    if (span > 0u) { return span; }
+    let ns = max(1u, min((256u + nkv - 1u) / nkv, (keys + 255u) / 256u));
+    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let kvh = wg.x / p.nsplit;
@@ -407,8 +416,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
     if (li < G) { mst[li] = -3.0e38; lst[li] = 0.0; }
     let len = m.x + 1u;
-    let k0 = max(sp * p.span, p.first);
-    let k1 = min(len, sp * p.span + p.span);
+    let span = row_span(p.span, len, p.nkv);
+    let k0 = max(sp * span, p.first);
+    let k1 = min(len, sp * span + span);
     let key = li / 8u;
     let sl = li % 8u;
     ACC_DECL
@@ -513,6 +523,15 @@ const BC: u32 = 32u;
 @group(0) @binding(7) var<storage, read> tiles: array<vec4<u32>>;
 var<workgroup> ks: array<vec4<f32>, 2048>;
 var<workgroup> slots: array<u32, 32>;
+
+// Keys per split: `span`, or with 0 the row's own (its `keys` in about 256 / nkv splits of at
+// least 256, as the host splits a pass of one row): the row's splits are then those it has
+// alone, whatever the other rows of the pass (the extra splits are empty, weighted 0).
+fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
+    if (span > 0u) { return span; }
+    let ns = max(1u, min((256u + nkv - 1u) / nkv, (keys + 255u) / 256u));
+    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
+}
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -1174,6 +1193,15 @@ var<workgroup> mst: array<f32, {G}>;
 var<workgroup> lst: array<f32, {G}>;
 var<workgroup> slots: array<u32, 32>;
 
+// Keys per split: `span`, or with 0 the row's own (its `keys` in about 256 / nkv splits of at
+// least 256, as the host splits a pass of one row): the row's splits are then those it has
+// alone, whatever the other rows of the pass (the extra splits are empty, weighted 0).
+fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
+    if (span > 0u) { return span; }
+    let ns = max(1u, min((256u + nkv - 1u) / nkv, (keys + 255u) / 256u));
+    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let kvh = wg.x / p.nsplit;
@@ -1187,8 +1215,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     if (li < G) { mst[li] = -3.0e38; lst[li] = 0.0; }
     let len = m.x + 1u;
     let base = select(0u, len - p.window, p.window > 0u && len > p.window);
-    let k0 = max(base + sp * p.span, p.first);
-    let k1 = min(len, base + sp * p.span + p.span);
+    let span = row_span(p.span, len - base, p.nkv);
+    let k0 = max(base + sp * span, p.first);
+    let k1 = min(len, base + sp * span + span);
     let key = li / 8u;
     let sl = li % 8u;
     ACC_DECL

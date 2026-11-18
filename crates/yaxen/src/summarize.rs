@@ -6,26 +6,26 @@
 //! whole (in rounds, if they are too long for one prompt). A document of one part is
 //! summarized in one prompt.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::Args;
 use yaxen_qwen35::chat::{ChatOptions, Message, render};
-use yaxen_qwen35::engine::{Engine, Event, Request};
+use yaxen_qwen35::engine::{Engine, Request};
 use yaxen_qwen35::{QwenOps, SamplerConfig, Tokenizer};
 
 use crate::LoadArgs;
+use crate::batch::EngineClient;
 use crate::doc::{self, Document, Section};
 use crate::load::{OnModel, with_model};
 use crate::runlog::{Reply, RunLog};
 
 #[derive(Args, Clone)]
 pub struct SummarizeArgs {
-    /// The document: `.pdf` (its text, through poppler's `pdftotext`), `.epub`, or a UTF-8
-    /// text file (an OCR's output, for instance).
-    pub file: PathBuf,
+    /// The documents: `.pdf` (its text, through poppler's `pdftotext`), `.epub`, or a UTF-8
+    /// text file (an OCR's output, for instance). Many are read side by side (`--parallel`).
+    #[arg(required = true)]
+    pub files: Vec<PathBuf>,
     /// Tokens of the document in one part (the model reads each part in one prompt).
     #[arg(long, default_value_t = 12000)]
     pub part_tokens: usize,
@@ -45,9 +45,15 @@ pub struct SummarizeArgs {
     pub temp: f32,
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
-    /// Write the Markdown here instead of to stdout.
+    /// Write the Markdown here instead of to stdout (one file).
     #[arg(long, short)]
     pub out: Option<PathBuf>,
+    /// Write each document's Markdown into this directory, as `NAME.summary.md`.
+    #[arg(long)]
+    pub out_dir: Option<PathBuf>,
+    /// Leave out the documents whose output exists (to go on with a run that stopped).
+    #[arg(long)]
+    pub skip_existing: bool,
     /// Only show the parts the document is read in (without loading the model).
     #[arg(long)]
     pub dry_run: bool,
@@ -55,7 +61,8 @@ pub struct SummarizeArgs {
     /// first token and in all, the model and settings).
     #[arg(long)]
     pub log: Option<PathBuf>,
-    /// Summarize up to this many parts side by side (the KV cache holds them all: as many as
+    /// Summarize up to this many parts side by side (and with many files, as many documents at
+    /// a time) (the KV cache holds them all: as many as
     /// `--kv-tokens` has room for). A pass of N rows reads the weights once: 2 rows take 1.25
     /// (35B-A3B) to 1.35 (Gemma 4) times one's, about one's on dense models.
     #[arg(long, default_value_t = 1)]
@@ -73,22 +80,25 @@ pub(crate) struct Part {
 const SYSTEM: &str = "あなたは文書を正確に要約するアシスタントです。本文に書かれていないことは書かず、固有名詞や数値は本文のとおりに書いてください。";
 
 pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
-    let doc = doc::open(&args.file)?;
     let tok = yaxen_qwen35::repl::tokenizer(&load.model)?;
-    let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
-    let total: usize = parts.iter().map(|p| p.tokens).sum();
-    eprintln!(
-        "[{}: 「{}」, {} sections, {total} tokens in {} part{}]",
-        args.file.display(),
-        doc.title,
-        doc.sections.len(),
-        parts.len(),
-        if parts.len() == 1 { "" } else { "s" }
-    );
+    let many = args.files.len() > 1;
+    ensure!(!(many && args.out.is_some()), "-o is for one file; give --out-dir for many");
     if args.dry_run {
-        for (i, p) in parts.iter().enumerate() {
-            let head: String = p.text.chars().take(60).collect::<String>().replace('\n', " ");
-            println!("{}. {} ({} tokens): {head}…", i + 1, p.label, p.tokens);
+        for f in &args.files {
+            let doc = doc::open(f)?;
+            let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+            let total: usize = parts.iter().map(|p| p.tokens).sum();
+            println!(
+                "{}: 「{}」, {} sections, {total} tokens in {} parts",
+                f.display(),
+                doc.title,
+                doc.sections.len(),
+                parts.len()
+            );
+            for (i, p) in parts.iter().enumerate() {
+                let head: String = p.text.chars().take(60).collect::<String>().replace('\n', " ");
+                println!("{}. {} ({} tokens): {head}…", i + 1, p.label, p.tokens);
+            }
         }
         return Ok(());
     }
@@ -99,44 +109,81 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
         "a part of {} tokens and its summary need --kv-tokens of at least {need}",
         args.part_tokens
     );
+    let todo = crate::batch::outputs(
+        &args.files,
+        args.out.as_deref(),
+        args.out_dir.as_deref(),
+        "summary",
+        args.skip_existing,
+    )?;
+    if todo.is_empty() {
+        eprintln!("[nothing to do: every output exists]");
+        return Ok(());
+    }
+    struct Job<'a>(&'a SummarizeArgs, &'a LoadArgs, Tokenizer, Vec<(PathBuf, Option<PathBuf>)>, bool);
+    impl OnModel for Job<'_> {
+        type Out = Vec<Result<()>>;
+        fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<Vec<Result<()>>> {
+            let Job(args, load, tok, todo, many) = self;
+            let parallel = engine.max_active;
+            let workers = if many { parallel } else { 1 };
+            crate::batch::run(&mut engine, todo, workers, |client, (file, out)| {
+                let name = many.then(|| file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
+                let r = summarize_file(client, &tok, args, load, &file, out.as_deref(), parallel, name.clone());
+                if let (Err(e), Some(n)) = (&r, &name) {
+                    eprintln!("[{n}] failed: {e:#}");
+                }
+                r
+            })
+        }
+    }
+    let slots = fit_parallel(args.parallel, need, load.kv_tokens);
+    let load2 = LoadArgs { slots, snapshots: 0, ..load.clone() };
+    let results = with_model(&load2, Job(args, load, tok, todo, many))?;
+    crate::batch::finish(results)
+}
+
+/// One document: its parts, their summaries, the whole, written to `out` (or stdout).
+#[allow(clippy::too_many_arguments)]
+fn summarize_file(
+    client: &EngineClient,
+    tok: &Tokenizer,
+    args: &SummarizeArgs,
+    load: &LoadArgs,
+    file: &Path,
+    out: Option<&Path>,
+    parallel: usize,
+    name: Option<String>,
+) -> Result<()> {
+    let doc = doc::open(file)?;
+    let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+    let total: usize = parts.iter().map(|p| p.tokens).sum();
     let log = match &args.log {
         Some(p) => Some(RunLog::open(
             p,
             "summarize",
-            &args.file,
+            file,
             load,
             serde_json::json!({
                 "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed,
                 "part_tokens": args.part_tokens, "part_chars": args.part_chars, "summary_chars": args.summary_chars, "doc_tokens": total,
-                "parts": parts.len(), "parallel": args.parallel,
+                "parts": parts.len(), "parallel": parallel,
             }),
         )?),
         None => None,
     };
-    struct Job<'a>(&'a SummarizeArgs, Tokenizer, Document, Vec<Part>, Option<RunLog>);
-    impl OnModel for Job<'_> {
-        type Out = String;
-        fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<String> {
-            let Job(args, tok, doc, parts, log) = self;
-            let opts = GenOpts { system: SYSTEM.into(), think: args.think, temp: args.temp, seed: args.seed };
-            let parallel = engine.max_active;
-            summarize(&mut Gen { engine: &mut engine, tok: &tok, opts, log, parallel }, args, &doc, &parts)
-        }
-    }
-    let slots = fit_parallel(args.parallel, need, load.kv_tokens);
-    let load = LoadArgs { slots, snapshots: 0, ..load.clone() };
-    let md = with_model(&load, Job(args, tok, doc, parts, log))?;
-    match &args.out {
-        Some(p) => {
-            std::fs::write(p, &md)?;
-            eprintln!("[written to {}]", p.display());
-        }
-        None => {
-            print!("{md}");
-            std::io::stdout().flush()?;
-        }
-    }
-    Ok(())
+    let opts = GenOpts { system: SYSTEM.into(), think: args.think, temp: args.temp, seed: args.seed };
+    let mut g = Gen { client, tok, opts, log, parallel, name };
+    g.note(&format!(
+        "[{}: 「{}」, {} sections, {total} tokens in {} part{}]",
+        file.display(),
+        doc.title,
+        doc.sections.len(),
+        parts.len(),
+        if parts.len() == 1 { "" } else { "s" }
+    ));
+    let md = summarize(&mut g, args, file, &doc, &parts)?;
+    crate::batch::write_out(&g, out, &md)
 }
 
 /// `parallel` capped to what `kv_tokens` holds of prompts needing `need` tokens each (with a
@@ -251,17 +298,28 @@ pub(crate) struct GenOpts {
     pub seed: u64,
 }
 
-/// Generation of one reply at a time on the engine (each recorded in `log`, if any).
-pub(crate) struct Gen<'a, B: QwenOps> {
-    pub engine: &'a mut Engine<B>,
+/// The replies of a document, asked through an engine shared with the other documents (each
+/// recorded in `log`, if any).
+pub(crate) struct Gen<'a> {
+    pub client: &'a EngineClient,
     pub tok: &'a Tokenizer,
     pub opts: GenOpts,
     pub log: Option<RunLog>,
     /// Replies generated side by side at most (the engine's slots).
     pub parallel: usize,
+    /// The document's name before the notes on stderr, when many are read at once.
+    pub name: Option<String>,
 }
 
-impl<B: QwenOps> Gen<'_, B> {
+impl Gen<'_> {
+    /// A note on stderr (with the document's name when many are read at once).
+    pub fn note(&self, msg: &str) {
+        match &self.name {
+            Some(n) => eprintln!("[{n}] {msg}"),
+            None => eprintln!("{msg}"),
+        }
+    }
+
     /// The reply to `user` (after the system prompt), its thinking left out, and the seconds
     /// it took. `kind` and `label` name the call in the log.
     pub fn ask(&mut self, user: &str, max_new: usize, (kind, label): (&str, &str)) -> Result<(String, f64)> {
@@ -279,7 +337,7 @@ impl<B: QwenOps> Gen<'_, B> {
     /// results as alone. With the seconds each took from the submission.
     pub fn ask_many(&mut self, asks: &[Ask]) -> Result<Vec<(String, f64)>> {
         let tok = self.tok;
-        let format = yaxen_qwen35::Format::of(&self.engine.model.cfg);
+        let format = self.client.format;
         let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
         let opts = ChatOptions { format, enable_thinking: self.opts.think, ..Default::default() };
         let sampler = SamplerConfig {
@@ -289,55 +347,35 @@ impl<B: QwenOps> Gen<'_, B> {
             seed: self.opts.seed,
             ..SamplerConfig::default()
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut prompt_tokens = Vec::new();
-        for (i, a) in asks.iter().enumerate() {
+        let mut reqs = Vec::new();
+        for a in asks {
             let prompt = tok.encode(&render(&[Message::system(&self.opts.system), Message::user(&a.user)], &opts)?);
-            prompt_tokens.push(prompt.len());
-            let tx = tx.clone();
-            let req = Request { prompt, sampler: sampler.clone(), max_new: a.max_new, stop: stop.clone() };
-            self.engine.submit(req, Box::new(move |ev| tx.send((i, ev)).is_ok()));
+            reqs.push(Request { prompt, sampler: sampler.clone(), max_new: a.max_new, stop: stop.clone() });
         }
-        let start = Instant::now();
+        let prompt_tokens: Vec<usize> = reqs.iter().map(|r| r.prompt.len()).collect();
+        let outcomes = self.client.call(reqs)?;
         let n = asks.len();
-        let (mut out, mut first, mut done) = (vec![Vec::new(); n], vec![None; n], vec![None; n]);
-        while self.engine.busy() {
-            self.engine.step()?;
-            for (i, ev) in rx.try_iter() {
-                match ev {
-                    Event::Token(t) => {
-                        first[i].get_or_insert_with(|| start.elapsed().as_secs_f64());
-                        out[i].push(t);
-                    }
-                    Event::Error(e) => anyhow::bail!("{e}"),
-                    Event::Done { .. } => done[i] = Some(start.elapsed().as_secs_f64()),
-                }
-            }
-        }
         let mut replies = Vec::with_capacity(n);
-        for (i, a) in asks.iter().enumerate() {
-            let text = tok.decode(&out[i], true);
+        for (i, (a, o)) in asks.iter().zip(outcomes).enumerate() {
+            let text = tok.decode(&o.tokens, true);
             let reply = format.split_reasoning(&text).1;
-            let total_s = done[i].unwrap_or_else(|| start.elapsed().as_secs_f64());
             if let Some(log) = &mut self.log {
                 log.record(&Reply {
                     kind: &a.kind,
                     label: &a.label,
                     prompt_tokens: prompt_tokens[i],
-                    output_tokens: out[i].len(),
+                    output_tokens: o.tokens.len(),
                     chars: reply.chars().count(),
-                    first_s: first[i].unwrap_or(total_s),
-                    total_s,
+                    first_s: o.first_s.unwrap_or(o.total_s),
+                    total_s: o.total_s,
                     together: n,
                 })?;
             }
-            replies.push((reply, total_s));
+            replies.push((reply, o.total_s));
         }
         Ok(replies)
     }
-}
 
-impl<B: QwenOps> Gen<'_, B> {
     /// The replies to `asks`: one at a time (each timed alone), or with `parallel` > 1 all
     /// submitted together ([`Gen::ask_many`]: the engine generates up to its slots side by side).
     pub fn ask_each(&mut self, asks: &[Ask]) -> Result<Vec<(String, f64)>> {
@@ -361,9 +399,9 @@ fn extra(args: &SummarizeArgs) -> String {
     args.instruction.as_ref().map_or(String::new(), |i| format!("\n{i}"))
 }
 
-fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, parts: &[Part]) -> Result<String> {
+fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, parts: &[Part]) -> Result<String> {
     let title = &doc.title;
-    let name = args.file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let name = file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let total: usize = parts.iter().map(|p| p.tokens).sum();
     let whole = |chars: usize| {
         format!(
@@ -380,7 +418,7 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
             parts[0].text
         );
         let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), ("whole", ""))?;
-        eprintln!("[the whole, {} tokens: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count());
+        g.note(&format!("[the whole, {} tokens: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count()));
         md.push_str(&s);
         md.push('\n');
         return Ok(md);
@@ -407,14 +445,14 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
     let mut sums: Vec<(String, String)> = Vec::new();
     for (i, (s, secs)) in g.ask_each(&asks)?.into_iter().enumerate() {
         let p = &parts[i];
-        eprintln!(
+        g.note(&format!(
             "[{}/{}] {}: {} tokens -> {} characters ({secs:.1} s)",
             i + 1,
             parts.len(),
             p.label,
             p.tokens,
             s.chars().count()
-        );
+        ));
         sums.push((p.label.clone(), s));
     }
     // The whole from the parts' summaries; in rounds while they are too long for one prompt.
@@ -430,7 +468,11 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
                 extra(args)
             );
             let (s, secs) = g.ask(&user, max_new(args, args.summary_chars), ("whole", ""))?;
-            eprintln!("[the whole from {} summaries: {} characters in {secs:.1} s]", level.len(), s.chars().count());
+            g.note(&format!(
+                "[the whole from {} summaries: {} characters in {secs:.1} s]",
+                level.len(),
+                s.chars().count()
+            ));
             md.push_str("## 全体\n\n");
             md.push_str(&s);
             md.push_str("\n\n## 部分ごとの要約\n");
@@ -460,7 +502,7 @@ fn summarize<B: QwenOps>(g: &mut Gen<B>, args: &SummarizeArgs, doc: &Document, p
             .collect();
         let mut next = Vec::new();
         for (grp, (s, secs)) in groups.iter().zip(g.ask_each(&asks)?) {
-            eprintln!("[{}: {} characters in {secs:.1} s]", grp.label, s.chars().count());
+            g.note(&format!("[{}: {} characters in {secs:.1} s]", grp.label, s.chars().count()));
             next.push((grp.label.clone(), s));
         }
         ensure!(next.len() < level.len(), "the summaries do not get shorter");

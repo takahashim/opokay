@@ -63,6 +63,25 @@ impl Gpu {
         self.record(x, m, &steps)
     }
 
+    /// [`Gpu::matmul`] with each row's result as it is alone, whatever the other rows of the
+    /// pass (the f32 GEMV of `gemv_f32` up to 16 rows, kept for the small routers of the
+    /// mixtures of experts: on the other f32 kernels a row's bits change with the pass, and a
+    /// router's with them the experts and the rest; HISTORY 8.54).
+    pub(crate) fn matmul_rows_alone(&mut self, x: &Tensor, w: &Weight, gemv: Gemv) -> Tensor {
+        let m = w.matrix();
+        assert_eq!(x.cols, m.k, "matmul inner dim");
+        let tuning = self.rows_alone_tuning();
+        let steps = steps::matmul(&self.case(x, m, gemv), &self.caps, &tuning);
+        self.record(x, m, &steps)
+    }
+
+    /// The tuning of [`Gpu::matmul_rows_alone`].
+    pub(crate) fn rows_alone_tuning(&self) -> crate::device::Tuning {
+        let mut t = self.tuning.clone();
+        t.gemv_f32 = true;
+        t
+    }
+
     /// `swiglu(x · w^T)` of a fused gate/up matrix.
     pub(crate) fn matmul_glu(&mut self, x: &Tensor, w: &Weight, gemv: Gemv) -> Tensor {
         let m = w.matrix();

@@ -61,7 +61,7 @@ impl Gpu {
             gu.fmt.gemv_int().is_some() && dn.fmt.gemv_int().is_some(),
             "experts in a format the integer GEMV reads"
         );
-        let logits = self.matmul(router_x, router, gemv);
+        let logits = self.matmul_rows_alone(router_x, router, gemv);
         let pairs = rows * used;
         let ids = self.tensor(pairs, 1);
         let wts = self.tensor(pairs + rows, 1);
@@ -151,7 +151,14 @@ impl Gpu {
     }
 
     /// The kernels [`Gpu::moe`] takes for experts `gu` and `dn` in passes of any size.
-    pub(crate) fn moe_kernels(&self, gu: &crate::Matrix, dn: &crate::Matrix, gelu: bool) -> Vec<KernelId> {
+    pub(crate) fn moe_kernels(
+        &self,
+        router: &crate::Matrix,
+        gu: &crate::Matrix,
+        dn: &crate::Matrix,
+        gelu: bool,
+        decode: crate::Gemv,
+    ) -> Vec<KernelId> {
         let (rw, ff) = (self.tuning.gemvi_rows, dn.k);
         let half = ff <= 512;
         let gemv = |fmt, glu, tile, half, gelu| KernelId::GemvMoe { fmt, planes: PLANES, rw, glu, tile, half, gelu };
@@ -165,6 +172,17 @@ impl Gpu {
             gemv(gu.fmt, true, TILE, false, gelu),
             gemv(dn.fmt, false, TILE, half, false),
         ];
+        // (the router's kernels as `matmul_rows_alone` takes them, in passes of any size)
+        let tuning = self.rows_alone_tuning();
+        for t in 1..=crate::kernels::AHEAD_ROWS {
+            let case =
+                crate::plan::MatmulCase { t, n: router.n, k: router.k, fmt: router.fmt, gemm: self.gemm, gemv: decode };
+            for id in crate::steps::matmul(&case, &self.caps, &tuning).kernels() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
         if gu.fmt.gemm_int().is_some() && dn.fmt.gemm_int().is_some() {
             let glu = if ff.is_multiple_of(32) { if gelu { 2 } else { 1 } } else { 0 };
             ids.extend([

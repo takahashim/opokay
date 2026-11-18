@@ -9,6 +9,7 @@
 //! of Gemma 4 26B-A4B). The model
 //! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
 
+mod batch;
 mod doc;
 mod load;
 mod review;

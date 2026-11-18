@@ -100,6 +100,18 @@ fn vector(w: &Weight) -> &Buf {
     }
 }
 
+/// The split of a pass's `keys` (its longest row's) for the split attention: `(splits, keys
+/// per split)`. Passes of decode rows (up to `TILE_MIN_ROWS`) give 0 keys per split: each row
+/// takes its own span in the kernel (`row_span`), the one it has alone, so that its splits and
+/// its rounding do not depend on the other rows (HISTORY 8.54); `splits` is then the longest
+/// row's. Longer passes take fewer splits as they have more rows.
+fn split_keys(keys: usize, nkv: usize, t: usize, target_wgs: usize, min_span: usize) -> (usize, usize) {
+    let nsplit = target_wgs.div_ceil(nkv * if t <= TILE_MIN_ROWS { 1 } else { t }).min(keys.div_ceil(min_span)).max(1);
+    let span = keys.div_ceil(nsplit).next_multiple_of(32);
+    let nsplit = keys.div_ceil(span);
+    if t <= TILE_MIN_ROWS { (nsplit, 0) } else { (nsplit, span) }
+}
+
 impl QwenGpu {
     /// The kernels the layers of `cfg` take besides the matrix products, in passes of any size
     /// (as `attention` and `gated_attention` choose them).
@@ -170,7 +182,7 @@ impl QwenOps for QwenGpu {
     }
 
     fn loaded_moe(&mut self, w: &MoeWeights<Weight>) {
-        self.gpu.note_moe(&w.gate_up, &w.down, w.act == Act::Gelu);
+        self.gpu.note_moe(&w.router, &w.gate_up, &w.down, w.act == Act::Gelu);
     }
 
     fn load_router(&mut self, t: &TensorRef) -> Result<Weight> {
@@ -430,7 +442,16 @@ impl QwenOps for QwenGpu {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
             let runs = g.meta_buf(MetaBuf::QwRuns);
-            g.dispatch(KernelId::QwVTail, &[&vc, &rows, &runs, &pages], &[(kvd / 2) as u32, 0], (self.runs as u32, 1));
+            // (K's tail too: a block's slots past the sequence hold what an earlier sequence left,
+            // which moved the scores' rounding, so that a reply depended on what ran before it)
+            for c in [&vc, &kc] {
+                g.dispatch(
+                    KernelId::QwVTail,
+                    &[c, &rows, &runs, &pages],
+                    &[(kvd / 2) as u32, 0],
+                    (self.runs as u32, 1),
+                );
+            }
             g.dispatch(
                 KernelId::QwAttnCoop { hd },
                 &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles, qh.buf()],
@@ -443,9 +464,7 @@ impl QwenOps for QwenGpu {
         const TARGET_WGS: usize = 256;
         const MIN_SPAN: usize = 256;
         let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
-        let nsplit = TARGET_WGS.div_ceil(nkv * t).min(keys.div_ceil(MIN_SPAN)).max(1);
-        let span = keys.div_ceil(nsplit).next_multiple_of(32);
-        let nsplit = keys.div_ceil(span);
+        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, MIN_SPAN);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
         } else {
@@ -588,12 +607,15 @@ impl QwenOps for QwenGpu {
             // side: those of a KV head read the same keys at about the same time)
             let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
             let runs = g.meta_buf(MetaBuf::QwRuns);
-            g.dispatch(
-                KernelId::QwVTail,
-                &[&vc, &rows, &runs, &pages],
-                &[(nkv * hd / 2) as u32, first_key as u32],
-                (self.runs as u32, 1),
-            );
+            // (K's tail too: see `attention`)
+            for c in [&vc, &kc] {
+                g.dispatch(
+                    KernelId::QwVTail,
+                    &[c, &rows, &runs, &pages],
+                    &[(nkv * hd / 2) as u32, first_key as u32],
+                    (self.runs as u32, 1),
+                );
+            }
             g.dispatch(
                 KernelId::QwAttnCoop { hd: 256 },
                 &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles, qh.buf()],
@@ -617,9 +639,7 @@ impl QwenOps for QwenGpu {
         const TARGET_WGS: usize = 256;
         const MIN_SPAN: usize = 256;
         let keys = g.pass.max_pos + 1;
-        let nsplit = TARGET_WGS.div_ceil(nkv * t).min(keys.div_ceil(MIN_SPAN)).max(1);
-        let span = keys.div_ceil(nsplit).next_multiple_of(32);
-        let nsplit = keys.div_ceil(span);
+        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, MIN_SPAN);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
         } else {

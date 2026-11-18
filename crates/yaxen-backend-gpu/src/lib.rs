@@ -407,11 +407,12 @@ impl GpuBackend {
     /// Notes a mixture of experts' matrices: `precompile` compiles the kernels of its passes
     /// instead of the plain products' over them (which it never takes). Compiled on first use,
     /// the experts' two GEMMs took 37 ms of Gemma 4's first prefill of 512 rows (HISTORY 8.43).
-    pub fn note_moe(&mut self, gate_up: &Weight, down: &Weight, gelu: bool) {
-        let (Weight::Matrix(gu), Weight::Matrix(dn)) = (gate_up, down) else { return };
+    pub fn note_moe(&mut self, router: &Weight, gate_up: &Weight, down: &Weight, gelu: bool) {
+        let (Weight::Matrix(r), Weight::Matrix(gu), Weight::Matrix(dn)) = (router, gate_up, down) else { return };
         self.shapes
             .retain(|s| *s != Shape { fmt: gu.fmt, n: gu.n, k: gu.k } && *s != Shape { fmt: dn.fmt, n: dn.n, k: dn.k });
-        let ids = self.g().moe_kernels(gu, dn, gelu);
+        let gemv = self.gemv;
+        let ids = self.g().moe_kernels(r, gu, dn, gelu, gemv);
         for id in ids {
             if !self.moe_kernels.contains(&id) {
                 self.moe_kernels.push(id);
