@@ -354,6 +354,13 @@ impl GpuBackend {
 
     /// Compiles the kernels the model loaded through this handle will use (those that are
     /// otherwise compiled on first use). Call after loading, with the kinds selected.
+    /// Compiles `ids` now if they are not yet (on all cores).
+    pub(crate) fn compile_ahead(&self, ids: &[kernels::KernelId], what: &str) {
+        let mut g = self.g();
+        let g = &mut *g;
+        g.kernels.compile_ahead(&g.rec.dev, &g.caps, &g.tuning, ids, what);
+    }
+
     pub fn precompile(&self) {
         self.g().precompile(&self.shapes, self.gemv, &self.moe_kernels);
     }

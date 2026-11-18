@@ -100,6 +100,61 @@ fn vector(w: &Weight) -> &Buf {
     }
 }
 
+impl QwenGpu {
+    /// The kernels the layers of `cfg` take besides the matrix products, in passes of any size
+    /// (as `attention` and `gated_attention` choose them).
+    fn layer_kernels(&self, cfg: &Config) -> Vec<KernelId> {
+        let f16 = self.kv_f16;
+        let caps = self.gpu.g().caps.clone();
+        let coop =
+            |hd: usize| caps.subgroups && f16 && self.coop_attention && attn_coop(&caps) && (hd == 256 || hd == 512);
+        let mut ids = Vec::new();
+        let mut add = |id: KernelId| {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        };
+        if cfg.gemma.is_some() {
+            add(KernelId::Scale);
+            add(KernelId::GeluGlu);
+            for i in 0..cfg.num_layers() {
+                let (nkv, hd, _) = cfg.attention_of(i);
+                add(KernelId::GmPrep { f16 });
+                add(KernelId::GmAttention { g: cfg.num_heads / nkv, hd, f16 });
+                add(KernelId::GmAttnCombine);
+                if coop(hd) {
+                    add(KernelId::QwVTail);
+                    add(KernelId::QwAttnCoop { hd });
+                }
+            }
+        } else {
+            let (nkv, hd) = (cfg.num_kv_heads, cfg.head_dim);
+            add(KernelId::QwQkPrep { f16 });
+            add(KernelId::QwAttention { g: cfg.num_heads / nkv, hd, f16 });
+            add(KernelId::QwAttnCombine);
+            if coop(hd) && hd == 256 {
+                add(KernelId::QwVTail);
+                add(KernelId::QwAttnCoop { hd });
+            } else if hd == 256 && caps.subgroups && caps.max_workgroup_storage >= ATTN_TILE_BYTES {
+                add(KernelId::QwAttnTile { hd, f16 });
+            }
+            if cfg.layers.contains(&LayerKind::Linear) {
+                for id in [
+                    KernelId::QwConv,
+                    KernelId::QwConvState,
+                    KernelId::QwL2Norm,
+                    KernelId::QwGates,
+                    KernelId::QwRecurrence,
+                    KernelId::QwGatedNorm,
+                ] {
+                    add(id);
+                }
+            }
+        }
+        ids
+    }
+}
+
 impl QwenOps for QwenGpu {
     type Tensor = Tensor;
     type Weight = Weight;
@@ -148,6 +203,8 @@ impl QwenOps for QwenGpu {
     }
 
     fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize) -> Result<QwenStore> {
+        // (the attention and DeltaNet kernels are compiled here, not on first use: Gemma 4's
+        // took 38 ms of its first prefill of 4,096 rows, HISTORY 8.45)
         ensure!(
             cfg.head_dim <= 256 && cfg.head_dim.is_multiple_of(8),
             "head_dim {} (at most 256, a multiple of 8)",
@@ -156,6 +213,8 @@ impl QwenOps for QwenGpu {
         ensure!(cfg.lin_k_dim == 128 && cfg.lin_v_dim == 128, "the recurrence is written for 128x128 states");
         let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
+        let ids = self.layer_kernels(cfg);
+        self.gpu.compile_ahead(&ids, "attention and DeltaNet kernels");
         let kv = self.gpu.new_kv(full, cfg.kv_dim(), kv_pages, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
         let conv_bytes = (slots * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4) as u64;
