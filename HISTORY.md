@@ -1435,3 +1435,17 @@ Gemma 4 の移植などで設計に迷ったときの参照と、ほかの機械
 24.9 ms、`qw_attn_coop_d512` 7.3 ms など、計 37.5 ms)。35B-A3B では `qw_attention_g8_d256_kvh` (3.0 ms)。`QwenGpu::new_store` で
 設定 (層ごとの KV ヘッドとヘッドの大きさ、KV の形式、行列コアの有無) から `attention` と `gated_attention` が選ぶカーネルを
 並べてまとめてコンパイルする (Gemma 7 個 7 ms、35B-A3B 1 個 4 ms)。3 つのモデルとも `qwen_timing` で初回のコンパイルは無くなった。
+
+### 8.46 int8 の行列コアの調査 (2026-11-18)
+
+llama.cpp の `mul_mmq_cm1` のように int8 を行列コアで計算できるかを調べた。
+
+- naga 30 の検証器は行列コアの要素を f16 と f32 に限る (`valid/type.rs`)。WGSL には int8 の型も無い。wgpu-hal 30 も行列コアの
+  構成の一覧で f16、f32、i32、u32 しか wgpu に伝えない。使うなら GLSL を `glslc` で SPIR-V にして `passthrough-shaders` で渡し、
+  `shaderInt8` などの Vulkan の機能を自分で有効にすることになる (Vulkan だけの経路、WebGPU と Metal では使えない)。
+- RADV (780M) は int8 の行列コアを出している (ash で `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`: 16x16x16 の
+  int8 / uint8 の組み合わせ → int32 / uint32、飽和の有無。`shaderInt8`、`storageBuffer8BitAccess` も 1)。
+- 速さ (ash から直接、GLSL を `glslc` で、256 レーン、累積 4 本、16,384 回、384 ワークグループ、8 回、クロックが上がった後):
+  int8 の行列コア 13.9 TOPS、f16 の行列コア 12.6 TFLOPS。int8 の `dot4I8Packed` は 15.1 TOPS (8.37)。
+- 決めたこと: 採らない (推奨、ユーザーに確認中)。RDNA3 の行列コアは int8 でも f16 と同じくらいで、今の 4 つずつの内積より速く
+  ない。今の整数の GEMM (5〜5.6 TOPS) は内積の速さではなく重みの読み込みと準備で頭打ち (8.42)。
