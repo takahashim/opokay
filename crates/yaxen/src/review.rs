@@ -19,7 +19,7 @@ use crate::LoadArgs;
 use crate::doc::{self, Document};
 use crate::load::{OnModel, with_model};
 use crate::runlog::RunLog;
-use crate::summarize::{Gen, GenOpts, Part, split};
+use crate::summarize::{Ask, Gen, GenOpts, Part, fit_parallel, split};
 
 /// The default prompt: a first reading of a technical article for its editor.
 const DEFAULT_PROMPT: &str = include_str!("review_prompt.md");
@@ -55,6 +55,9 @@ pub struct ReviewArgs {
     /// first token and in all, the model and settings).
     #[arg(long)]
     pub log: Option<PathBuf>,
+    /// Read up to this many parts side by side (as `summarize --parallel`).
+    #[arg(long, default_value_t = 1)]
+    pub parallel: usize,
 }
 
 pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
@@ -89,7 +92,7 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
             load,
             serde_json::json!({
                 "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed, "part_tokens": args.part_tokens,
-                "max_tokens": args.max_tokens, "doc_tokens": total, "parts": parts.len(),
+                "max_tokens": args.max_tokens, "doc_tokens": total, "parts": parts.len(), "parallel": args.parallel,
                 "prompt": args.prompt.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
             }),
         )?),
@@ -101,10 +104,12 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
         fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<String> {
             let Job(args, tok, doc, parts, prompt, log) = self;
             let opts = GenOpts { system: prompt, think: args.think, temp: args.temp, seed: args.seed };
-            review(&mut Gen { engine: &mut engine, tok: &tok, opts, log }, args, &doc, &parts)
+            let parallel = engine.max_active;
+            review(&mut Gen { engine: &mut engine, tok: &tok, opts, log, parallel }, args, &doc, &parts)
         }
     }
-    let load = LoadArgs { slots: 1, ..load.clone() };
+    let slots = fit_parallel(args.parallel, need, load.kv_tokens);
+    let load = LoadArgs { slots, snapshots: 0, ..load.clone() };
     let md = with_model(&load, Job(args, tok, doc, parts, prompt, log))?;
     match &args.out {
         Some(p) => {
@@ -127,22 +132,31 @@ fn review<B: QwenOps>(g: &mut Gen<B>, args: &ReviewArgs, doc: &Document, parts: 
     let mut md = format!("# 「{title}」\n\n({name}、{total} トークン)\n\n");
     let body = if parts.len() == 1 {
         let user = format!("以下が対象の文書「{title}」です。指示に従って出力してください。\n\n---\n{}", parts[0].text);
-        let (s, secs) = g.ask(&user, args.max_tokens + think, false, ("whole", ""))?;
+        let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;
         eprintln!("[{} tokens read: {} characters in {secs:.1} s]", parts[0].tokens, s.chars().count());
         s
     } else {
+        let asks: Vec<Ask> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Ask {
+                user: format!(
+                    "以下は対象の文書「{title}」の一部（{}/{}：{}）です。文書は長いので部分ごとに読んでいます。この部分について、\
+                     指示の出力内容の各項目に使えそうな材料（具体的な記述、主張、例、数値、コード、印象的な箇所）を、項目ごとに\
+                     箇条書きのメモにしてください。文書全体についての結論はまだ出さないでください。\n\n---\n{}",
+                    i + 1,
+                    parts.len(),
+                    p.label,
+                    p.text
+                ),
+                max_new: args.max_tokens / 2 + think,
+                kind: "part".into(),
+                label: p.label.clone(),
+            })
+            .collect();
         let mut notes = Vec::new();
-        for (i, p) in parts.iter().enumerate() {
-            let user = format!(
-                "以下は対象の文書「{title}」の一部（{}/{}：{}）です。文書は長いので部分ごとに読んでいます。この部分について、\
-                 指示の出力内容の各項目に使えそうな材料（具体的な記述、主張、例、数値、コード、印象的な箇所）を、項目ごとに\
-                 箇条書きのメモにしてください。文書全体についての結論はまだ出さないでください。\n\n---\n{}",
-                i + 1,
-                parts.len(),
-                p.label,
-                p.text
-            );
-            let (s, secs) = g.ask(&user, args.max_tokens / 2 + think, false, ("part", &p.label))?;
+        for (i, (s, secs)) in g.ask_each(&asks)?.into_iter().enumerate() {
+            let p = &parts[i];
             eprintln!(
                 "[{}/{}] {}: {} tokens -> {} characters of notes ({secs:.1} s)",
                 i + 1,
@@ -158,7 +172,7 @@ fn review<B: QwenOps>(g: &mut Gen<B>, args: &ReviewArgs, doc: &Document, parts: 
              指示に従って出力してください。\n\n---\n{}",
             notes.join("\n\n")
         );
-        let (s, secs) = g.ask(&user, args.max_tokens + think, false, ("whole", ""))?;
+        let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;
         eprintln!("[the whole from {} parts' notes: {} characters in {secs:.1} s]", parts.len(), s.chars().count());
         s
     };

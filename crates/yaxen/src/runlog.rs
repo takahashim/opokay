@@ -31,6 +31,8 @@ pub struct Reply<'a> {
     /// Seconds to the first token (reading the prompt, then one step) and in all.
     pub first_s: f64,
     pub total_s: f64,
+    /// Replies asked for together (`--parallel`): the times run from their submission.
+    pub together: usize,
 }
 
 impl RunLog {
@@ -69,6 +71,7 @@ impl RunLog {
         m.insert("chars".into(), json!(r.chars));
         m.insert("first_token_s".into(), json!(round3(r.first_s)));
         m.insert("total_s".into(), json!(round3(r.total_s)));
+        m.insert("together".into(), json!(r.together));
         // (reading: the prompt over the time to the first token; writing: the other tokens over
         // the rest)
         m.insert("prefill_tok_s".into(), json!(round3(r.prompt_tokens as f64 / r.first_s.max(1e-9))));

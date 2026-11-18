@@ -45,7 +45,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 cargo build --release -p yaxen && ./target/release/yaxen serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
 ./target/release/yaxen summarize MODEL.gguf BOOK.epub -o SUMMARY.md   # PDF / EPUB / テキストの要約 (--dry-run で分け方だけ)
 ./target/release/yaxen review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)
-# (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--mtp 27B.gguf: 27B の MTP の投機)
+# (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分を N 個並べて生成、
+#  --mtp 27B.gguf: 27B の MTP の投機 (1 系列のときだけ))
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer
