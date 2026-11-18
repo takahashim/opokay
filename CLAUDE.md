@@ -13,6 +13,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   文書の「HISTORY 8.12」はこの節。
 - `docs/llama-cpp-baseline.md`: llama.cpp での基準値、GGUF のテンソル構成、変換器が重みに行う変形。
 - `docs/from-yaxus/`: yaxus の設計書と計測の記録 (編集しない。GPU カーネルの経緯はここ)。
+- `docs/rdna3_radeon780m_references.md`: RDNA3 / 780M の一次資料へのリンク集と、資料から読み取った 780M の数値 (8 節)。
 
 ## 現状 (2026-11-18 時点)
 

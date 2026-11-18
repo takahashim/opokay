@@ -20,6 +20,15 @@ Ryzen 7 8745H / Radeon 780M (RDNA3、12 CU、RADV、wave64、`KHR_coopmat` あ�
 `v_pk_fma_f16`) 6.6 TFLOPS、int8 の内積 (`dot4I8Packed` は 1 命令の `v_dot4_i32_iu8`) 15 TOPS、行列コア (16x16x16、f16 → f32)
 14.8 TFLOPS、ワークグループのメモリ 1.9 TB/s (レーンが 128 バイトおきだと 0.26 TB/s)、空のディスパッチ 1.4 µs。
 
+AMD の資料にある 780M の値 (出典とリンクは `docs/rdna3_radeon780m_references.md` の 8 節。測ったものではない): LDS は WGP ごとに
+128 KiB (64 バンク、1 つのワークグループは 64 kB まで)、L2 2 MiB、Graphics L1 256 KiB、L0 のベクトル / スカラのキャッシュ 32 / 16 KiB、
+VGPR ファイル 512 KiB。wave は VGPR 256 本と SGPR 106 本まで、SIMD あたりの wave の枠は 16。wave64 は 1 命令を 2 サイクルで実行し、
+2 命令の同時発行 (VOPD、f32 の FMA や加減乗など) は wave32 だけ。ワークグループは 1 つの WGP にまとめて割り当てられる。待ちの
+カウンタは、バッファの読み込みが VMcnt、LDS とスカラの読み込みが LGKMcnt を共有する。int8 の理論上の演算数は 1 クロック・1 CU
+あたり 512 (4 bit は 1,024 だが Vulkan / WGSL から出せない)。行列コアの命令 (WMMA) は内部で内積の命令を使うので、int8 では
+`dot4I8Packed` と同じ上限になる (実測も 13.9 対 15.1 TOPS、HISTORY 8.46)。推定 (資料に 780M の値が無く、RX 7900 XTX の値から
+割り出したもの): SIMD は 24、SIMD あたりの VGPR は 1,024 で、wave64 で VGPR 128 本のシェーダなら SIMD あたり 4 wave。
+
 ### 1.2 モデル
 
 | | 0.8B / 2B / 4B / 9B (Qwen3.5、`config.json` と GGUF のメタデータ) | 27B (Qwen3.8) |
