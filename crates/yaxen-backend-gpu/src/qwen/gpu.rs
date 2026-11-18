@@ -645,4 +645,8 @@ impl QwenOps for QwenGpu {
     fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
         self.gpu.to_host(x)
     }
+
+    fn to_host2(&mut self, a: &Tensor, b: &Tensor) -> (Vec<f32>, Vec<f32>) {
+        self.gpu.to_host2(a, b)
+    }
 }

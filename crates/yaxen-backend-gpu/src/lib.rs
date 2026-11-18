@@ -560,4 +560,8 @@ impl GpuBackend {
     pub fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
         self.g().to_host(x)
     }
+    /// `to_host` of two tensors after one wait.
+    pub fn to_host2(&mut self, a: &Tensor, b: &Tensor) -> (Vec<f32>, Vec<f32>) {
+        self.g().to_host2(a, b)
+    }
 }

@@ -270,6 +270,19 @@ impl Gpu {
         bytemuck::cast_slice(&b).to_vec()
     }
 
+    /// `to_host` of two tensors after one wait (copied side by side first).
+    #[allow(clippy::wrong_self_convention)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn to_host2(&mut self, a: &Tensor, b: &Tensor) -> (Vec<f32>, Vec<f32>) {
+        let (na, nb) = (a.rows * a.cols, b.rows * b.cols);
+        let c = self.tensor(1, na + nb);
+        let (ab, bb, cb) = (a.buf().clone(), b.buf().clone(), c.buf().clone());
+        self.rec.dev.copy(&ab, 0, &cb, 0, (na * 4) as u64);
+        self.rec.dev.copy(&bb, 0, &cb, (na * 4) as u64, (nb * 4) as u64);
+        let v = self.to_host(&c);
+        (v[..na].to_vec(), v[na..].to_vec())
+    }
+
     /// Greedy token and its softmax probability for every row (two-stage reduction).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn argmax_prob_rows(&mut self, logits: &Tensor) -> Vec<(u32, f32)> {

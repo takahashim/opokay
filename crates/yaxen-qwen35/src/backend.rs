@@ -278,4 +278,8 @@ pub trait QwenOps {
 
     /// Runs what is recorded and reads `x` back.
     fn to_host(&mut self, x: &Self::Tensor) -> Vec<f32>;
+    /// [`QwenOps::to_host`] of two tensors (a GPU reads both after one wait).
+    fn to_host2(&mut self, a: &Self::Tensor, b: &Self::Tensor) -> (Vec<f32>, Vec<f32>) {
+        (self.to_host(a), self.to_host(b))
+    }
 }

@@ -1169,11 +1169,10 @@ fn head_logits<B: QwenOps>(
         return b.to_host(&l);
     };
     let l = b.matmul(x, c);
-    let mut logits = b.to_host(&l);
-    let xh = b.to_host(x);
+    let (mut logits, xh) = b.to_host2(&l, x);
     let (vocab, k) = (t.shape[0], t.shape[1]);
     for (row, h) in logits.chunks_mut(vocab).zip(xh.chunks(k)) {
-        let cand = top_ids(row, CANDIDATES);
+        let cand = top_ids_fast(row, CANDIDATES);
         let exact: Vec<f32> = cand.par_iter().map(|&i| crate::ops::dot(&t.row_f32(i as usize), h)).collect();
         row.fill(f32::NEG_INFINITY);
         for (&i, v) in cand.iter().zip(exact) {
@@ -1181,6 +1180,25 @@ fn head_logits<B: QwenOps>(
         }
     }
     logits
+}
+
+/// [`top_ids`] for long `v`: a threshold from every 32nd value (the `c / 16`-th largest of
+/// them: about `2 c` values above it), then the heap over the values above it only; with fewer
+/// than `c` above, over all of them (the same ids either way).
+fn top_ids_fast(v: &[f32], c: usize) -> Vec<u32> {
+    const STRIDE: usize = 32;
+    let r = c / 16;
+    if r == 0 || v.len() < STRIDE * 4 * c {
+        return top_ids(v, c);
+    }
+    let mut sample: Vec<f32> = v.iter().step_by(STRIDE).copied().collect();
+    let (_, &mut t, _) = sample.select_nth_unstable_by(r, |a, b| b.total_cmp(a));
+    let ids: Vec<u32> = (0..v.len() as u32).filter(|&i| v[i as usize] >= t).collect();
+    if ids.len() < c {
+        return top_ids(v, c);
+    }
+    let vals: Vec<f32> = ids.iter().map(|&i| v[i as usize]).collect();
+    top_ids(&vals, c).into_iter().map(|j| ids[j as usize]).collect()
 }
 
 /// The ids of the `c` largest values of `v` (in no order).
@@ -1277,7 +1295,7 @@ fn gemma_layers<B: QwenOps>(
 
 #[cfg(test)]
 mod tests {
-    use super::top_ids;
+    use super::{top_ids, top_ids_fast};
 
     #[test]
     fn top_ids_are_the_largest() {
@@ -1287,5 +1305,14 @@ mod tests {
         let vals: Vec<f32> = got.iter().map(|&i| v[i as usize]).collect();
         assert_eq!(vals, (990..1000).rev().map(|x| x as f32).collect::<Vec<_>>());
         assert_eq!(top_ids(&v[..5], 10).len(), 5);
+    }
+
+    #[test]
+    fn top_ids_fast_picks_the_same() {
+        let v: Vec<f32> = (0..300_000u64).map(|i| ((i * 2654435761) % 1_000_003) as f32).collect();
+        let (mut a, mut b) = (top_ids(&v, 512), top_ids_fast(&v, 512));
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
     }
 }
