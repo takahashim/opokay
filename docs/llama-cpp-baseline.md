@@ -7,6 +7,9 @@ yaxen の実装前に、llama.cpp で同じモデルを動かして取った値�
 - llama.cpp: `7d7f028` (2026-11-08)、`-DGGML_VULKAN=ON -DGGML_NATIVE=ON`、Release。
   チェックアウトは `~/git/llama.cpp`、ビルドは `build-vulkan/`。
 - デバイス: Radeon 780M (RADV PHOENIX)、`uma: 1`、`fp16: 1`、`int dot: 0`、`matrix cores: KHR_coopmat`、warp size 64。
+  `int dot: 0` は GPU ではなくビルドの都合: システムの `glslc` (shaderc 2023.8) が `GL_EXT_integer_dot_product` に対応せず、
+  CMake の機能テストで整数の経路 (`mul_mmq`、`mul_mmq_cm1`) が外れた。量子化した重みのプリフィルは f16 に戻して行列コアの
+  `mul_mm` で計算している (HISTORY 8.44)。比較の相手はこのビルドのままにする (ユーザーの決定、2026-11-18)。
 - モデル: `unsloth/Qwen3.8-27B-GGUF` の `Qwen3.8-27B-UD-Q4_K_M.gguf` (15.42 GiB、16,564,259,744 バイト)。
 
 ## 速度 (`llama-bench -ngl 99 -p 512 -n 64 -r 2`)
