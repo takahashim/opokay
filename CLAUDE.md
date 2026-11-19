@@ -103,6 +103,8 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
 - ワークグループのメモリで、同じ wave のレーンが 128 バイトおきに読むと 8 重のバンク衝突になる (HISTORY 8.19)。
 - 行列コア (WGSL の cooperative matrix) の演算は、ワークグループで一様な制御の流れの中でしか naga が通さない。780M の行列コアは
   0 との積でも B の値で丸めが変わる (マスクした位置の古い値が漏れる、HISTORY 8.33)。ISA は `RADV_DEBUG=shaders,shaderstats` で見られる。
+- int8 の内積 (`v_dot4_i32_iu8`) は、入力 2 つと累積が別々のレジスタのとき、レジスタの番号の組み合わせで 1 命令 2.0〜4.0 サイクルと
+  変わる (HISTORY 8.61)。合成カーネルの「内積だけ」の速さを内積の上限と読まない。
 - `YAXEN_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
 - `qwen_timing` のプリフィルには、`precompile` に入っていないカーネルの初回のコンパイルが入る (`YAXEN_COMPILE_LOG=1` で見える)。
   新しいカーネルの比較が逆に出たらまずこれを疑う (HISTORY 8.43)。

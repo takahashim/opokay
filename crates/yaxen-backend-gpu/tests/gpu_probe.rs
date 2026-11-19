@@ -1,7 +1,8 @@
 //! The device's characteristics, as a reference for the kernels' design: memory and
 //! workgroup-memory bandwidth, the rates of f32, f16, int8 dot and cooperative matrix
 //! arithmetic, and a dispatch's cost. On a 780M (HISTORY 8.36): about 80 GB/s, 5.7 TFLOPS in
-//! f32, 12 TFLOPS on the matrix cores.
+//! f32, 12 TFLOPS on the matrix cores. Also what the integer GEMM's parts cost
+//! (`gemm_shape_costs`) and what the int8 dot product's rate depends on (`dot_rate_shapes`).
 //! `cargo test --release -p yaxen-backend-gpu --test gpu_probe -- --ignored --nocapture --test-threads 1`
 
 use yaxen_backend_gpu::GpuBackend;
@@ -481,4 +482,148 @@ fn gemm_shape_costs() {
     run("no staging, the step's two barriers", Shape { w: 'B', x: 'b', scale: 'l', typed: false, out: false });
     run("staged from computed values (no reads)", Shape { w: 'c', x: 'b', scale: 'l', typed: false, out: false });
     run("staged, the lane's places computed once", Shape { w: 'S', x: 'b', scale: 'l', typed: false, out: false });
+}
+
+/// A lane's int8 dot products alone, 40960 of them: `nacc` running sums, `body` products a turn
+/// of the loop, each `a += dot4I8Packed(S0, S1)` (one `v_dot4_i32_iu8 a, S0, S1, a`). An
+/// operand (`ops`: S0's and S1's kind), chosen so that no two products are the same and none
+/// leaves the loop:
+/// - `A` the sum's own value, `B` another sum's (the one `far` further; the sums get registers
+///   in a row, so `far` is the distance between the registers), `C` a constant;
+/// - S0: `q` one register, `R` one of 32 the loop does not change (another every 8 products),
+///   `1` `2` `4` `8` one of 4 (another every 1, 2, 4, 8 products), `S` one of 4 stepped every 32
+///   products (as `gemm_shape`'s weights);
+/// - S1: `q` one register, `R` one of 8 the loop does not change (another every product), `T`
+///   the same 8 stepped every 256 products.
+///
+/// `order` 1 takes the even sums and then the odd ones. The values are scaled by the
+/// dispatch's `p.w` (S0's registers and the constant), `p.x` (S1's registers) and `p.a` (the
+/// sums' first values): 0 makes them zeros, with the same code.
+fn dot_shape(nacc: usize, body: usize, ops: &str, far: usize, order: usize) -> String {
+    use std::fmt::Write;
+    let ops = ops.as_bytes();
+    let mut s = String::new();
+    let o = &mut s;
+    write!(
+        o,
+        "@group(0) @binding(0) var<storage, read_write> y: array<i32>;
+struct P {{ w: u32, x: u32, a: u32, r0: u32 }}
+var<immediate> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {{
+    let id = wg.x * 256u + li;
+"
+    )
+    .unwrap();
+    for i in 0..nacc {
+        writeln!(o, "    var a{i} = i32((id + {i}u) * p.a);").unwrap();
+    }
+    writeln!(o, "    var wr = vec4<u32>(li + 7u, li + 9u, li + 11u, li + 13u) * p.w;").unwrap();
+    for k in 0..8 {
+        let m = 8 * k;
+        writeln!(
+            o,
+            "    let wc{k} = vec4<u32>(li * {}u + 1u, li * {}u + 2u, li * {}u + 3u, li * {}u + 4u) * p.w;",
+            3 + m,
+            5 + m,
+            7 + m,
+            9 + m
+        )
+        .unwrap();
+    }
+    writeln!(o, "    var x0 = vec4<u32>(li * 3u, li * 5u, li * 7u, li * 11u) * p.x;").unwrap();
+    writeln!(o, "    var x1 = vec4<u32>(li * 3u + 1u, li * 5u + 1u, li * 7u + 1u, li * 11u + 1u) * p.x;").unwrap();
+    writeln!(o, "    for (var it = 0u; it < {}u; it++) {{", 40960 / body).unwrap();
+    for d in 0..body {
+        let i = match order {
+            0 => d % nacc,
+            _ => (2 * (d % nacc)) % nacc + (d % nacc) / (nacc / 2),
+        };
+        if ops.contains(&b'S') && d % 32 == 0 {
+            writeln!(o, "        wr += vec4<u32>(0x01010101u * p.w);").unwrap();
+        }
+        if ops.contains(&b'T') && d % 256 == 0 {
+            writeln!(o, "        x0 += vec4<u32>(0x01010101u * p.x);\n        x1 += vec4<u32>(0x01010101u * p.x);")
+                .unwrap();
+        }
+        let operand = |n: usize| match ops[n] {
+            b'A' => format!("u32(a{i})"),
+            b'B' => format!("u32(a{})", (i + far) % nacc),
+            b'C' => "(0x01020304u * p.w)".to_string(),
+            b'S' => format!("wr[{}]", (d % 32) / 8),
+            c @ (b'1' | b'2' | b'4' | b'8') => format!("wc0[{}]", (d / (c - b'0') as usize) % 4),
+            b'R' if n == 0 => format!("wc{}[{}]", (d / 32) % 8, (d % 32) / 8),
+            b'q' if n == 0 => "wc0[0]".to_string(),
+            b'q' => "x0[0]".to_string(),
+            _ => format!("x{}[{}]", (d % 8) / 4, d % 4),
+        };
+        writeln!(o, "        a{i} += dot4I8Packed({}, {});", operand(0), operand(1)).unwrap();
+    }
+    writeln!(o, "    }}\n    var sum = 0;").unwrap();
+    for i in 0..nacc {
+        writeln!(o, "    sum += a{i};").unwrap();
+    }
+    writeln!(o, "    y[id] = sum;\n}}").unwrap();
+    s
+}
+
+/// What the int8 dot product's rate depends on (HISTORY 8.61): which registers hold its three
+/// operands. With two of them in one register it runs at the device's rate whatever the loop;
+/// with three registers, the distance between S1's and the sum's decides (a multiple of 4: the
+/// slowest; 2 more than one: as fast as with two), and every change of S0 costs. The values
+/// do not matter. The compiler places the registers: `RADV_DEBUG=shaders` shows where.
+///
+/// `PROBE_LIST="ops:sums:body[:far[:order]] ..."` runs other shapes, `PROBE_ROUNDS=n` repeats
+/// the measurement (to watch the sensors meanwhile).
+#[test]
+#[ignore]
+fn dot_rate_shapes() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let rounds = std::env::var("PROBE_ROUNDS").ok().map_or(1, |r| r.parse().unwrap());
+    let groups = 2176u32;
+    let mut run = |ops: &str, nacc: usize, body: usize, far: usize, order: usize, imm: [u32; 3]| {
+        let src = dot_shape(nacc, body, ops, far, order);
+        let n = groups as u64 * 256;
+        let t = (0..3 * rounds)
+            .map(|_| gpu.debug_time_wgsl(&src, &[false], &[n * 4], &imm, (groups, 1), 10))
+            .fold(f64::INFINITY, f64::min);
+        let what = format!("{ops}, {nacc} sums, {body} a turn, other +{far}, order {order}, values x {imm:?}");
+        row(&what, 8.0 * n as f64 * 40960.0 / t / 1e12, "TOPS", t);
+    };
+    let one = [1, 1, 1];
+    if let Ok(list) = std::env::var("PROBE_LIST") {
+        for v in list.split_whitespace() {
+            let f: Vec<&str> = v.split(':').collect();
+            let nacc: usize = f[1].parse().unwrap();
+            let far = f.get(3).map_or(nacc / 2, |k| k.parse().unwrap());
+            run(f[0], nacc, f[2].parse().unwrap(), far, f.get(4).map_or(0, |k| k.parse().unwrap()), one);
+        }
+        return;
+    }
+    // (two of the operands in one register: the loop's length and the sums' number do not matter)
+    run("AC", 4, 4, 2, 0, one);
+    run("AC", 32, 256, 16, 0, one);
+    run("RA", 32, 256, 16, 0, one);
+    run("AB", 32, 256, 8, 0, one);
+    // (three registers: the distance between S1's and the sum's)
+    for far in [1, 2, 3, 4, 5, 6, 8, 16] {
+        run("qB", 32, 256, far, 0, one);
+    }
+    // (the same with S0 another register every 8, 4, 2, 1 products)
+    for ops in ["RB", "4B", "2B", "1B"] {
+        for far in [2, 3, 4] {
+            run(ops, 32, 256, far, 0, one);
+        }
+    }
+    // (the sums in another order: the registers' distance is not all)
+    for far in [2, 4, 8] {
+        run("qB", 32, 256, far, 1, one);
+    }
+    // (as the GEMM's: 4 weights x 8 activations)
+    run("SR", 32, 256, 16, 0, one);
+    run("RT", 32, 256, 16, 0, one);
+    // (the same code on zeros)
+    run("AC", 32, 256, 16, 0, [0, 0, 0]);
+    run("qB", 32, 256, 4, 0, [0, 0, 0]);
+    run("SR", 32, 256, 16, 0, [0, 0, 0]);
 }
