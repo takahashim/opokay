@@ -321,7 +321,8 @@ fn mtp_drafts_and_speculation_match() {
         let mut e = Engine::new(m, 1);
         e.drafts = 2;
         let (tx, rx) = std::sync::mpsc::channel();
-        let req = Request { prompt: ids.to_vec(), sampler: SamplerConfig::greedy(), max_new: n, stop: vec![] };
+        let req =
+            Request { prompt: ids.to_vec(), sampler: SamplerConfig::greedy(), max_new: n, stop: vec![], keep: None };
         e.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
         while e.busy() {
             e.step().unwrap();
@@ -368,7 +369,8 @@ fn speculation_of_many_sequences_matches() {
         e.drafts = 3;
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, p) in prompts.iter().enumerate() {
-            let req = Request { prompt: p.clone(), sampler: SamplerConfig::greedy(), max_new: 24, stop: vec![] };
+            let req =
+                Request { prompt: p.clone(), sampler: SamplerConfig::greedy(), max_new: 24, stop: vec![], keep: None };
             let tx = tx.clone();
             e.submit(req, Box::new(move |ev| tx.send((i, ev)).is_ok()));
         }

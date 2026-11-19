@@ -125,7 +125,8 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
         }
     }
     let slots = fit_parallel(args.parallel, need, load.kv_tokens);
-    let load2 = LoadArgs { slots, snapshots: 0, ..load.clone() };
+    // (one snapshot: the system prompt's state, which every ask starts from, HISTORY 8.66)
+    let load2 = LoadArgs { slots, snapshots: 1, ..load.clone() };
     let results = with_model(&load2, Job(args, load, tok, prompt, todo, many))?;
     crate::batch::finish(results)
 }

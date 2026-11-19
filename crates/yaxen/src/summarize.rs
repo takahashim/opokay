@@ -138,7 +138,8 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
         }
     }
     let slots = fit_parallel(args.parallel, need, load.kv_tokens);
-    let load2 = LoadArgs { slots, snapshots: 0, ..load.clone() };
+    // (one snapshot: the system prompt's state, which every ask starts from, HISTORY 8.66)
+    let load2 = LoadArgs { slots, snapshots: 1, ..load.clone() };
     let results = with_model(&load2, Job(args, load, tok, todo, many))?;
     crate::batch::finish(results)
 }
@@ -343,10 +344,15 @@ impl Gen<'_> {
             seed: self.opts.seed,
             ..SamplerConfig::default()
         };
+        // (the system prompt's tokens, which every ask begins with: their state is kept, and
+        // later asks start from it, HISTORY 8.66)
+        let base = tok.encode(&render(&[Message::system(&self.opts.system), Message::user("")], &opts)?);
         let mut reqs = Vec::new();
         for a in asks {
             let prompt = tok.encode(&render(&[Message::system(&self.opts.system), Message::user(&a.user)], &opts)?);
-            reqs.push(Request { prompt, sampler: sampler.clone(), max_new: a.max_new, stop: stop.clone() });
+            let shared = prompt.iter().zip(&base).take_while(|(x, y)| x == y).count();
+            let keep = (shared > 0 && shared < prompt.len()).then_some(shared);
+            reqs.push(Request { prompt, sampler: sampler.clone(), max_new: a.max_new, stop: stop.clone(), keep });
         }
         let prompt_tokens: Vec<usize> = reqs.iter().map(|r| r.prompt.len()).collect();
         let outcomes = self.client.call(reqs, &mut |i, o| {
@@ -363,6 +369,7 @@ impl Gen<'_> {
                     kind: &a.kind,
                     label: &a.label,
                     prompt_tokens: prompt_tokens[i],
+                    reused: o.reused,
                     output_tokens: o.tokens.len(),
                     chars: reply.chars().count(),
                     first_s: o.first_s.unwrap_or(o.total_s),

@@ -325,7 +325,7 @@ async fn chat_completions(State(app): State<Arc<App>>, Json(body): Json<Value>) 
     }
     let room = app.context - prompt.len();
     let max_new = p.max_new.unwrap_or(room).min(room);
-    let req = Request { prompt, sampler: p.sampler, max_new, stop: app.stops.clone() };
+    let req = Request { prompt, sampler: p.sampler, max_new, stop: app.stops.clone(), keep: None };
     let (tx, rx) = unbounded_channel();
     if app.jobs.send((req, tx)).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "the engine is gone");

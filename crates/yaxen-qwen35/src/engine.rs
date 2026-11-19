@@ -30,6 +30,11 @@ pub struct Request {
     pub max_new: usize,
     /// Tokens that end the reply (not sent).
     pub stop: Vec<u32>,
+    /// Keep the state after this many prompt tokens as a snapshot: a beginning later prompts
+    /// share (a system prompt), which they then start from instead of reading it. The state
+    /// at the end of the prompt and of the reply is then not kept (their snapshots would
+    /// push this one out).
+    pub keep: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +268,7 @@ impl<B: QwenOps> Engine<B> {
         let spec = self.spec_on();
         let Some(p) = &mut self.prefill else { return Ok(()) };
         let p0 = p.st.pos;
-        let end = (p0 + self.model.chunk).min(p.req.prompt.len());
+        let end = Self::piece_end(&p.req, p0, p0 + self.model.chunk);
         let piece = p.req.prompt[p0..end].to_vec();
         let row = [piece.len() - 1];
         let rows: &[usize] = if end == p.req.prompt.len() { &row } else { &[] };
@@ -301,7 +306,17 @@ impl<B: QwenOps> Engine<B> {
             return None;
         }
         let p0 = p.st.pos;
-        Some((p0, (p0 + room).min(p.req.prompt.len())))
+        Some((p0, Self::piece_end(&p.req, p0, p0 + room)))
+    }
+
+    /// Where a piece of `req`'s prompt from `p0` ends, at most at `end`: the prompt's end, or
+    /// where its state is to be kept ([`Request::keep`]) if the piece would pass it.
+    fn piece_end(req: &Request, p0: usize, end: usize) -> usize {
+        let end = end.min(req.prompt.len());
+        match req.keep {
+            Some(k) if p0 < k && k < end => k,
+            _ => end,
+        }
     }
 
     /// After the piece `p0..end` of the prompt being prefilled was fed (`logits`: of its last
@@ -322,10 +337,15 @@ impl<B: QwenOps> Engine<B> {
             }
         }
         if !last {
+            if p.req.keep == Some(end) {
+                self.model.snapshot(&p.st)?;
+            }
             return Ok(());
         }
         let p = self.prefill.take().unwrap();
-        self.model.snapshot(&p.st)?;
+        if p.req.keep.is_none() {
+            self.model.snapshot(&p.st)?;
+        }
         let mut a = Active {
             sampler: Sampler::new(p.req.sampler.clone()),
             req: p.req,
@@ -527,7 +547,7 @@ impl<B: QwenOps> Engine<B> {
     /// fed past a stop), so that it can be kept as a snapshot.
     fn finish(&mut self, mut a: Active<B::Tensor>, finish: Finish, clean: bool) -> Result<()> {
         // (the last token is sent but not fed; the snapshot ends with the tokens fed)
-        if finish == Finish::Stop && clean {
+        if finish == Finish::Stop && clean && a.req.keep.is_none() {
             self.model.snapshot(&a.st)?;
         }
         (a.sink)(Event::Done {

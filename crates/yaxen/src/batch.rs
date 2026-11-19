@@ -20,6 +20,8 @@ pub struct Outcome {
     pub tokens: Vec<u32>,
     pub first_s: Option<f64>,
     pub total_s: f64,
+    /// Prompt tokens taken from a snapshot instead of read.
+    pub reused: usize,
 }
 
 /// What the engine tells a call: a request done (by its index), or the call failed.
@@ -123,8 +125,9 @@ fn drive<B: QwenOps>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
                     o.first_s.get_or_insert(t);
                     o.tokens.push(tok);
                 }
-                Event::Done { .. } => {
+                Event::Done { reused, .. } => {
                     o.total_s = t;
+                    o.reused = reused;
                     c.left -= 1;
                     if c.error.is_none() {
                         let _ = c.reply.send(Msg::Done(i, c.out[i].take().unwrap()));
@@ -167,7 +170,8 @@ fn drive<B: QwenOps>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
                 drop(reply);
                 continue;
             }
-            let out = (0..k).map(|_| Some(Outcome { tokens: Vec::new(), first_s: None, total_s: 0.0 })).collect();
+            let out =
+                (0..k).map(|_| Some(Outcome { tokens: Vec::new(), first_s: None, total_s: 0.0, reused: 0 })).collect();
             calls.insert(id, Call { reply, out, left: k, start: Instant::now(), error: None });
             for (i, req) in reqs.into_iter().enumerate() {
                 let etx = etx.clone();

@@ -1,6 +1,6 @@
 //! The engine on the CPU reference (Qwen3.5-0.8B from the HF cache, or `YAXEN_QWEN35`):
-//! requests running side by side give what each gives alone, and a follow-up prompt reuses
-//! the snapshot of the reply before it.
+//! requests running side by side give what each gives alone, a follow-up prompt reuses
+//! the snapshot of the reply before it, and a kept beginning (`Request::keep`) is reused.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ type Log = Arc<Mutex<Vec<Event>>>;
 fn submit(e: &mut Engine<Cpu>, prompt: Vec<u32>, max_new: usize) -> Log {
     let log: Log = Arc::default();
     let l = log.clone();
-    let req = Request { prompt, sampler: SamplerConfig::greedy(), max_new, stop: vec![] };
+    let req = Request { prompt, sampler: SamplerConfig::greedy(), max_new, stop: vec![], keep: None };
     e.submit(
         req,
         Box::new(move |ev| {
@@ -77,4 +77,45 @@ fn side_by_side_matches_alone() {
     assert_eq!(reused, a.len());
     e.model.drop_snapshots();
     assert_eq!(tokens(&lc), e.model.generate(&c, 4).unwrap());
+}
+
+#[test]
+#[ignore]
+fn a_kept_beginning_is_reused() {
+    let Some(mut m) = model() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    m.chunk = 64; // (the kept beginning ends inside a piece)
+    let head: Vec<u32> = (0..90).map(|i| 300 + i * 41 % 9000).collect();
+    let with = |tail: u32| -> Vec<u32> { head.iter().copied().chain((0..20).map(|i| 500 + tail + i)).collect() };
+    let (a, b) = (with(0), with(1000));
+    let mut e = Engine::new(m, 2);
+    let submit_kept = |e: &mut Engine<Cpu>, prompt: Vec<u32>| {
+        let log: Log = Arc::default();
+        let l = log.clone();
+        let req = Request { prompt, sampler: SamplerConfig::greedy(), max_new: 6, stop: vec![], keep: Some(90) };
+        e.submit(
+            req,
+            Box::new(move |ev| {
+                l.lock().unwrap().push(ev);
+                true
+            }),
+        );
+        log
+    };
+    let la = submit_kept(&mut e, a.clone());
+    while e.busy() {
+        e.step().unwrap();
+    }
+    let lb = submit_kept(&mut e, b.clone());
+    while e.busy() {
+        e.step().unwrap();
+    }
+    // (b starts from the state after the shared 90 tokens, and gives what it gives alone)
+    assert_eq!(done(&la).1, 0);
+    assert_eq!(done(&lb).1, 90);
+    e.model.drop_snapshots();
+    assert_eq!(tokens(&la), e.model.generate(&a, 6).unwrap());
+    assert_eq!(tokens(&lb), e.model.generate(&b, 6).unwrap());
 }

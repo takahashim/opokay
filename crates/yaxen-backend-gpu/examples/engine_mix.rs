@@ -48,6 +48,7 @@ fn main() -> anyhow::Result<()> {
         sampler: SamplerConfig::greedy(),
         max_new: n,
         stop: vec![],
+        keep: None,
     };
     println!("A: {} prompt tokens, B: {} prompt tokens", a.len(), b.len());
     let mut first: Option<Vec<u32>> = None;

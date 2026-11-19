@@ -40,7 +40,13 @@ fn main() -> anyhow::Result<()> {
     let mut e = Engine::new(m, 3);
     let prompt = |len: usize, s: u32| -> Vec<u32> { (0..len as u32).map(|i| 1000 + (i * 7 + s) % 5000).collect() };
     let sampler = SamplerConfig { temperature: 0.7, top_p: 0.8, top_k: 20, seed: 0, ..SamplerConfig::default() };
-    let req = |p: Vec<u32>, max_new: usize| Request { prompt: p, sampler: sampler.clone(), max_new, stop: vec![] };
+    let req = |p: Vec<u32>, max_new: usize| Request {
+        prompt: p,
+        sampler: sampler.clone(),
+        max_new,
+        stop: vec![],
+        keep: None,
+    };
     let x = prompt(1162, 0);
     let alone = run(&mut e, vec![req(x.clone(), n)]).remove(0);
     // (X first, then two longer prompts read while X generates, and generating beside it)

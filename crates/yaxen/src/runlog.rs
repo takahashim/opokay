@@ -24,6 +24,8 @@ pub struct Reply<'a> {
     /// The part's label, if any.
     pub label: &'a str,
     pub prompt_tokens: usize,
+    /// Of those, the tokens taken from a snapshot (not read).
+    pub reused: usize,
     /// Tokens generated (with the thinking, if any).
     pub output_tokens: usize,
     /// Characters of the reply (without the thinking).
@@ -67,14 +69,15 @@ impl RunLog {
         m.insert("kind".into(), json!(r.kind));
         m.insert("label".into(), json!(r.label));
         m.insert("prompt_tokens".into(), json!(r.prompt_tokens));
+        m.insert("reused_tokens".into(), json!(r.reused));
         m.insert("output_tokens".into(), json!(r.output_tokens));
         m.insert("chars".into(), json!(r.chars));
         m.insert("first_token_s".into(), json!(round3(r.first_s)));
         m.insert("total_s".into(), json!(round3(r.total_s)));
         m.insert("together".into(), json!(r.together));
-        // (reading: the prompt over the time to the first token; writing: the other tokens over
+        // (reading: the prompt read (not reused) over the time to the first token; writing: the other tokens over
         // the rest)
-        m.insert("prefill_tok_s".into(), json!(round3(r.prompt_tokens as f64 / r.first_s.max(1e-9))));
+        m.insert("prefill_tok_s".into(), json!(round3((r.prompt_tokens - r.reused) as f64 / r.first_s.max(1e-9))));
         if r.output_tokens > 1 && decode_s > 0.0 {
             m.insert("decode_tok_s".into(), json!(round3((r.output_tokens - 1) as f64 / decode_s)));
         }

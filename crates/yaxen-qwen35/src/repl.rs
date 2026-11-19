@@ -105,7 +105,7 @@ pub fn run<B: QwenOps>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Res
         let (tx, rx) = std::sync::mpsc::channel();
         let sampler = crate::sampler::SamplerConfig { seed, ..a.sampler.clone() };
         seed = seed.wrapping_add(1);
-        let req = Request { prompt, sampler, max_new: a.max_new, stop: stop.clone() };
+        let req = Request { prompt, sampler, max_new: a.max_new, stop: stop.clone(), keep: None };
         engine.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
         let (mut out, mut dec) = (Vec::<u32>::new(), StreamDecoder::new());
         let start = Instant::now();
