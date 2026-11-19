@@ -693,6 +693,11 @@ impl<B: QwenOps> Model<B> {
         (head, size(&[self.coarse_head.as_ref().unwrap_or(&self.lm_head)]), main)
     }
 
+    /// Whether the layers' feed-forward is a mixture of experts (Qwen3.5-35B-A3B, Gemma 4).
+    pub fn is_moe(&self) -> bool {
+        self.layers.iter().any(|l| !matches!(l.ffn, Ffn::Dense { .. }))
+    }
+
     /// Whether the MTP head is loaded.
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()

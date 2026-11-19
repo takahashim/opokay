@@ -67,6 +67,13 @@ enum Cmd {
     },
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mix {
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Args, Clone)]
 pub struct LoadArgs {
     /// A GGUF file or an HF checkpoint directory.
@@ -113,11 +120,12 @@ pub struct LoadArgs {
     /// between the two).
     #[arg(long)]
     pub kv_f32: bool,
-    /// Feed a prompt in passes of its own, not in those of the sequences generating meanwhile
-    /// (by default its pieces share their passes, which reads the weights once for both; their
-    /// tokens are then computed with the prompt's int8 activations, HISTORY 8.63).
-    #[arg(long)]
-    pub no_mix: bool,
+    /// Feed a piece of a prompt in the pass of the sequences generating meanwhile, which reads
+    /// the weights once for both (their tokens are then computed with the prompt's int8
+    /// activations): `auto` for the dense models (27B: 2-3% faster while they overlap) and not
+    /// the mixtures of experts (no gain), or `on`, `off` (HISTORY 8.63, 8.64).
+    #[arg(long, value_enum, default_value_t = Mix::Auto)]
+    pub mix: Mix,
     /// Compute every logit with the output matrix (by default, on the GPU, a coarse copy picks
     /// 512 candidates per token and only theirs are computed exactly: HISTORY 8.24).
     #[arg(long)]
