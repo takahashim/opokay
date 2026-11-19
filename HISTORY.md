@@ -1,4 +1,4 @@
-# yaxen 開発の経緯
+# opokay 開発の経緯
 
 設計と実装の記録を、書いた順に残したもの。現在の設計は [DESIGN.md](DESIGN.md) にある。
 
@@ -8,6 +8,8 @@
   §8.14 の「Q5_K は Q8 に変換する」は §8.17 で、§8.1 の attention の形は §8.12 と §8.19 で変わった)。
 - yaxus の記録は [docs/from-yaxus](docs/from-yaxus) にある (そこでの「11.20」などは yaxus の HISTORY.md の節)。
 - 新しい記録は末尾に 8.20 から足す。
+- 8.68 までは旧名 yaxen で書いている (2026-11-20 に opokay に改名、8.69)。crate は `yaxen-model` が `opokay-core`、
+  `yaxen-qwen35` が `opokay-model`、`yaxen-backend-gpu` が `opokay-gpu`、`yaxen` が `opokay`、環境変数は `YAXEN_*` が `OPOKAY_*`。
 
 ---
 
@@ -1991,3 +1993,20 @@ summarize と review の要求は、どれも同じシステムプロンプト (
   (`review.rs` の `whole_length`)。1 回で読むときの頼み方は変えていない (8.67 の講評はそのまま)。
 - 合計の時間は 1 回で読む方 (1,137.9 s) とほぼ同じになった。部分に分ける方の時間の大半は部分の読み込みとメモの生成。
 - 字数はどれも出力ファイル全体 (題名の見出しを含む) の文字数。
+
+### 8.69 opokay に改名 (2026-11-20)
+
+- 名前を yaxen から opokay に変えた (ユーザーの決定)。あわせて、中身とずれていた crate の名前を直した。
+
+  | 旧 | 新 | 中身 |
+  |---|---|---|
+  | `yaxen` | `opokay` | コマンド (`chat`、`serve`、`summarize`、`review`) |
+  | `yaxen-model` | `opokay-core` | GGUF と safetensors、量子化、ページ式の KV (モデルの順伝播は持たないので「model」をやめた) |
+  | `yaxen-qwen35` | `opokay-model` | 設定、`QwenOps` と `Model`、エンジン、CPU の参照、トークナイザ、チャット、サンプラー (Gemma 4 と MoE も入っている) |
+  | `yaxen-backend-gpu` | `opokay-gpu` | GPU のカーネルと `GpuBackend` (CPU の参照は `opokay-model` にあり、並べる backend がない) |
+
+- 環境変数 `YAXEN_*` は `OPOKAY_*` に (`OPOKAY_PROFILE`、`OPOKAY_DEVICE`、golden の `OPOKAY_QWEN35` など)。9B の MTP 層は
+  `~/.cache/opokay/` に移した。HF の参照実装用の venv (`~/.venvs/yaxen-ref`) は動かすと壊れるので名前を残した。
+- crate の構成は変えていない (yaxus のように `opokay-core` と `opokay-model` を 1 つにまとめる案は見送った)。`QwenOps`、
+  `QwenGpu`、`QwenStore` は Gemma も通るが、型の名前は今回は変えていない。
+- 名前を変えただけで、`cargo test --workspace`、clippy、wasm32 の check、HF との一致 (0.8B)、GPU のテストが通る。

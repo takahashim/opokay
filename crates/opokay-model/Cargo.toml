@@ -1,0 +1,17 @@
+[package]
+name = "opokay-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference f32 CPU implementation of the qwen35 architecture (Qwen3.5 / Qwen3.8)"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+rayon = "1"
+fancy-regex = "0.14"
+unicode-normalization = "0.1"
+opokay-core = { path = "../opokay-core" }
+
+[dev-dependencies]
+serde_json.workspace = true

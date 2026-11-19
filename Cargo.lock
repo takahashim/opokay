@@ -865,6 +865,70 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "opokay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "futures-util",
+ "opokay-core",
+ "opokay-gpu",
+ "opokay-model",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "zip",
+]
+
+[[package]]
+name = "opokay-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "memmap2",
+ "rayon",
+ "safetensors",
+ "serde_json",
+]
+
+[[package]]
+name = "opokay-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "futures-channel",
+ "half",
+ "naga",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "opokay-core",
+ "opokay-gpu",
+ "opokay-model",
+ "pollster",
+ "serde_json",
+ "tracing",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
+name = "opokay-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fancy-regex",
+ "opokay-core",
+ "rayon",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "ordered-float"
 version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1739,70 +1803,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "yaxen"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "futures-util",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "yaxen-backend-gpu",
- "yaxen-model",
- "yaxen-qwen35",
- "zip",
-]
-
-[[package]]
-name = "yaxen-backend-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "futures-channel",
- "half",
- "naga",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "pollster",
- "serde_json",
- "tracing",
- "web-time",
- "wgpu",
- "yaxen-backend-gpu",
- "yaxen-model",
- "yaxen-qwen35",
-]
-
-[[package]]
-name = "yaxen-model"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "memmap2",
- "rayon",
- "safetensors",
- "serde_json",
-]
-
-[[package]]
-name = "yaxen-qwen35"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "fancy-regex",
- "rayon",
- "serde_json",
- "unicode-normalization",
- "yaxen-model",
 ]
 
 [[package]]

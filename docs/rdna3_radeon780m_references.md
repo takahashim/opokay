@@ -144,7 +144,7 @@ vulkaninfo | grep -i -E 'cooperativeMatrix|subgroupSize|driverName|deviceName'
 | 理論上の演算数（1クロック、1 CUあたり） | FP16 512、BF16 512、IU8 512、IU4 1,024（表はRX 7900 XTXのもの。WMMAは内部でDOT命令を使う） | WMMAの解説、ISA |
 | 待ちカウンタ | ベクトルの読み込みはVMcnt、LDSとスカラの読み込みはLGKMcntを共有。同じ種類の中ではおおむね発行順に返る | ISA 5.6 |
 
-yaxenでの実測との対応（DESIGN §1.1、HISTORY 8.36、8.46、8.59）: int8の内積は単体で15.1 TOPS、行列コアのint8は13.9 TOPSで、どちらもIU8の理論値（12 CU x 512演算 / クロック）の水準。IU4の命令（`V_DOT8_I32_IU4`、`V_WMMA_I32_16X16X16_IU4`）はVulkan / WGSLから出せない。
+opokayでの実測との対応（DESIGN §1.1、HISTORY 8.36、8.46、8.59）: int8の内積は単体で15.1 TOPS、行列コアのint8は13.9 TOPSで、どちらもIU8の理論値（12 CU x 512演算 / クロック）の水準。IU4の命令（`V_DOT8_I32_IU4`、`V_WMMA_I32_16X16X16_IU4`）はVulkan / WGSLから出せない。
 
 ## 9. リンクの確認の記録（2026-11-19）
 

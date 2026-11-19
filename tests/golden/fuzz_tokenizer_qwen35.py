@@ -1,13 +1,13 @@
-"""Compares yaxen's Qwen tokenizer with HF's on random Unicode strings and on real files.
+"""Compares opokay's Qwen tokenizer with HF's on random Unicode strings and on real files.
 
 Usage:
-    cargo build --release -p yaxen-qwen35 --example tokenize
+    cargo build --release -p opokay-model --example tokenize
     python fuzz_tokenizer_qwen35.py MODEL_DIR ../../target/release/examples/tokenize [COUNT]
 
 MODEL_DIR holds tokenizer.json (Qwen/Qwen3.8-27B, say). Prints the number of mismatches.
 
 U+05C8 and U+05C9 are left out: they were assigned in a Unicode version newer than the one in HF's
-`tokenizers` (yaxen's `unicode-normalization` is on Unicode 18), so after a combining mark yaxen's NFC
+`tokenizers` (opokay's `unicode-normalization` is on Unicode 18), so after a combining mark opokay's NFC
 reorders them and HF's does not. Nothing else differed in 40,000 random strings.
 """
 

@@ -1,0 +1,25 @@
+[package]
+name = "opokay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "opokay: chat with a Qwen3.5 / Qwen3.8 model, or serve it over an OpenAI-compatible API"
+
+[[bin]]
+name = "opokay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+tokio-stream = "0.1"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+opokay-gpu = { path = "../opokay-gpu" }
+opokay-core = { path = "../opokay-core" }
+opokay-model = { path = "../opokay-model" }
+

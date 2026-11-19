@@ -1,9 +1,9 @@
-# yaxen
+# opokay
 
 A small LLM inference engine in Rust, with its own model code, tokenizer and GPU kernels
 (WGSL through wgpu on Vulkan or Metal). It does not use llama.cpp or Python.
 
-yaxen started as a fork of [yaxus](https://github.com/takahashim/yaxus), a PLaMo 3
+opokay started as a fork of [yaxus](https://github.com/takahashim/yaxus), a PLaMo 3
 translation server. It keeps yaxus's GGUF loading, quantized GPU kernels and paged KV cache,
 and drops PLaMo (its model, tokenizer, CPU backend and engine) and everything specific to
 translation. The first target
@@ -19,11 +19,11 @@ perplexity. yaxus's own design notes and measurement log are kept, unedited, in
 ## Usage
 
 ```sh
-cargo build --release -p yaxen
-yaxen chat MODEL.gguf [--think] [--greedy] [-n N] ["a question"]   # turns from stdin without a question
-yaxen serve MODEL.gguf [--addr 127.0.0.1:8080]                     # OpenAI-compatible /v1/chat/completions
-yaxen summarize MODEL.gguf BOOK.epub [-o SUMMARY.md]               # a summary of a PDF, EPUB or text file
-yaxen review MODEL.gguf ARTICLE.md [--prompt PROMPT.md] [-o OUT.md] # a reading with a prompt of one's own
+cargo build --release -p opokay
+opokay chat MODEL.gguf [--think] [--greedy] [-n N] ["a question"]   # turns from stdin without a question
+opokay serve MODEL.gguf [--addr 127.0.0.1:8080]                     # OpenAI-compatible /v1/chat/completions
+opokay summarize MODEL.gguf BOOK.epub [-o SUMMARY.md]               # a summary of a PDF, EPUB or text file
+opokay review MODEL.gguf ARTICLE.md [--prompt PROMPT.md] [-o OUT.md] # a reading with a prompt of one's own
 ```
 
 `summarize` reads a PDF's text with poppler's `pdftotext` (a scanned PDF needs OCR first; its text
@@ -31,7 +31,7 @@ output can be summarized), an EPUB's chapters in reading order, or a UTF-8 text 
 the document in parts of `--part-tokens` (12000), then the whole from the parts' summaries; `--dry-run`
 shows the parts without loading the model. `review` reads the same files with a prompt of one's own as
 the system prompt (by default, a first reading of a technical article for its editor, in Japanese:
-`crates/yaxen/src/review_prompt.md`); a document longer than `--part-tokens` (by default `auto`: the
+`crates/opokay/src/review_prompt.md`); a document longer than `--part-tokens` (by default `auto`: the
 whole up to 64000 tokens, a longer one in parts of 16000) is read in parts, each giving notes under the
 prompt's headings, and the notes give the output. Without `--kv-tokens`, both commands size the KV
 cache from the documents' longest prompt (and how many run side by side).
@@ -43,14 +43,14 @@ turn (`usage.prompt_tokens_details.cached_tokens`). Tools and images are not sup
 
 ## Crates
 
-- `yaxen-model`: GGUF and safetensors files, the ggml and yaxen quantization formats, and the paged
+- `opokay-core`: GGUF and safetensors files, the ggml and opokay quantization formats, and the paged
   KV cache.
-- `yaxen-backend-gpu`: wgpu (Vulkan, Metal) kernels: quantized matrix products, norms, embedding,
+- `opokay-gpu`: wgpu (Vulkan, Metal) kernels: quantized matrix products, norms, embedding,
   argmax and attention over the paged KV cache.
-- `yaxen-qwen35`: the qwen35 architecture (Gated DeltaNet + gated attention): the forward pass over
+- `opokay-model`: the qwen35 architecture (Gated DeltaNet + gated attention): the forward pass over
   any backend (`QwenOps`), the f32 CPU reference, the Qwen tokenizer, chat template and sampler, state
   snapshots and the engine that runs many generations.
-- `yaxen`: the `yaxen` command (`chat`, `serve`, `summarize`, `review`).
+- `opokay`: the `opokay` command (`chat`, `serve`, `summarize`, `review`).
 
 ## License
 

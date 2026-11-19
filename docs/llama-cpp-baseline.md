@@ -1,6 +1,6 @@
 # llama.cpp での基準 (Qwen3.8-27B)
 
-yaxen の実装前に、llama.cpp で同じモデルを動かして取った値。2026-11-15、この 1 台で測定。
+opokay の実装前に、llama.cpp で同じモデルを動かして取った値。2026-11-15、この 1 台で測定。
 
 ## 環境
 
@@ -20,13 +20,13 @@ yaxen の実装前に、llama.cpp で同じモデルを動かして取った値�
 | tg64 (デコード) | 4.72 |
 
 `llama-cli` で 128 トークンを生成したときの表示は、プロンプト 15.7 tok/s (短いので参考値)、生成 4.7 tok/s。
-デコードは「重み 15.4 GiB ÷ 帯域」の見積もり (上限 約 5 tok/s) とほぼ一致した。yaxen が
+デコードは「重み 15.4 GiB ÷ 帯域」の見積もり (上限 約 5 tok/s) とほぼ一致した。opokay が
 超える目標は、同じ重みでデコード 4.7 tok/s、プリフィル 95 tok/s。
 
 ## 出力の確認
 
 `-st --reasoning off --temp 0 --seed 1`、プロンプト「東京の特徴を三つ、簡潔に挙げてください。」で、
-番号付きの 3 項目が自然な日本語で出た。yaxen の最初の一致確認は、同じ形式のプロンプトの greedy 出力と、
+番号付きの 3 項目が自然な日本語で出た。opokay の最初の一致確認は、同じ形式のプロンプトの greedy 出力と、
 小さい Qwen3.5 での HF の logits で行う。
 
 ## GGUF の中身 (UD-Q4_K_M)
@@ -58,7 +58,7 @@ yaxen の実装前に、llama.cpp で同じモデルを動かして取った値�
 | IQ3_S | 2 | 0.07 GiB |
 | F32 | 360 | 0.01 GiB |
 
-**問題:** yaxen (yaxus から引き継いだ `GgmlType`) が読める型は F32、F16、BF16、Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、
+**問題:** opokay (yaxus から引き継いだ `GgmlType`) が読める型は F32、F16、BF16、Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、
 Q2_K〜Q6_K だけで、IQ 系 (IQ4_XS、IQ4_NL、IQ3_S) は `GGML tensor type N is not supported` で読み込みに失敗する。
 この GGUF は約 5.8 GiB (38%) が IQ 系なので、そのままでは読めない。Q5_K は読めるが、GPU 用のカーネルが
 無いので Q8 に変換されて約 1.6 倍になる (4.87 → 約 7.5 GiB)。
@@ -70,11 +70,11 @@ Q2_K〜Q6_K だけで、IQ 系 (IQ4_XS、IQ4_NL、IQ3_S) は `GGML tensor type N
 | `lmstudio-community/Qwen3.8-27B-GGUF` | 15.65 GiB | Q4_K 11.42、Q6_K 4.22、F32 0.01 |
 | `bartowski/Qwen3.8-27B-GGUF` | 16.23 GiB | Q4_K 10.66、Q6_K 3.84、Q8_0 1.30、Q4_0 0.22、Q5_K 0.11、F32 0.10 |
 
-lmstudio-community 版は yaxen が持つ型 (Q4_K、Q6_K) だけでできている。
+lmstudio-community 版は opokay が持つ型 (Q4_K、Q6_K) だけでできている。
 
 ## UD-Q4_K_M と lmstudio-community の Q4_K_M の比較
 
-yaxen は IQ 系を読めないので、lmstudio-community 版 (Q4_K と Q6_K だけ) を使う。UD 版との差を測った。
+opokay は IQ 系を読めないので、lmstudio-community 版 (Q4_K と Q6_K だけ) を使う。UD 版との差を測った。
 
 - **速度** (`llama-bench -ngl 99 -p 512 -n 64 -r 2`、ダウンロードが並行して動いていた):
 
@@ -83,7 +83,7 @@ yaxen は IQ 系を読めないので、lmstudio-community 版 (Q4_K と Q6_K �
   | unsloth `UD-Q4_K_M` | 15.42 GiB | 95.14 | 4.72 |
   | lmstudio-community `Q4_K_M` | 15.65 GiB | 86.55 | 4.53 |
 
-  **yaxen の基準は lmstudio 版の値 (プリフィル 86.6、デコード 4.53 tok/s)。**
+  **opokay の基準は lmstudio 版の値 (プリフィル 86.6、デコード 4.53 tok/s)。**
 - **perplexity** (`llama-perplexity -c 512 -b 512`、31 チャンク、`tests/golden/corpus` の 7 言語の抜粋 約 65 KB を
   連結したもの。有名な作品なので、モデルが学習で見ている可能性があり、絶対値は低めに出る):
 
@@ -99,7 +99,7 @@ yaxen は IQ 系を読めないので、lmstudio-community 版 (Q4_K と Q6_K �
 
 ## llama.cpp の変換器 (`conversion/qwen.py`) が HF の重みに行う変形
 
-yaxen が safetensors を読むなら同じ変形が、GGUF を読むなら「変形済み」の前提が要る。
+opokay が safetensors を読むなら同じ変形が、GGUF を読むなら「変形済み」の前提が要る。
 
 - `A_log` → `ssm_a = -exp(A_log)`。`dt_bias` → `ssm_dt.bias`。`conv1d.weight` は squeeze して `[4, 10240]`。
 - `linear_attn.norm.weight` 以外の `*norm.weight` には **+1** が足されている (RMSNorm は `(1 + w) * x` の形)。

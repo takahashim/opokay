@@ -1,0 +1,543 @@
+//! qwen35 on the GPU against the f32 CPU reference (`opokay_model::Cpu`), with the GPU's
+//! f32 kernels throughout (bf16 matrices kept as they are, f32 GEMM and GEMV). Needs a GPU
+//! and a model: `OPOKAY_QWEN35` (an HF directory or a GGUF file), by default Qwen3.5-0.8B
+//! from the HF cache.
+//!
+//! `cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture`
+//!
+//! `OPOKAY_GPU_TUNED=1` runs the GPU as it runs by default instead (matrices in the file's
+//! format, a checkpoint's bf16 as Q8, and the device's integer kernels); the outputs are then
+//! compared loosely (argmax and greedy agreement).
+
+use std::path::PathBuf;
+
+use opokay_core::Quant;
+use opokay_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
+use opokay_model::{Cpu, Model, Options, QwenOps, argmax};
+
+fn model_path() -> Option<PathBuf> {
+    match std::env::var("OPOKAY_QWEN35") {
+        Ok(p) => Some(PathBuf::from(p)),
+        Err(_) => opokay_core::hub::snapshot("Qwen/Qwen3.5-0.8B").ok(),
+    }
+}
+
+/// `|a - b| / |b|` over the whole tensor.
+fn rel(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let num: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+    let den: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+    (num / den.max(1e-30)).sqrt()
+}
+
+/// `OPOKAY_KV_F16=1`: the GPU keeps its KV cache in f16 (compared loosely, as lossy).
+fn kv_f16() -> bool {
+    std::env::var("OPOKAY_KV_F16").is_ok_and(|v| v == "1")
+}
+
+fn tuned() -> bool {
+    std::env::var("OPOKAY_GPU_TUNED").is_ok_and(|v| v == "1")
+}
+
+/// The two models, and whether the GPU's output is only close (lossy).
+fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
+    let path = model_path()?;
+    let gguf = !path.is_dir();
+    let mut gpu = GpuBackend::new().unwrap();
+    let quant = if tuned() {
+        Quant::Auto
+    } else {
+        gpu.set_gemm(GemmKind::F32);
+        gpu.set_gemv(Gemv::F32);
+        // (a checkpoint stays bf16; a GGUF file keeps its blocks)
+        if gguf { Quant::Auto } else { Quant::Bf16 }
+    };
+    let opts = Options { kv_tokens: 2048, slots: 2, snapshots: 2 };
+    let mut backend = QwenGpu::new(gpu, quant);
+    backend.kv_f16 = kv_f16();
+    let g = Model::load(&path, backend, opts).unwrap();
+    let c = Model::load(&path, Cpu::new(), opts).unwrap();
+    eprintln!("{} on {}", path.display(), g.backend.name());
+    Some((g, c, gguf || tuned() || kv_f16()))
+}
+
+fn prompt(n: usize) -> Vec<u32> {
+    (0..n).map(|i| (i * 7919 % 50000) as u32 + 100).collect()
+}
+
+#[test]
+#[ignore]
+fn gpu_matches_cpu() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    // (a GGUF file's embedding table goes to bf16 on the GPU, and the tuned kernels round
+    // their inputs: looser)
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let vocab = c.cfg.vocab_size;
+
+    // One pass of 40 rows: every layer's input and every row's logits.
+    let ids = prompt(40);
+    let (mut sg, mut sc) = (g.new_state().unwrap(), c.new_state().unwrap());
+    let fg = g.forward(&mut sg, &ids, true, true).unwrap();
+    let fc = c.forward(&mut sc, &ids, true, true).unwrap();
+    g.free_state(sg);
+    c.free_state(sc);
+    let mut worst = 0f64;
+    let mut line = String::new();
+    for (i, (a, b)) in fg.hidden.iter().zip(&fc.hidden).enumerate() {
+        let e = rel(a, b);
+        worst = worst.max(e);
+        if i % 4 == 0 || i + 1 == fg.hidden.len() || e > tol {
+            line += &format!(" {i}:{e:.1e}");
+        }
+    }
+    eprintln!("hidden states, rel err by layer:{line}");
+    let el = rel(&fg.logits, &fc.logits);
+    let agree = fg.logits.chunks(vocab).zip(fc.logits.chunks(vocab)).filter(|(a, b)| argmax(a) == argmax(b)).count();
+    eprintln!("logits rel err {el:.2e}, argmax agrees at {agree}/{}", ids.len());
+    assert!(worst < tol && el < tol, "hidden {worst:.2e}, logits {el:.2e}");
+    if lossy {
+        assert!(agree * 10 >= ids.len() * 9, "argmax agrees at only {agree}/{}", ids.len());
+    } else {
+        assert_eq!(agree, ids.len());
+    }
+
+    // In pieces that cross a KV page (128 positions), then decoding.
+    let ids = prompt(300);
+    let (mut sg, mut sc) = (g.new_state().unwrap(), c.new_state().unwrap());
+    for (from, to) in [(0, 1), (1, 130), (130, 300)] {
+        let a = g.forward(&mut sg, &ids[from..to], false, false).unwrap().logits;
+        let b = c.forward(&mut sc, &ids[from..to], false, false).unwrap().logits;
+        let e = rel(&a, &b);
+        eprintln!("piece {from}..{to}: logits rel err {e:.2e}");
+        assert!(e < tol, "piece {from}..{to}: {e:.2e}");
+    }
+    let mut tok = 1000;
+    for step in 0..4 {
+        let a = g.forward(&mut sg, &[tok], false, false).unwrap().logits;
+        let b = c.forward(&mut sc, &[tok], false, false).unwrap().logits;
+        let e = rel(&a, &b);
+        eprintln!("decode {step}: logits rel err {e:.2e}");
+        assert!(e < tol, "decode {step}: {e:.2e}");
+        tok = argmax(&b);
+    }
+    g.free_state(sg);
+    c.free_state(sc);
+
+    // Greedy.
+    let ids = prompt(20);
+    let (a, b) = (g.generate(&ids, 16).unwrap(), c.generate(&ids, 16).unwrap());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    eprintln!("greedy agrees for {same}/16 tokens");
+    if !lossy {
+        assert_eq!(a, b);
+    }
+}
+
+/// Two sequences in one pass (two runs with their own state slots and pages) give what each
+/// gives alone, and a sequence gives the same again in pages another one used (what their
+/// slots past its end hold does not reach it, HISTORY 8.33).
+#[test]
+#[ignore]
+fn two_sequences_in_one_pass_match_alone() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let (a, b) = (prompt(37), prompt(90)[50..].to_vec());
+    let alone = |g: &mut Model<QwenGpu>, ids: &[u32]| {
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, ids, false, false).unwrap();
+        g.free_state(st);
+        f.logits
+    };
+    let (la, lb) = (alone(&mut g, &a), alone(&mut g, &b));
+    let again = rel(&alone(&mut g, &a), &la);
+    eprintln!("alone again: {again:.2e}");
+    assert!(again < 1e-5);
+    let (mut s1, mut s2) = (g.new_state().unwrap(), g.new_state().unwrap());
+    let both = g.forward_batch(&mut [(&mut s1, &a[..]), (&mut s2, &b[..])]).unwrap();
+    g.free_state(s1);
+    g.free_state(s2);
+    let (ea, eb) = (rel(&both[0], &la), rel(&both[1], &lb));
+    eprintln!("together vs alone: {ea:.2e}, {eb:.2e}");
+    assert!(ea < 1e-5 && eb < 1e-5);
+}
+
+/// A prompt longer than `Model::chunk` is fed in pieces, with the result of one pass.
+#[test]
+#[ignore]
+fn chunked_prefill_matches_one_pass() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let ids = prompt(300);
+    let run = |g: &mut Model<QwenGpu>, chunk: usize| {
+        g.chunk = chunk;
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, &ids, false, false).unwrap();
+        g.free_state(st);
+        f.logits
+    };
+    let (one, pieces) = (run(&mut g, 512), run(&mut g, 100));
+    let e = rel(&pieces, &one);
+    eprintln!("chunks of 100 vs one pass: logits rel err {e:.2e}");
+    assert!(e < 1e-4, "{e:.2e}");
+}
+
+/// Decoding after a long prompt (the attention's keys split over several workgroups, the
+/// prompt in several passes) gives what the CPU gives.
+#[test]
+#[ignore]
+fn long_context_decode_matches_cpu() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let ids = prompt(1500);
+    let (mut sg, mut sc) = (g.new_state().unwrap(), c.new_state().unwrap());
+    let a = g.forward(&mut sg, &ids, false, false).unwrap().logits;
+    let b = c.forward(&mut sc, &ids, false, false).unwrap().logits;
+    eprintln!("prompt of {}: logits rel err {:.2e}", ids.len(), rel(&a, &b));
+    let mut tok = argmax(&b);
+    for step in 0..3 {
+        let a = g.forward(&mut sg, &[tok], false, false).unwrap().logits;
+        let b = c.forward(&mut sc, &[tok], false, false).unwrap().logits;
+        let e = rel(&a, &b);
+        eprintln!("decode {step} at {}: logits rel err {e:.2e}", sg.pos);
+        assert!(e < tol, "decode {step}: {e:.2e}");
+        tok = argmax(&b);
+    }
+}
+
+/// A prompt resumed from a snapshot gives what it gives from the start, on the GPU and on
+/// the CPU; the snapshot outlives the sequence it was taken from.
+#[test]
+#[ignore]
+fn resumed_from_a_snapshot_matches_fresh() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    // (130 tokens: the snapshot's last KV page is partly used, and copied)
+    let (a, b) = (prompt(130), prompt(200));
+    let ab: Vec<u32> = a.iter().chain(&b[130..]).copied().collect();
+    fn run<B: QwenOps>(m: &mut Model<B>, a: &[u32], ab: &[u32]) -> (Vec<f32>, Vec<f32>, usize) {
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, a, false, false).unwrap();
+        assert!(m.snapshot(&st).unwrap());
+        m.free_state(st);
+        let mut st = m.resume(ab).unwrap();
+        let reused = st.pos;
+        let resumed = m.forward(&mut st, &ab[reused..], false, false).unwrap().logits;
+        m.free_state(st);
+        m.drop_snapshots();
+        let mut st = m.new_state().unwrap();
+        let fresh = m.forward(&mut st, ab, false, false).unwrap().logits;
+        m.free_state(st);
+        (resumed, fresh, reused)
+    }
+    for (name, (resumed, fresh, reused)) in [("gpu", run(&mut g, &a, &ab)), ("cpu", run(&mut c, &a, &ab))] {
+        let e = rel(&resumed, &fresh);
+        eprintln!("{name}: reused {reused} tokens, resumed vs fresh {e:.2e}");
+        assert_eq!(reused, a.len());
+        assert!(e < tol, "{name}: {e:.2e}");
+    }
+}
+
+/// After a verification of 4 tokens rolled back to its first 2, the sequence goes on as if
+/// only those 2 had been fed, on the GPU and on the CPU.
+#[test]
+#[ignore]
+fn rollback_matches_feeding_the_kept_tokens() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let ids = prompt(60);
+    let (drafts, next) = ([11u32, 22, 33, 44], [55u32]);
+    fn run<B: QwenOps>(m: &mut Model<B>, ids: &[u32], drafts: &[u32], next: &[u32]) -> (Vec<f32>, Vec<f32>) {
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, ids, false, false).unwrap();
+        m.verify(&mut st, drafts).unwrap();
+        m.rollback(&mut st, drafts.len(), 2);
+        let after = m.forward(&mut st, next, false, false).unwrap().logits;
+        m.free_state(st);
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, ids, false, false).unwrap();
+        m.forward(&mut st, &drafts[..2], false, false).unwrap();
+        let want = m.forward(&mut st, next, false, false).unwrap().logits;
+        m.free_state(st);
+        (after, want)
+    }
+    for (name, (after, want)) in
+        [("gpu", run(&mut g, &ids, &drafts, &next)), ("cpu", run(&mut c, &ids, &drafts, &next))]
+    {
+        let e = rel(&after, &want);
+        eprintln!("{name}: rolled back vs fed {e:.2e}");
+        assert!(e < tol, "{name}: {e:.2e}");
+    }
+}
+
+/// The MTP head of an HF checkpoint (its `mtp.*` tensors): its draft on the GPU is the
+/// CPU's, and the engine's speculative greedy decoding gives plain greedy's tokens on both.
+#[test]
+#[ignore]
+fn mtp_drafts_and_speculation_match() {
+    use opokay_model::SamplerConfig;
+    use opokay_model::engine::{Engine, Event, Request};
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let path = model_path().unwrap();
+    if !path.is_dir() {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+        return;
+    }
+    g.load_mtp(&path).unwrap();
+    c.load_mtp(&path).unwrap();
+    let tol = if lossy { 5e-2 } else { 1e-4 };
+    let ids = prompt(40);
+    fn draft<B: QwenOps>(m: &mut Model<B>, ids: &[u32]) -> Vec<f32> {
+        let mut st = m.new_state().unwrap();
+        let (logits, pend) = m.prefill_mtp(&mut st, ids).unwrap();
+        let pend = pend.then(argmax(&logits));
+        let d = m.mtp(&st, &pend.h, &pend.next, pend.first_pos).unwrap().0;
+        m.free_state(st);
+        d
+    }
+    let e = rel(&draft(&mut g, &ids), &draft(&mut c, &ids));
+    eprintln!("MTP draft logits, GPU vs CPU: {e:.2e}");
+    assert!(e < tol, "{e:.2e}");
+
+    fn speculative<B: QwenOps>(m: Model<B>, ids: &[u32], n: usize) -> (Vec<u32>, Model<B>) {
+        let mut e = Engine::new(m, 1);
+        e.drafts = 2;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req =
+            Request { prompt: ids.to_vec(), sampler: SamplerConfig::greedy(), max_new: n, stop: vec![], keep: None };
+        e.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));
+        while e.busy() {
+            e.step().unwrap();
+        }
+        let toks = rx.try_iter().filter_map(|ev| if let Event::Token(t) = ev { Some(t) } else { None }).collect();
+        (toks, e.model)
+    }
+    fn check<B: QwenOps>(name: &str, m: Model<B>, ids: &[u32]) {
+        let (spec, mut m) = speculative(m, ids, 24);
+        let plain = m.generate(ids, 24).unwrap();
+        eprintln!("{name}: speculative greedy {} tokens, same as plain: {}", spec.len(), spec == plain);
+        assert_eq!(spec, plain, "{name}");
+    }
+    check("gpu", g, &ids);
+    check("cpu", c, &ids);
+}
+
+/// Sequences speculating together (one round for all, their verification in one pass, a
+/// third waiting for a slot): each one's greedy tokens are plain greedy's, on both.
+#[test]
+#[ignore]
+fn speculation_of_many_sequences_matches() {
+    use opokay_model::SamplerConfig;
+    use opokay_model::engine::{Engine, Event, Request};
+    let Some((mut g, mut c, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let path = model_path().unwrap();
+    if !path.is_dir() {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+        return;
+    }
+    g.load_mtp(&path).unwrap();
+    c.load_mtp(&path).unwrap();
+    let prompts: Vec<Vec<u32>> = [30, 45, 38].iter().map(|&n| prompt(n)).collect();
+    // (`chunk`: the third prompt is fed in pieces while the others generate, each piece in
+    // their verification's pass)
+    fn check<B: QwenOps>(name: &str, mut m: Model<B>, prompts: &[Vec<u32>], chunk: usize) -> Model<B> {
+        assert!(m.spec_seqs() >= 2, "two sequences per round");
+        let chunk0 = m.chunk;
+        m.chunk = chunk;
+        let mut e = Engine::new(m, 2);
+        e.drafts = 3;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, p) in prompts.iter().enumerate() {
+            let req =
+                Request { prompt: p.clone(), sampler: SamplerConfig::greedy(), max_new: 24, stop: vec![], keep: None };
+            let tx = tx.clone();
+            e.submit(req, Box::new(move |ev| tx.send((i, ev)).is_ok()));
+        }
+        while e.busy() {
+            e.step().unwrap();
+        }
+        eprintln!(
+            "{name}, chunk {chunk}: speculative rounds by sequences {:?}, passes with a prompt's piece {}",
+            e.rounds_of, e.mixed_passes
+        );
+        assert!(e.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
+        assert!(e.mixed_passes > 0, "a prompt's piece in a round's pass");
+        let mut m = e.model;
+        m.chunk = chunk0;
+        let mut toks = vec![Vec::new(); prompts.len()];
+        for (i, ev) in rx.try_iter() {
+            if let Event::Token(t) = ev {
+                toks[i].push(t);
+            }
+        }
+        for (i, (p, spec)) in prompts.iter().zip(toks).enumerate() {
+            let plain = m.generate(p, 24).unwrap();
+            eprintln!("{name} {i}: same as plain: {}", spec == plain);
+            assert_eq!(spec, plain, "{name} {i}");
+        }
+        m.drop_snapshots();
+        m
+    }
+    let g = check("gpu", g, &prompts, 512);
+    check("gpu", g, &prompts, 16);
+    let c = check("cpu", c, &prompts, 512);
+    check("cpu", c, &prompts, 16);
+}
+
+/// How often the MTP head's draft is the token greedy decoding then picks, over a few chat
+/// prompts. The conventions of reading the head (the halves of `fc`, the norms' `1 + w`, the
+/// positions of its rows) leave the output right when they are wrong, through verification,
+/// and only lower this: so a floor on it pins them down.
+fn draft_accuracy<B: QwenOps>(m: &mut Model<B>, tok: &opokay_model::Tokenizer, n: usize) -> (usize, usize) {
+    use opokay_model::chat::{ChatOptions, Message, render};
+    let prompts = [
+        "東京の特徴を三つ、簡潔に挙げてください。",
+        "Explain the difference between TCP and UDP in a few sentences.",
+        "日本の四季について、それぞれ一文ずつ説明してください。",
+        "Write a Python function that reverses a string.",
+    ];
+    let opts = ChatOptions { enable_thinking: false, ..Default::default() };
+    let (mut hit, mut all) = (0, 0);
+    for p in prompts {
+        let ids = tok.encode(&render(&[Message::user(p)], &opts).unwrap());
+        let mut st = m.new_state().unwrap();
+        let (logits, pend) = m.prefill_mtp(&mut st, &ids).unwrap();
+        let mut next = argmax(&logits);
+        let pend = pend.then(next);
+        let mut draft = argmax(&m.mtp(&st, &pend.h, &pend.next, pend.first_pos).unwrap().0);
+        for _ in 0..n {
+            let (logits, h) = m.forward_hidden(&mut st, &[next], &[0]).unwrap();
+            next = argmax(&logits);
+            hit += (draft == next) as usize;
+            all += 1;
+            draft = argmax(&m.mtp(&st, &h, &[next], st.pos).unwrap().0);
+        }
+        m.free_state(st);
+    }
+    (hit, all)
+}
+
+#[test]
+#[ignore]
+fn mtp_drafts_are_mostly_right() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let path = model_path().unwrap();
+    if !path.is_dir() {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+        return;
+    }
+    g.load_mtp(&path).unwrap();
+    let tok = opokay_model::repl::tokenizer(&path).unwrap();
+    let (hit, all) = draft_accuracy(&mut g, &tok, 64);
+    let rate = hit as f64 / all as f64;
+    eprintln!("MTP drafts right: {hit}/{all} ({:.0}%)", 100.0 * rate);
+    assert!(rate >= MTP_FLOOR, "MTP drafts right only {:.0}% of the time", 100.0 * rate);
+}
+
+/// The floor of `mtp_drafts_are_mostly_right` (0.8B, f32: 68% measured; 1% with the halves of
+/// `fc` swapped, 0% with the norms read without their `1 +`; HISTORY 8.20).
+const MTP_FLOOR: f64 = 0.5;
+
+/// The two-stage head (a coarse copy picks the candidates, whose logits are exact): the top 20 of
+/// every row are candidates, even for a prompt of random tokens (a flat distribution, harder for
+/// the coarse copy than text), and greedy decoding gives the same tokens.
+#[test]
+#[ignore]
+fn two_stage_head_keeps_the_top() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let vocab = g.cfg.vocab_size;
+    let ids = prompt(40);
+    let run = |g: &mut Model<QwenGpu>| {
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, &ids, false, true).unwrap();
+        g.free_state(st);
+        f.logits
+    };
+    let full = run(&mut g);
+    g.enable_two_stage_head().unwrap();
+    let two = run(&mut g);
+    let mut worst = 0f32;
+    for (a, b) in full.chunks(vocab).zip(two.chunks(vocab)) {
+        let mut top: Vec<usize> = (0..vocab).collect();
+        top.sort_by(|&i, &j| a[j].total_cmp(&a[i]));
+        for &i in &top[..20] {
+            assert!(b[i].is_finite(), "a top-20 token is not a candidate");
+            worst = worst.max((a[i] - b[i]).abs() / a[top[0]].abs().max(1.0));
+        }
+        assert_eq!(argmax(a), argmax(b));
+    }
+    eprintln!("two-stage head: top 20 of 40 rows are candidates, logits within {worst:.1e}");
+    assert!(worst < 1e-3, "{worst:.1e}");
+    let short = prompt(20);
+    let a = g.generate(&short, 16).unwrap();
+    g.set_two_stage_head(false);
+    let b = g.generate(&short, 16).unwrap();
+    assert_eq!(a, b);
+}
+
+/// The prefill attention on cooperative matrices against the other kernels, on the GPU alone
+/// (f16 KV): every layer's input after a pass of 1500 rows (past Gemma 4's window of 1024,
+/// and through its global layers' heads of 512), by the median row, over the first 8 layers
+/// (Gemma 4 amplifies any rounding layer by layer, to 0.3 at its last against the CPU from
+/// either kernel: HISTORY 8.40).
+#[test]
+#[ignore]
+fn coop_attention_matches_the_other_kernels() {
+    let Some(path) = model_path() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let mut backend = QwenGpu::new(GpuBackend::new().unwrap(), Quant::Auto);
+    backend.kv_f16 = true;
+    let mut g = Model::load(&path, backend, Options { kv_tokens: 2048, slots: 1, snapshots: 0 }).unwrap();
+    let ids = prompt(1500);
+    let mut run = |coop: bool| {
+        g.backend.coop_attention = coop;
+        let mut st = g.new_state().unwrap();
+        let f = g.forward(&mut st, &ids, false, true).unwrap();
+        g.free_state(st);
+        f
+    };
+    let (a, b) = (run(true), run(false));
+    let h = g.cfg.hidden_size;
+    let mut line = String::new();
+    let mut worst = 0f64;
+    for (i, (x, y)) in a.hidden.iter().zip(&b.hidden).enumerate() {
+        let mut per: Vec<f64> = (0..ids.len()).map(|r| rel(&x[r * h..(r + 1) * h], &y[r * h..(r + 1) * h])).collect();
+        per.sort_by(f64::total_cmp);
+        let med = per[per.len() / 2];
+        if i < 8 {
+            worst = worst.max(med);
+        }
+        line += &format!(" {i}:{med:.1e}");
+    }
+    eprintln!("median row's rel err by layer:{line}");
+    assert!(worst < 5e-2, "median row {worst:.2e}");
+}

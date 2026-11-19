@@ -1,10 +1,11 @@
-# yaxen 設計書
+# opokay 設計書
 
 Qwen3.5 / Qwen3.8 (アーキテクチャ `qwen35`: Gated DeltaNet とゲート付き attention の混成) を、この機械の GPU で
 動かす Rust の推論エンジン。PLaMo 3 翻訳サーバ yaxus のエンジン (GGUF の読み込み、量子化した行列積のカーネル、ページ式
 KV) から始めて、PLaMo の経路は外した。用途は汎用チャットで、端末の対話と OpenAI 互換のサーバを持つ。
 
-- 経緯と計測の一次記録は [HISTORY.md](HISTORY.md) (本文の「HISTORY 8.12」などはその節)。
+- 経緯と計測の一次記録は [HISTORY.md](HISTORY.md) (本文の「HISTORY 8.12」などはその節)。2026-11-20 に yaxen から改名した
+  (HISTORY 8.69。8.68 までの記録は旧名)。
 - llama.cpp での基準値と GGUF の中身は [docs/llama-cpp-baseline.md](docs/llama-cpp-baseline.md)。
 - yaxus の設計と記録は [docs/from-yaxus](docs/from-yaxus) (編集しない)。
 
@@ -62,10 +63,10 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
   k の射影、RoPE θ 1e6 と `rope_freqs`。q/k/v の RMSNorm、スコアのスケール 1、出力のゲートなし、attention の後の RMSNorm。
   FFN は密な GELU の MLP と 128 個から 8 個のエキスパート (中間 704、GELU、エキスパートごとの係数) を並べて足す。層の出力の
   スカラー、埋め込みに `sqrt(2816)`、logits に `30 tanh(x/30)`、出力行列は埋め込み (Q6_K) と共有。トークナイザは
-  SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`yaxen-qwen35` の `Model` が層を持つ
+  SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`opokay-model` の `Model` が層を持つ
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
-  取り寄せて `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
+  取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 
 ### 1.3 計算 (HF の `modeling_qwen3_5.py` と一致することを確かめた形)
 
@@ -88,12 +89,12 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
 
 | クレート | 内容 |
 |---|---|
-| `yaxen-model` | GGUF と safetensors の読み込み (`TensorRef`、`stack_rows`、`split_cols`)、ggml の形式と GPU 用の並べ替え、量子化 (Q8、Q4、Q4_K)、ページ式の KV (`KvCache`、`PassMeta`) |
-| `yaxen-qwen35` | 設定、`QwenOps` と `Model<B>`、f32 の CPU 参照 (`Cpu`)、エンジン、トークナイザ、チャットテンプレート、サンプラー、端末の対話 (`repl`) |
-| `yaxen-backend-gpu` | wgpu (Vulkan、Metal) のカーネルと `GpuBackend`、qwen35 の実装 `QwenGpu` (`src/qwen/`) |
-| `yaxen` | コマンド `yaxen chat` と `yaxen serve` (axum) |
+| `opokay-core` | GGUF と safetensors の読み込み (`TensorRef`、`stack_rows`、`split_cols`)、ggml の形式と GPU 用の並べ替え、量子化 (Q8、Q4、Q4_K)、ページ式の KV (`KvCache`、`PassMeta`) |
+| `opokay-model` | 設定、`QwenOps` と `Model<B>`、f32 の CPU 参照 (`Cpu`)、エンジン、トークナイザ、チャットテンプレート、サンプラー、端末の対話 (`repl`) |
+| `opokay-gpu` | wgpu (Vulkan、Metal) のカーネルと `GpuBackend`、qwen35 の実装 `QwenGpu` (`src/qwen/`) |
+| `opokay` | コマンド `opokay chat` と `opokay serve` (axum) |
 
-## 3. 推論 (`yaxen-qwen35`)
+## 3. 推論 (`opokay-model`)
 
 ### 3.1 `QwenOps` と `Model<B>`
 
@@ -156,7 +157,7 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
 出力行列 (語彙 248,320 行) は毎ステップ全部読まれ、9B ではデコードの 14% を占める。読み込み時に Q2_K に量子化し直した写しを持ち、
 写しで各行の上位 512 個 (`CANDIDATES`) を選んで、その行だけをホスト側でファイルの行から正確に計算する (他は `-inf`)。既定の
 サンプラーは上位 20 個しか使わないので、それが候補に入っていれば出力は変わらない (分布の平らなランダムな入力でも 0.8B と 4B で
-漏れなし、HISTORY 8.24)。`yaxen` では GPU で既定で使い、`--exact-head` で切る。perplexity や CPU との比較は使わない。
+漏れなし、HISTORY 8.24)。`opokay` では GPU で既定で使い、`--exact-head` で切る。perplexity や CPU との比較は使わない。
 
 ### 3.5 エンジン (`engine.rs`)
 
@@ -166,7 +167,7 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
   その一片を同じパスに入れる (`Engine::mix`、既定。`Model::forward_batch_with`、`Model::spec_rounds_with` の `Piece`。一片は
   生成中の系列の行と合わせて 512 行になる長さ。投機のラウンドでは系列と一片が `Model::spec_seqs` 以下のとき)。重みの読み込みが
   1 回で済み、27B で読み込みの間の時間が約 3% 短い (HISTORY 8.63)。そのパスでは生成中の系列の行もプリフィルと同じ int8 の
-  活性で計算される (25 行以上のパスは int8 の GEMM)。`yaxen` の既定 (`--mix auto`) は密なモデルだけで、MoE では
+  活性で計算される (25 行以上のパスは int8 の GEMM)。`opokay` の既定 (`--mix auto`) は密なモデルだけで、MoE では
   入れない (35B-A3B で 0.5〜1%、Gemma 4 で 1〜1.7% 遅く、HISTORY 8.64)。入らないとき (`--mix off`、MoE、系列が多すぎるとき)
   はプロンプトを 512 トークン (MoE は 2,048) のパスで別に流す。
   MTP があり、生成中の系列がどれも MTP の入力 (`Pending`) を持っていて `Model::spec_seqs` 以下なら、全系列で 1 つの投機の
@@ -194,7 +195,7 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 上位 20 logits < 2e-5、全位置の argmax と greedy 32 トークン)。bf16 の重みは mmap から借り、それ以外は f32 に展開するので
 小さいモデル向け。GPU の正しさはこれと比べて確かめる。
 
-## 4. GPU バックエンド (`yaxen-backend-gpu`)
+## 4. GPU バックエンド (`opokay-gpu`)
 
 ### 4.1 構成
 
@@ -218,8 +219,8 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
   (24 / 27 / 20 u32 / 256 値) に、`d` は別のバッファに。格子 (ggml の `iq3xxs_grid` 256 個、`iq3s_grid` 512 個、`iq2s_grid`
   1024 個 × 8 バイト) の 1 項目が 4 値 (IQ2_S は 8 値) のバイトで、整数のカーネルはワークグループのメモリ (IQ3_XXS は 4 部を
   交互に、ほかは 1 部) から引く。符号はバイトごとに反転して 1 足す (格子の値は 0 にならないので繰り上がらない、`sgn4`)。
-  IQ3_XXS の符号は 7 ビットの番号とその偶奇 (ggml の `ksigns_iq2xs` と同じ)。表は `yaxen_model::iq_tables` (ggml から、MIT)。
-- 出力行列だけ別の形式にできる (`QwenGpu::output_quant`、`yaxen --output-quant q4k`: 読み込み時に Q4_K に量子化し直す)。既定は
+  IQ3_XXS の符号は 7 ビットの番号とその偶奇 (ggml の `ksigns_iq2xs` と同じ)。表は `opokay_core::iq_tables` (ggml から、MIT)。
+- 出力行列だけ別の形式にできる (`QwenGpu::output_quant`、`opokay --output-quant q4k`: 読み込み時に Q4_K に量子化し直す)。既定は
   ファイルのまま (HISTORY 8.16: 9B で 4〜8% 速くなるが PPL +0.38%、読み込みが 6 s 遅い)。
 
 ### 4.3 qwen35 のカーネル (すべて f32)
@@ -232,7 +233,7 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 | `qw_gated_norm` | ゲート付き RMSNorm |
 | `qw_qk_prep` | q/k の RMSNorm、部分 RoPE、K と V を KV の slot に書く (KV を読み書きする 3 つは f16 の KV 用の `_kvh` 版もある) |
 | `qw_attention_g{G}_d256` + `qw_attn_combine` | 16 行以下のパス (デコード、検証): (行, KV ヘッド) ごとに G 個の q ヘッドをまとめ、キーを 256 以上ずつワークグループに分けて (約 256 ワークグループになるまで) 後で合わせる |
-| `qw_attn_coop` + `qw_v_tail` | 17 行以上のパスで 16x16 の行列コアがあり KV が f16 のとき (780M の既定、HISTORY 8.33): (32 行のタイル, q ヘッド) ごとに `S = Q Kᵀ` と `O += P V` を行列コアで 32 キーずつ。キーは 1 回なめ、ブロックごとに行の最大値を更新する。O の累積はレジスタにあり行ごとに掛け直せないので、最大値が e^8 倍を超えて増えた行があるブロックだけ、O をワークグループのメモリに書き出して行ごとに掛けて読み戻す (ほぼ最初のブロックだけ)。それ以外は古い最大値に対して `P = exp(S - max)` (e^8 まで、f16 に収まる。前は最大値を求める 1 パス目があり S を 2 回計算していた、HISTORY 8.47)。Q は f16 にして作業用バッファから、K と V は arena から直接行列として読み、S と P はワークグループのメモリを通す。律速は行列の読み込みで、読んだ行列を 2 回の積に使う。行列コアは 0 との積でも B の値で丸めが変わるので、`qw_v_tail` が系列の末尾から 32 の倍数までと MTP の位置 0 の V を 0 にしてから読む (`YAXEN_ATTN_COOP=0` で次の行のカーネル) |
+| `qw_attn_coop` + `qw_v_tail` | 17 行以上のパスで 16x16 の行列コアがあり KV が f16 のとき (780M の既定、HISTORY 8.33): (32 行のタイル, q ヘッド) ごとに `S = Q Kᵀ` と `O += P V` を行列コアで 32 キーずつ。キーは 1 回なめ、ブロックごとに行の最大値を更新する。O の累積はレジスタにあり行ごとに掛け直せないので、最大値が e^8 倍を超えて増えた行があるブロックだけ、O をワークグループのメモリに書き出して行ごとに掛けて読み戻す (ほぼ最初のブロックだけ)。それ以外は古い最大値に対して `P = exp(S - max)` (e^8 まで、f16 に収まる。前は最大値を求める 1 パス目があり S を 2 回計算していた、HISTORY 8.47)。Q は f16 にして作業用バッファから、K と V は arena から直接行列として読み、S と P はワークグループのメモリを通す。律速は行列の読み込みで、読んだ行列を 2 回の積に使う。行列コアは 0 との積でも B の値で丸めが変わるので、`qw_v_tail` が系列の末尾から 32 の倍数までと MTP の位置 0 の V を 0 にしてから読む (`OPOKAY_ATTN_COOP=0` で次の行のカーネル) |
 | `gm_prep`、`gm_attention_g{G}_d{256,512}` + `gm_attn_combine` | Gemma 4: q/k/v の RMSNorm と 2 種類の RoPE、KV への書き込み (全文の層は k を v にも)。attention はデコード型の分割で窓つき。プリフィルは `qw_attn_coop` (局所の層) と `qw_attn_coop_d512` (全文の層) に窓を渡し出力ゲートを切って使う |
 | `qw_attn_tile_d256` | 17 行以上のパス (プリフィル) で行列コアを使わないとき: (最大 32 行のタイル, q ヘッド) ごとに、K を 32 キーずつワークグループのメモリに載せてタイルの全行で使う。部分の内積は同じ行の 8 レーンで subgroup のシャッフルで足し、V は arena から読む。レーンは 8 vec4 おきに受け持つ (連続させると 8 重のバンク衝突、HISTORY 8.19)。subgroup が無ければ前の行のカーネル |
 
@@ -276,7 +277,7 @@ VGPR 81〜128 本、ドライバの計算)。80 本以下にして 3 つにす�
 重み 15.8 GB、KV 64 KB/トークン (f16、32k で 2 GiB、MTP で 1 層分増える)、DeltaNet のスロット 約 150 MB × (slots + snapshots)、
 検証のチェックポイント 約 1 GB × 投機の系列数 (1 系列 7 行)、活性 1 GB 未満。GTT の上限 (約 31 GiB) に収まる。
 
-`yaxen` は読み込みの後に、このプロセスの GPU のバッファ (`GpuBackend::live_bytes`) + パスの分 1.5 GiB + 他のプロセスの使用量が
+`opokay` は読み込みの後に、このプロセスの GPU のバッファ (`GpuBackend::live_bytes`) + パスの分 1.5 GiB + 他のプロセスの使用量が
 GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY 8.65。27B の `--mtp` で `--kv-tokens` 49,152 なら 21.9 GiB、
 200,000 で警告)。ドライバの使用量はバッファを使うまで増えないので、起動できても KV が埋まったところで止まり得る。
 
@@ -291,7 +292,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 
 ## 6. コマンドとサーバ
 
-- `yaxen summarize MODEL FILE [-o OUT.md]` (`summarize.rs`、`doc.rs`、HISTORY 8.34): PDF (poppler の `pdftotext`、ページごと。
+- `opokay summarize MODEL FILE [-o OUT.md]` (`summarize.rs`、`doc.rs`、HISTORY 8.34): PDF (poppler の `pdftotext`、ページごと。
   ページの最長の行の 8 割に満たない行で段落を切る。文字がほとんど無ければスキャンとみなし OCR を案内する)、EPUB
   (`container.xml` → OPF の spine の順の XHTML、`h1`〜`h5` で章に分け、ルビ (`rt`、`rp`) は落とす)、UTF-8 のテキストを読む。
   章やページを順に `--part-tokens` (12000) 以下で同じくらいの大きさの部分にまとめ (長い章は段落で切る。目安の 4 分の 1 に満たない
@@ -299,7 +300,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   (`--part-chars` 400 字程度) し、部分の要約から全体 (`--summary-chars` 800 字程度と 5〜10 項目の箇条書き) を書く。部分の要約が
   1 つのプロンプトに収まらなければ段階的にまとめる。1 部分の文書は 1 回で要約する。温度 0.7、top_p 0.8、top_k 20、thinking なし
   (`--think`)。`--instruction` で要約への注文を足す、`--dry-run` は部分の分け方だけを見せる。出力は Markdown (全体、部分ごと)。
-- `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]` (`review.rs`、HISTORY 8.35): 同じ読み込みで、自分のプロンプト (既定は
+- `opokay review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]` (`review.rs`、HISTORY 8.35): 同じ読み込みで、自分のプロンプト (既定は
   技術記事の編集者向けの下読み、`review_prompt.md`) をシステムプロンプトに、文書をユーザーのメッセージにして出力させる。
   `--part-tokens` (既定 `auto`: 64,000 トークンまでの文書は 1 回のプロンプトで、それより長いものは 16,000 ずつ。HISTORY 8.67)
   を超える文書は部分ごとに「指示の各項目に使える材料のメモ」を取り、メモ全体から出力を作る。
@@ -321,7 +322,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   小さい方) の KV を取る (HISTORY 8.67)。渡せば N はそれに収まる数 (`--kv-tokens` ÷ 1 部分に要るトークン) で頭打ち。
   スナップショットはシステムプロンプトの状態の 1 つ (HISTORY 8.66)。行の結果はパスの組み方によらない (下の 3 点を
   直した後、Gemma 4 と 35B-A3B の 3 冊で並行 1 と 3 の出力がバイト単位で同じ)。
-- `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
+- `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
@@ -332,9 +333,9 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 
 ## 7. 検証と計測
 
-- テスト (CLAUDE.md にコマンド): HF との一致 (`yaxen-qwen35/tests/golden.rs`)、トークナイザとテンプレート (`tests/tokenizer.rs`)、
-  エンジン (`tests/engine.rs`)、GPU と CPU の一致 (`yaxen-backend-gpu/tests/qwen_vs_cpu.rs`: 既定は 0.8B の f32 の経路、
-  `YAXEN_QWEN35` で他のモデル、`YAXEN_GPU_TUNED=1` で既定の経路)、カーネル単体 (`tests/kernels.rs`: 各形式の行列積をホスト側と
+- テスト (CLAUDE.md にコマンド): HF との一致 (`opokay-model/tests/golden.rs`)、トークナイザとテンプレート (`tests/tokenizer.rs`)、
+  エンジン (`tests/engine.rs`)、GPU と CPU の一致 (`opokay-gpu/tests/qwen_vs_cpu.rs`: 既定は 0.8B の f32 の経路、
+  `OPOKAY_QWEN35` で他のモデル、`OPOKAY_GPU_TUNED=1` で既定の経路)、カーネル単体 (`tests/kernels.rs`: 各形式の行列積をホスト側と
   比べる)、カーネルの文字列の検査 (`kernels.rs` の単体テスト: ループが終わる、naga で検証できる、名前が重ならない)。
 - 計測用の example: `qwen_timing` (プリフィルとデコード)、`qwen_ppl` (llama-perplexity と同じ切り方の perplexity)、
   `qwen_mtp` (MTP の下書きの的中)、`qwen_spec` (投機と普通の greedy)、`bits` (CPU 参照の出力のダイジェスト)、
@@ -349,7 +350,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 
 ## 8. 性能 (同じ GGUF、llama.cpp は `llama-bench`、計測 1 回)
 
-| | llama.cpp | yaxen |
+| | llama.cpp | opokay |
 |---|---|---|
 | 9B (Q4_K_S) プリフィル 512 / 4,096 / 16,384 (tok/s) | 283.6 / 278.1 / 255.3 | 336.6 / 331.6 / 308.8 |
 | 9B デコード (文脈 512 / 4k / 16k) | 14.39 / 13.75 / 12.74 | 14.4 / 13.7 / 12.0 |

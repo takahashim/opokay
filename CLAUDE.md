@@ -1,8 +1,9 @@
-# yaxen: 作業メモ (Claude Code 向け)
+# opokay: 作業メモ (Claude Code 向け)
 
 yaxus (PLaMo 3 翻訳サーバ、`~/git/yaxus`) からフォークした Rust の LLM 推論エンジン。Qwen3.5 / Qwen3.8 (architecture
 `qwen35`: Gated DeltaNet + gated attention) を、この機械 (Ryzen 7 8745H / Radeon 780M、60 GiB 共有メモリ、GTT 上限
-約 31 GiB) の GPU で動かす。用途は汎用チャット (`yaxen chat`、OpenAI 互換の `yaxen serve`)。
+約 31 GiB) の GPU で動かす。用途は汎用チャット (`opokay chat`、OpenAI 互換の `opokay serve`)。
+2026-11-20 に yaxen から改名した (HISTORY 8.69、8.68 までの記録と venv の `yaxen-ref` は旧名のまま)。
 GitHub にはまだ公開していない (remote なし)。公開はユーザーの指示があってから。
 
 ## まず読むもの
@@ -33,8 +34,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30〜8.33): perplexity が llama.cpp と揃い、デコード 25 tok/s、プリフィル
   512 / 4k / 12k で 490 / 560 / 507 tok/s (llama.cpp 389 / 372 / 339、HISTORY 8.47)。
   長い文書の要約向け。MTP 層はまだ読まない。
-- 文書の要約 `yaxen summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
-  任意のプロンプトで読ませる `yaxen review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
+- 文書の要約 `opokay summarize` (HISTORY 8.34): 35B-A3B で坊っちゃん全文 (EPUB、5.7 万トークン) が約 5 分。
+  任意のプロンプトで読ませる `opokay review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
   デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 582 / 519 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.47。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
 - 手元の書籍 6 ファイルでの試行 (HISTORY 8.55): 1 冊あたり summarize は 35B / Gemma で約 2.5 分、review は Gemma 5.5 分、35B 11 分、27B (`--mtp`) 24 分。27B の review は `--mtp --parallel 2 --kv-tokens 49152` で 2 冊 29 分 (HISTORY 8.56)。
@@ -47,45 +48,45 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 ## コマンド
 
 ```sh
-cargo build --release -p yaxen && ./target/release/yaxen serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
-./target/release/yaxen summarize MODEL.gguf BOOK.epub -o SUMMARY.md   # PDF / EPUB / テキストの要約 (--dry-run で分け方だけ)
-./target/release/yaxen review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)
-./target/release/yaxen summarize MODEL.gguf A.epub B.pdf ... --out-dir OUT --parallel 3 --skip-existing   # 多くの文書を並べて
+cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
+./target/release/opokay summarize MODEL.gguf BOOK.epub -o SUMMARY.md   # PDF / EPUB / テキストの要約 (--dry-run で分け方だけ)
+./target/release/opokay review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)
+./target/release/opokay summarize MODEL.gguf A.epub B.pdf ... --out-dir OUT --parallel 3 --skip-existing   # 多くの文書を並べて
 # (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分と文書を N 個並べて生成、
 #  --mtp 27B.gguf: 27B の MTP の投機 (lmstudio の 27B の GGUF に MTP 層が入っているので同じファイルを渡す。生成中が 3 系列までなら効く)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
-cargo test --release -p yaxen-qwen35 -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
-YAXEN_REQUIRE_GOLDEN=1 cargo test --release -p yaxen-qwen35 --test tokenizer
-cargo test --release -p yaxen-backend-gpu -- --ignored --test-threads 1   # GPU のテスト (カーネル単体と qwen の GPU 対 CPU、0.8B)
-YAXEN_QWEN35=MODEL cargo test --release -p yaxen-backend-gpu --test qwen_vs_cpu -- --ignored --nocapture
-cargo run --release -p yaxen-backend-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
-cargo run --release -p yaxen-backend-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
-cargo run --release -p yaxen-backend-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
-cargo check --target wasm32-unknown-unknown -p yaxen-backend-gpu   # WebGPU の経路が壊れていないか
-cargo test --release -p yaxen-backend-gpu --test gpu_probe -- --ignored --nocapture --test-threads 1   # GPU の特性 (帯域、演算の速さ)
+cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
+OPOKAY_REQUIRE_GOLDEN=1 cargo test --release -p opokay-model --test tokenizer
+cargo test --release -p opokay-gpu -- --ignored --test-threads 1   # GPU のテスト (カーネル単体と qwen の GPU 対 CPU、0.8B)
+OPOKAY_QWEN35=MODEL cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture
+cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
+cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
+cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
+cargo check --target wasm32-unknown-unknown -p opokay-gpu   # WebGPU の経路が壊れていないか
+cargo test --release -p opokay-gpu --test gpu_probe -- --ignored --nocapture --test-threads 1   # GPU の特性 (帯域、演算の速さ)
 RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets  # CI と同じ
 cargo fmt --all
-cargo run --release -p yaxen-qwen35 --example chat -- MODEL [PROMPT]   # CPU で会話 (小さいモデル)
-cargo run --release -p yaxen-qwen35 --example timing -- MODEL 256
-cargo run --release -p yaxen-qwen35 --example bits -- MODEL   # logits のビットのダイジェスト (組み替えの前後で比べる)
+cargo run --release -p opokay-model --example chat -- MODEL [PROMPT]   # CPU で会話 (小さいモデル)
+cargo run --release -p opokay-model --example timing -- MODEL 256
+cargo run --release -p opokay-model --example bits -- MODEL   # logits のビットのダイジェスト (組み替えの前後で比べる)
 ```
 
-golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
+golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):
 
-- `YAXEN_QWEN35`: モデル (HF のディレクトリか GGUF)。既定は HF キャッシュの Qwen/Qwen3.5-0.8B。
-- `YAXEN_QWEN35_GOLDEN`: golden ファイル。**絶対パス**で渡す (テストの cwd はクレートのディレクトリ)。
+- `OPOKAY_QWEN35`: モデル (HF のディレクトリか GGUF)。既定は HF キャッシュの Qwen/Qwen3.5-0.8B。
+- `OPOKAY_QWEN35_GOLDEN`: golden ファイル。**絶対パス**で渡す (テストの cwd はクレートのディレクトリ)。
   4B なら `$PWD/tests/golden/logits_qwen35_4b.jsonl`。
-- `YAXEN_QWEN35_LOSSY=1`: 量子化 GGUF のとき (許容誤差を緩める)。
+- `OPOKAY_QWEN35_LOSSY=1`: 量子化 GGUF のとき (許容誤差を緩める)。
 
 ## 置き場所
 
 - モデル (HF キャッシュ `~/.cache/huggingface/hub`): Qwen/Qwen3.5-0.8B、Qwen/Qwen3.5-4B (safetensors)、
   Qwen/Qwen3.8-27B (トークナイザと設定だけ、重みなし)、lmstudio-community/Qwen3.8-27B-GGUF の Q4_K_M
-  (yaxen の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので yaxen では読めない)、
+  (opokay の基準)、unsloth/Qwen3.8-27B-GGUF の UD-Q4_K_M (IQ 系の型を含むので opokay では読めない)、
   unsloth/Qwen3.5-0.8B-GGUF の BF16、unsloth/Qwen3.5-9B-GGUF の Q4_K_S (開発の中心)、IQ4_XS、UD-IQ3_XXS (HISTORY 8.27)、unsloth/Qwen3.5-35B-A3B-GGUF の Q4_K_M (MoE、HISTORY 8.30)、google/gemma-4-26B-A4B-it-qat-q4_0-gguf (HISTORY 8.38)、lmstudio-community/Qwen3.5-2B-GGUF と
   4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (前の開発の中心、llama.cpp との一字一句の比較の記録はこれ)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
-- 9B の MTP 層: `~/.cache/yaxen/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。
+- 9B の MTP 層: `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。
 - HF の参照実装用 Python: `~/.venvs/yaxen-ref/bin/python` (torch 2.15 CPU、transformers 5.23)。
   golden の生成スクリプトは `tests/golden/gen_*.py`。
 - llama.cpp: `~/git/llama.cpp` (チェックアウトは触らない)、Vulkan ビルドは `build-vulkan/bin/`
@@ -99,8 +100,8 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
   を検証できない。順序の確認には 4B 以上 (16/32) を使う。
 - Qwen3.5 の小さいモデルは `tie_word_embeddings: true`。27B は false。
 - WGSL でレジスタ配列をループ変数で引くと、Mesa が比較と選択の連鎖にして遅くなる (HISTORY 8.1 の 2)。添字は定数に。
-- `cargo build --release -p yaxen --examples` は example だけを作り、`yaxen` 本体は作り直さない (古い本体で測った失敗がある、
-  HISTORY 8.56)。本体は `--examples` なしで `cargo build --release -p yaxen`。
+- `cargo build --release -p opokay --examples` は example だけを作り、`opokay` 本体は作り直さない (古い本体で測った失敗がある、
+  HISTORY 8.56)。本体は `--examples` なしで `cargo build --release -p opokay`。
 - example を変えたら `cargo build --release --examples` してから `./target/release/examples/...` を動かす (古いバイナリで測った失敗がある)。
 - WGSL の予約語 (`meta`、`active` など) は naga で弾かれる。新しいカーネルは `kernels::qwen_kernels_parse_and_validate` に足す。
 - ワークグループのメモリで、同じ wave のレーンが 128 バイトおきに読むと 8 重のバンク衝突になる (HISTORY 8.19)。
@@ -108,8 +109,8 @@ golden テストの環境変数 (`crates/yaxen-qwen35/tests/golden.rs`):
   0 との積でも B の値で丸めが変わる (マスクした位置の古い値が漏れる、HISTORY 8.33)。ISA は `RADV_DEBUG=shaders,shaderstats` で見られる。
 - int8 の内積 (`v_dot4_i32_iu8`) は、入力 2 つと累積が別々のレジスタのとき、レジスタの番号の組み合わせで 1 命令 2.0〜4.0 サイクルと
   変わる (HISTORY 8.61)。合成カーネルの「内積だけ」の速さを内積の上限と読まない。
-- `YAXEN_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
-- `qwen_timing` のプリフィルには、`precompile` に入っていないカーネルの初回のコンパイルが入る (`YAXEN_COMPILE_LOG=1` で見える)。
+- `OPOKAY_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
+- `qwen_timing` のプリフィルには、`precompile` に入っていないカーネルの初回のコンパイルが入る (`OPOKAY_COMPILE_LOG=1` で見える)。
   新しいカーネルの比較が逆に出たらまずこれを疑う (HISTORY 8.43)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
