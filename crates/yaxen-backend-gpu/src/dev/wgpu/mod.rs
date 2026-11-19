@@ -230,12 +230,15 @@ impl WgpuDev {
     }
 
     pub(crate) fn storage(&self, label: &str, size: u64) -> Buf {
-        Buf(BufImpl::Wgpu(self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })))
+        Buf(
+            BufImpl::Wgpu(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })),
+            None,
+        )
     }
 
     pub(crate) fn upload(&mut self, label: &str, bytes: &[u8]) -> Buf {
@@ -265,7 +268,7 @@ impl WgpuDev {
             self.queue.submit([]);
             self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
         }
-        Buf(BufImpl::Wgpu(buf))
+        Buf(BufImpl::Wgpu(buf), None)
     }
 
     pub(crate) fn write(&mut self, dst: &Buf, offset: u64, bytes: &[u8]) {

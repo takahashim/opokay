@@ -389,6 +389,10 @@ impl GpuBackend {
     pub fn name(&self) -> String {
         self.g().name()
     }
+    /// Bytes of the GPU buffers this process holds (weights, state, pooled temporaries).
+    pub fn live_bytes() -> u64 {
+        dev::LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// Bytes of weights loaded through this handle.
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes

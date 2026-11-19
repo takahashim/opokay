@@ -257,7 +257,7 @@ impl MetalDev {
         let blit = self.cmd().blitCommandEncoder().expect("a blit encoder");
         blit.fillBuffer_range_value(&b, NSRange { location: 0, length: b.length() }, 0);
         blit.endEncoding();
-        Buf(BufImpl::Metal(MBuf(b)))
+        Buf(BufImpl::Metal(MBuf(b)), None)
     }
 
     fn with_bytes(&self, bytes: &[u8]) -> Retained<Buffer> {
@@ -276,7 +276,7 @@ impl MetalDev {
     }
 
     pub(crate) fn upload(&mut self, _label: &str, bytes: &[u8]) -> Buf {
-        Buf(BufImpl::Metal(MBuf(self.with_bytes(bytes))))
+        Buf(BufImpl::Metal(MBuf(self.with_bytes(bytes))), None)
     }
 
     /// Waits for everything submitted so far; a command buffer that failed is fatal (as
@@ -308,7 +308,7 @@ impl MetalDev {
 
     /// A new buffer per pass: the command buffers that read the previous one retain it.
     pub(crate) fn upload_meta(&mut self, slot: &mut Option<Buf>, data: &[u8]) {
-        *slot = Some(Buf(BufImpl::Metal(MBuf(self.with_bytes(data)))));
+        *slot = Some(Buf(BufImpl::Metal(MBuf(self.with_bytes(data))), None));
     }
 
     fn cmd(&mut self) -> &Retained<ProtocolObject<dyn MTLCommandBuffer>> {

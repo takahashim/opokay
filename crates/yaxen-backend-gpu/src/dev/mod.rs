@@ -23,12 +23,51 @@ use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::device::{DeviceCaps, Environment};
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::device::CompileSettings;
 
+/// Bytes of the buffers made by `Dev::storage` and `Dev::upload` that are still alive (the
+/// weights, the state, the pooled temporaries): what the process holds on the GPU.
+pub(crate) static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A buffer's share of [`LIVE_BYTES`], given back when its last handle goes.
+#[derive(Debug)]
+pub(crate) struct Live(u64);
+
+impl Live {
+    fn new(bytes: u64) -> Arc<Live> {
+        LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        Arc::new(Live(bytes))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// A GPU buffer of either device. Opaque outside the crate: what it holds (a wgpu or a
-/// Metal buffer) is the device layer's business.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Buf(pub(crate) BufImpl);
+/// Metal buffer) is the device layer's business. (The second field counts it in
+/// [`LIVE_BYTES`]; buffers made otherwise, as small metadata, have none.)
+#[derive(Clone, Debug)]
+pub struct Buf(pub(crate) BufImpl, pub(crate) Option<Arc<Live>>);
+
+impl PartialEq for Buf {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+
+impl Eq for Buf {}
+
+impl std::hash::Hash for Buf {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum BufImpl {
@@ -134,20 +173,24 @@ impl Dev {
     /// A zeroed storage buffer of `size` bytes that kernels read and write and copies
     /// read from and write to.
     pub(crate) fn storage(&mut self, label: &str, size: u64) -> Buf {
-        match self {
+        let mut b = match self {
             Dev::Wgpu(d) => d.storage(label, size),
             #[cfg(target_os = "macos")]
             Dev::Metal(d) => d.storage(label, size),
-        }
+        };
+        b.1 = Some(Live::new(size));
+        b
     }
 
     /// A buffer holding `bytes` (weights, tables) for every command recorded from now on.
     pub(crate) fn upload(&mut self, label: &str, bytes: &[u8]) -> Buf {
-        match self {
+        let mut b = match self {
             Dev::Wgpu(d) => d.upload(label, bytes),
             #[cfg(target_os = "macos")]
             Dev::Metal(d) => d.upload(label, bytes),
-        }
+        };
+        b.1 = Some(Live::new(bytes.len() as u64));
+        b
     }
 
     /// Writes `bytes` into `dst` at `offset`, after everything recorded so far (the start
