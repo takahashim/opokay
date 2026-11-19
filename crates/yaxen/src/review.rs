@@ -43,7 +43,8 @@ pub struct ReviewArgs {
     #[arg(long, default_value_t = 6000)]
     pub max_tokens: usize,
     /// About how many characters the output should have (asked in the prompt; a long
-    /// document's notes on each part, half of it). 0: not asked.
+    /// document's notes on each part, and the whole from them, half of it: from the notes the
+    /// output comes out longer, HISTORY 8.68). 0: not asked.
     #[arg(long, default_value_t = 4000)]
     pub chars: usize,
     /// Let the model think first (slower).
@@ -177,6 +178,17 @@ fn length(chars: usize) -> String {
     if chars == 0 { String::new() } else { format!("出力は全体で{chars}字程度にしてください。") }
 }
 
+/// The length asked of the whole from the parts' notes: half of `chars`, as from the notes the
+/// 27B wrote about 1.5 times what was asked (asked 4000 characters, 6304 and, asked more
+/// firmly, 5940) and from the document itself 0.7 times (2824): HISTORY 8.68.
+fn whole_length(chars: usize) -> String {
+    if chars == 0 {
+        String::new()
+    } else {
+        format!("メモの量にかかわらず、出力は全体で{}字程度に収めてください。", chars / 2)
+    }
+}
+
 /// One document read with the prompt, written to `out` (or stdout).
 #[allow(clippy::too_many_arguments)]
 fn review_file(
@@ -268,8 +280,9 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
             .collect();
         let user = format!(
             "対象の文書「{title}」は長いため、部分ごとに読んでメモを取りました。以下がそのメモです。これをもとに、文書全体について\
-             指示に従って出力してください。{}\n\n---\n{}",
-            length(args.chars),
+             指示に従って出力してください。メモは部分ごとに細かく取ってあるので、すべてを盛り込まず、文書全体にとって重要なものを\
+             選んでください。{}\n\n---\n{}",
+            whole_length(args.chars),
             notes.join("\n\n")
         );
         let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;
