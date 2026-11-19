@@ -217,6 +217,25 @@ pub struct SpecRound<'a, T> {
 /// [`MAX_CHECKPOINTS`] DeltaNet states of each (27B: about 1 GB a sequence).
 pub const SPEC_SEQS: usize = 3;
 
+/// A piece of a prompt fed in the pass of other sequences' tokens ([`Model::forward_batch_with`],
+/// [`Model::spec_rounds_with`]), so that the weights are read once for both. Its rows follow
+/// the others' in the pass.
+pub struct Piece<'a> {
+    pub st: &'a mut State,
+    pub ids: &'a [u32],
+    /// Whether the logits of its last row are wanted (the prompt's end).
+    pub logits: bool,
+    /// Whether its rows' final-normed hidden states are wanted (the MTP head's input).
+    pub hidden: bool,
+}
+
+/// What a [`Piece`] gives: the logits of its last row (if asked) and its rows' hidden states
+/// (if asked).
+pub struct PieceOut<T> {
+    pub logits: Vec<f32>,
+    pub h: Option<T>,
+}
+
 /// What a speculative round continues from: hidden states of the main model (final-normed)
 /// at positions `first_pos - 1..`, each paired with the token after it (`next`, whose last one
 /// is chosen but not yet fed).
@@ -799,15 +818,63 @@ impl<B: QwenOps> Model<B> {
     /// their rows one after another; [`Model::rollback_run`] then keeps each one's accepted
     /// ones (run `i` is item `i`).
     pub fn verify_batch(&mut self, items: &mut [(&mut State, &[u32])]) -> Result<(Vec<f32>, B::Tensor)> {
+        let (logits, h, _) = self.verify_with(items, None)?;
+        Ok((logits, h))
+    }
+
+    /// [`Model::verify_batch`] with a piece of a prompt in the same pass (after the verified
+    /// rows; its run counts among those whose checkpoints the store keeps).
+    #[allow(clippy::type_complexity)]
+    fn verify_with(
+        &mut self,
+        items: &mut [(&mut State, &[u32])],
+        piece: Option<Piece<'_>>,
+    ) -> Result<(Vec<f32>, B::Tensor, Option<PieceOut<B::Tensor>>)> {
         let max = MAX_CHECKPOINTS + 1;
         ensure!(items.iter().all(|(_, ids)| (1..=max).contains(&ids.len())), "verify 1..={max} tokens");
-        ensure!(items.len() <= self.spec_seqs(), "verify at most {} sequences at once", self.spec_seqs());
-        let rows: Vec<usize> = (0..items.iter().map(|(_, ids)| ids.len()).sum()).collect();
+        let runs = items.len() + usize::from(piece.is_some());
+        ensure!(runs <= self.spec_seqs(), "verify at most {} sequences at once", self.spec_seqs());
+        let vrows: usize = items.iter().map(|(_, ids)| ids.len()).sum();
         self.ckpt_next = true;
-        let r = self.pass(items, &rows, false, true);
+        let r = self.pass_with(items, piece, (0..vrows).collect(), true);
         self.ckpt_next = false;
-        let (logits, _, h) = r?;
-        Ok((logits, h.expect("kept")))
+        let (logits, h, out) = r?;
+        Ok((logits, h.expect("kept"), out))
+    }
+
+    /// One pass of `items` and `piece` (its rows after theirs): the logits of the items' rows
+    /// `out` and, if asked, of the piece's last row; with `keep_h` (or the piece's `hidden`)
+    /// the final-normed hidden states of the items' rows (all the pass's rows) and of the
+    /// piece's.
+    #[allow(clippy::type_complexity)]
+    fn pass_with(
+        &mut self,
+        items: &mut [(&mut State, &[u32])],
+        piece: Option<Piece<'_>>,
+        mut out: Vec<usize>,
+        keep_h: bool,
+    ) -> Result<(Vec<f32>, Option<B::Tensor>, Option<PieceOut<B::Tensor>>)> {
+        let base: usize = items.iter().map(|(_, ids)| ids.len()).sum();
+        let Some(piece) = piece else {
+            let (logits, _, h) = self.pass(items, &out, false, keep_h)?;
+            return Ok((logits, h, None));
+        };
+        let n = piece.ids.len();
+        ensure!(n > 0 && base + n <= self.chunk, "a pass of 1..=chunk tokens");
+        let n_out = out.len();
+        if piece.logits {
+            out.push(base + n - 1);
+        }
+        let hidden = piece.hidden;
+        let mut all: Vec<(&mut State, &[u32])> = items.iter_mut().map(|(s, ids)| (&mut **s, *ids)).collect();
+        all.push((piece.st, piece.ids));
+        let (mut logits, _, h) = self.pass(&mut all, &out, false, keep_h || hidden)?;
+        let pl = if piece.logits { logits.split_off(n_out * self.cfg.vocab_size) } else { Vec::new() };
+        let ph = match (&h, hidden) {
+            (Some(h), true) => Some(self.backend.select_rows(h, &(base..base + n).collect::<Vec<_>>())),
+            _ => None,
+        };
+        Ok((logits, if keep_h { h } else { None }, Some(PieceOut { logits: pl, h: ph })))
     }
 
     /// Keeps the first `keep` of the `n` tokens of the last [`Model::verify`] of `st`: the
@@ -869,6 +936,17 @@ impl<B: QwenOps> Model<B> {
     /// their drafts by the head in passes of all of them, and their verification in one pass.
     /// Returns each one's new tokens.
     pub fn spec_rounds(&mut self, rounds: &mut [SpecRound<'_, B::Tensor>]) -> Result<Vec<Vec<u32>>> {
+        Ok(self.spec_rounds_with(rounds, None)?.0)
+    }
+
+    /// [`Model::spec_rounds`] with a piece of a prompt in the verification's pass (the
+    /// sequences and the piece at most [`Model::spec_seqs`]).
+    #[allow(clippy::type_complexity)]
+    pub fn spec_rounds_with(
+        &mut self,
+        rounds: &mut [SpecRound<'_, B::Tensor>],
+        piece: Option<Piece<'_>>,
+    ) -> Result<(Vec<Vec<u32>>, Option<PieceOut<B::Tensor>>)> {
         let vocab = self.cfg.vocab_size;
         let n = rounds.len();
         ensure!((1..=self.spec_seqs()).contains(&n), "a round of 1..={} sequences", self.spec_seqs());
@@ -933,10 +1011,10 @@ impl<B: QwenOps> Model<B> {
             .zip(&drafts)
             .map(|(r, d)| std::iter::once(*r.pend.next.last().unwrap()).chain(d.iter().map(|d| d.token)).collect())
             .collect();
-        let (logits, h) = {
+        let (logits, h, piece_out) = {
             let mut items: Vec<(&mut State, &[u32])> =
                 rounds.iter_mut().zip(&ids).map(|(r, ids)| (&mut *r.st, &ids[..])).collect();
-            self.verify_batch(&mut items)?
+            self.verify_with(&mut items, piece)?
         };
         let mut news = Vec::with_capacity(n);
         let mut r0 = 0;
@@ -960,7 +1038,7 @@ impl<B: QwenOps> Model<B> {
             news.push(out);
             r0 += k + 1;
         }
-        Ok(news)
+        Ok((news, piece_out))
     }
 
     /// A new, empty sequence.
@@ -1109,6 +1187,16 @@ impl<B: QwenOps> Model<B> {
     /// Feeds several sequences in one pass, each its tokens, and returns the logits of each
     /// one's last token.
     pub fn forward_batch(&mut self, items: &mut [(&mut State, &[u32])]) -> Result<Vec<Vec<f32>>> {
+        Ok(self.forward_batch_with(items, None)?.0)
+    }
+
+    /// [`Model::forward_batch`] with a piece of a prompt in the same pass.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_batch_with(
+        &mut self,
+        items: &mut [(&mut State, &[u32])],
+        piece: Option<Piece<'_>>,
+    ) -> Result<(Vec<Vec<f32>>, Option<PieceOut<B::Tensor>>)> {
         ensure!(items.iter().all(|(_, ids)| !ids.is_empty()), "a forward pass needs tokens");
         let mut last = Vec::with_capacity(items.len());
         let mut end = 0;
@@ -1116,8 +1204,8 @@ impl<B: QwenOps> Model<B> {
             end += ids.len();
             last.push(end - 1);
         }
-        let (logits, _, _) = self.pass(items, &last, false, false)?;
-        Ok(logits.chunks(self.cfg.vocab_size).map(<[f32]>::to_vec).collect())
+        let (logits, _, out) = self.pass_with(items, piece, last, false)?;
+        Ok((logits.chunks(self.cfg.vocab_size).map(<[f32]>::to_vec).collect(), out))
     }
 
     /// One forward pass over `items`; returns the logits of the pass's rows `out` (in order)

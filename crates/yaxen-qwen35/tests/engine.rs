@@ -59,6 +59,8 @@ fn side_by_side_matches_alone() {
     while e.busy() {
         e.step().unwrap();
     }
+    // (b's prompt went in a's passes)
+    assert!(e.mixed_passes > 0);
     assert_eq!(tokens(&la), ga);
     assert_eq!(tokens(&lb), gb);
     assert_eq!(done(&la), (Finish::Length, 0, 12));

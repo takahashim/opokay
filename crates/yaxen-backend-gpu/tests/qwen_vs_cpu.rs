@@ -358,8 +358,12 @@ fn speculation_of_many_sequences_matches() {
     g.load_mtp(&path).unwrap();
     c.load_mtp(&path).unwrap();
     let prompts: Vec<Vec<u32>> = [30, 45, 38].iter().map(|&n| prompt(n)).collect();
-    fn check<B: QwenOps>(name: &str, m: Model<B>, prompts: &[Vec<u32>]) {
+    // (`chunk`: the third prompt is fed in pieces while the others generate, each piece in
+    // their verification's pass)
+    fn check<B: QwenOps>(name: &str, mut m: Model<B>, prompts: &[Vec<u32>], chunk: usize) -> Model<B> {
         assert!(m.spec_seqs() >= 2, "two sequences per round");
+        let chunk0 = m.chunk;
+        m.chunk = chunk;
         let mut e = Engine::new(m, 2);
         e.drafts = 3;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -371,9 +375,14 @@ fn speculation_of_many_sequences_matches() {
         while e.busy() {
             e.step().unwrap();
         }
-        eprintln!("{name}: speculative rounds by sequences {:?}", e.rounds_of);
+        eprintln!(
+            "{name}, chunk {chunk}: speculative rounds by sequences {:?}, passes with a prompt's piece {}",
+            e.rounds_of, e.mixed_passes
+        );
         assert!(e.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
+        assert!(e.mixed_passes > 0, "a prompt's piece in a round's pass");
         let mut m = e.model;
+        m.chunk = chunk0;
         let mut toks = vec![Vec::new(); prompts.len()];
         for (i, ev) in rx.try_iter() {
             if let Event::Token(t) = ev {
@@ -385,9 +394,13 @@ fn speculation_of_many_sequences_matches() {
             eprintln!("{name} {i}: same as plain: {}", spec == plain);
             assert_eq!(spec, plain, "{name} {i}");
         }
+        m.drop_snapshots();
+        m
     }
-    check("gpu", g, &prompts);
-    check("cpu", c, &prompts);
+    let g = check("gpu", g, &prompts, 512);
+    check("gpu", g, &prompts, 16);
+    let c = check("cpu", c, &prompts, 512);
+    check("cpu", c, &prompts, 16);
 }
 
 /// How often the MTP head's draft is the token greedy decoding then picks, over a few chat

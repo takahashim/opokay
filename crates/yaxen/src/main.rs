@@ -113,6 +113,11 @@ pub struct LoadArgs {
     /// between the two).
     #[arg(long)]
     pub kv_f32: bool,
+    /// Feed a prompt in passes of its own, not in those of the sequences generating meanwhile
+    /// (by default its pieces share their passes, which reads the weights once for both; their
+    /// tokens are then computed with the prompt's int8 activations, HISTORY 8.63).
+    #[arg(long)]
+    pub no_mix: bool,
     /// Compute every logit with the output matrix (by default, on the GPU, a coarse copy picks
     /// 512 candidates per token and only theirs are computed exactly: HISTORY 8.24).
     #[arg(long)]

@@ -1,6 +1,8 @@
 //! Many generations on one model: [`Engine`] admits requests, feeds their prompts in pieces
 //! of `Model::chunk` tokens, and advances every generating sequence by one token per pass
-//! (all of them in one pass, `Model::forward_batch`). Each request has its own sampler and
+//! (all of them in one pass, `Model::forward_batch`). While a prompt is fed and others
+//! generate, a piece of it goes in their pass (`Model::forward_batch_with`,
+//! `Model::spec_rounds_with`): the weights are read once for both. Each request has its own sampler and
 //! stop tokens; its tokens go to a sink, which can end it early by returning `false`.
 //!
 //! A prompt starts from the longest snapshot it begins with (`Model::resume`), and the state
@@ -18,7 +20,7 @@ use std::collections::VecDeque;
 use anyhow::Result;
 
 use crate::backend::{MAX_CHECKPOINTS, QwenOps};
-use crate::model::{Model, Pending, SpecRound, State};
+use crate::model::{Model, Pending, Piece, SpecRound, State};
 use crate::sampler::{Draft, Sampler, SamplerConfig};
 
 pub struct Request {
@@ -148,6 +150,12 @@ pub struct Engine<B: QwenOps> {
     pub context_drafts: usize,
     /// Speculative rounds so far by the sequences they took (`[n]`: rounds of `n`).
     pub rounds_of: Vec<usize>,
+    /// Feed a piece of the prompt being prefilled in the generating sequences' pass (the
+    /// piece then as long as the pass has room for, `Model::chunk` rows in all); otherwise in
+    /// a pass of its own.
+    pub mix: bool,
+    /// Passes that took a piece of a prompt with other sequences' tokens.
+    pub mixed_passes: usize,
 }
 
 /// A sequence's sampler in a speculative round.
@@ -185,6 +193,8 @@ impl<B: QwenOps> Engine<B> {
             sampled_drafts: true,
             context_drafts: MAX_CHECKPOINTS,
             rounds_of: Vec::new(),
+            mix: true,
+            mixed_passes: 0,
         }
     }
 
@@ -221,8 +231,10 @@ impl<B: QwenOps> Engine<B> {
 
     fn step_inner(&mut self) -> Result<()> {
         self.admit();
-        self.feed_prompt()?;
-        self.decode()
+        if !self.decode()? {
+            self.feed_prompt()?;
+        }
+        Ok(())
     }
 
     /// Starts the next queued request when a sequence may be added.
@@ -246,41 +258,69 @@ impl<B: QwenOps> Engine<B> {
         }
     }
 
-    /// Feeds the next piece of the prompt being prefilled; at its end, samples the first
-    /// token and moves the request to the generating ones.
+    /// Feeds the next piece of the prompt being prefilled, in a pass of its own.
     fn feed_prompt(&mut self) -> Result<()> {
         let spec = self.spec_on();
         let Some(p) = &mut self.prefill else { return Ok(()) };
         let p0 = p.st.pos;
         let end = (p0 + self.model.chunk).min(p.req.prompt.len());
         let piece = p.req.prompt[p0..end].to_vec();
-        let last = end == p.req.prompt.len();
         let row = [piece.len() - 1];
-        let rows: &[usize] = if last { &row } else { &[] };
-        let mut pend = None;
+        let rows: &[usize] = if end == p.req.prompt.len() { &row } else { &[] };
         let fed = if spec {
-            // (with the head: it runs over the piece too, each row paired with the token
-            // after it; the last piece's pairs wait for the token chosen after the prompt)
-            self.model.forward_hidden(&mut p.st, &piece, rows).and_then(|(logits, h)| {
-                if last {
-                    pend = Some(Pending { h, next: p.req.prompt[p0 + 1..end].to_vec(), first_pos: p0 + 1 });
-                } else {
-                    self.model.mtp(&p.st, &h, &p.req.prompt[p0 + 1..=end], p0 + 1)?;
-                }
-                Ok(logits)
-            })
+            self.model.forward_hidden(&mut p.st, &piece, rows).map(|(l, h)| (l, Some(h)))
         } else {
-            self.model.forward_rows(&mut p.st, &piece, rows)
+            self.model.forward_rows(&mut p.st, &piece, rows).map(|l| (l, None))
         };
-        let logits = match fed {
-            Ok(l) => l,
+        match fed {
+            Ok((logits, h)) => self.piece_fed(p0, end, logits, h),
             Err(e) => {
-                let mut p = self.prefill.take().unwrap();
-                (p.sink)(Event::Error(format!("{e:#}")));
-                self.model.free_state(p.st);
+                self.prefill_failed(e);
+                Ok(())
+            }
+        }
+    }
+
+    /// Ends the request being prefilled with an error.
+    fn prefill_failed(&mut self, e: anyhow::Error) {
+        let mut p = self.prefill.take().expect("a prefill");
+        (p.sink)(Event::Error(format!("{e:#}")));
+        self.model.free_state(p.st);
+    }
+
+    /// Where the next piece of the prompt being prefilled goes in a pass of `rows` other rows
+    /// (`spec`: a verification, whose runs the store keeps checkpoints of): `p0..end` of the
+    /// prompt, or `None` (no prompt, or no room: it goes in a pass of its own).
+    fn piece_plan(&self, rows: usize, spec: bool) -> Option<(usize, usize)> {
+        let p = self.prefill.as_ref().filter(|_| self.mix)?;
+        if spec && self.active.len() + 1 > self.model.spec_seqs() {
+            return None;
+        }
+        let room = self.model.chunk.saturating_sub(rows);
+        if room == 0 {
+            return None;
+        }
+        let p0 = p.st.pos;
+        Some((p0, (p0 + room).min(p.req.prompt.len())))
+    }
+
+    /// After the piece `p0..end` of the prompt being prefilled was fed (`logits`: of its last
+    /// row at the prompt's end; `h`: its rows' hidden states, with the head): the head takes
+    /// its pairs (each row with the token after it; the last piece's wait for the token chosen
+    /// after the prompt), and at the prompt's end the first token is sampled and the request
+    /// moves to the generating ones.
+    fn piece_fed(&mut self, p0: usize, end: usize, logits: Vec<f32>, h: Option<B::Tensor>) -> Result<()> {
+        let p = self.prefill.as_mut().expect("a prefill");
+        let last = end == p.req.prompt.len();
+        let mut pend = None;
+        if let Some(h) = h {
+            if last {
+                pend = Some(Pending { h, next: p.req.prompt[p0 + 1..end].to_vec(), first_pos: p0 + 1 });
+            } else if let Err(e) = self.model.mtp(&p.st, &h, &p.req.prompt[p0 + 1..=end], p0 + 1) {
+                self.prefill_failed(e);
                 return Ok(());
             }
-        };
+        }
         if !last {
             return Ok(());
         }
@@ -314,10 +354,11 @@ impl<B: QwenOps> Engine<B> {
         self.drafts > 0 && self.model.has_mtp()
     }
 
-    /// One token for every generating sequence, in one pass.
-    fn decode(&mut self) -> Result<()> {
+    /// One token for every generating sequence, in one pass (with a piece of the prompt being
+    /// prefilled, if there is room). Whether it took the piece.
+    fn decode(&mut self) -> Result<bool> {
         if self.active.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // (speculation while every sequence has kept the head's input, as many as a round
         // takes; once one is decoded without the head, it goes on without)
@@ -329,10 +370,13 @@ impl<B: QwenOps> Engine<B> {
             a.pend = None;
         }
         let toks: Vec<[u32; 1]> = self.active.iter().map(|a| [a.next]).collect();
-        let logits = {
+        let plan = self.piece_plan(toks.len(), false);
+        let hidden = self.spec_on();
+        let (logits, piece_out) = {
             let mut items: Vec<(&mut State, &[u32])> =
                 self.active.iter_mut().zip(&toks).map(|(a, t)| (&mut a.st, &t[..])).collect();
-            self.model.forward_batch(&mut items)?
+            let piece = Self::piece(&mut self.prefill, plan, hidden);
+            self.model.forward_batch_with(&mut items, piece)?
         };
         let mut still = Vec::with_capacity(self.active.len());
         for (mut a, l) in std::mem::take(&mut self.active).into_iter().zip(logits) {
@@ -342,11 +386,30 @@ impl<B: QwenOps> Engine<B> {
             }
         }
         self.active = still;
-        Ok(())
+        self.after_piece(plan, piece_out)
     }
 
-    /// A speculative round for the generating sequences (in one [`Model::spec_rounds`]).
-    fn spec_decode(&mut self) -> Result<()> {
+    /// The piece `plan` of the prompt being prefilled, for a pass.
+    fn piece<'a>(prefill: &'a mut Option<Prefill>, plan: Option<(usize, usize)>, hidden: bool) -> Option<Piece<'a>> {
+        let ((p0, end), p) = (plan?, prefill.as_mut()?);
+        Some(Piece { st: &mut p.st, ids: &p.req.prompt[p0..end], logits: end == p.req.prompt.len(), hidden })
+    }
+
+    /// Finishes the piece a pass took, if it took one; whether it did.
+    fn after_piece(
+        &mut self,
+        plan: Option<(usize, usize)>,
+        out: Option<crate::model::PieceOut<B::Tensor>>,
+    ) -> Result<bool> {
+        let (Some((p0, end)), Some(out)) = (plan, out) else { return Ok(false) };
+        self.mixed_passes += 1;
+        self.piece_fed(p0, end, out.logits, out.h)?;
+        Ok(true)
+    }
+
+    /// A speculative round for the generating sequences (in one [`Model::spec_rounds_with`],
+    /// with a piece of the prompt being prefilled if there is room). Whether it took the piece.
+    fn spec_decode(&mut self) -> Result<bool> {
         let max = self.drafts.min(MAX_CHECKPOINTS);
         let cost = self.model.draft_cost();
         let fixed = self.model.mtp_feed_cost();
@@ -369,7 +432,10 @@ impl<B: QwenOps> Engine<B> {
             }
             plans.push((k, ctx, given));
         }
-        let news = {
+        // (the verification's rows: each one's last token and its drafts, as `spec_rounds`)
+        let rows: usize = plans.iter().map(|&(k, _, given)| 1 + if given > 0 { given } else { k.clamp(1, max) }).sum();
+        let plan = self.piece_plan(rows, true);
+        let (news, piece_out) = {
             let sampled = self.sampled_drafts;
             // (each sequence's state and sampler, borrowed apart)
             let (sts, mut sps): (Vec<&mut State>, Vec<Spec>) = self
@@ -395,7 +461,8 @@ impl<B: QwenOps> Engine<B> {
                 self.rounds_of.resize(n + 1, 0);
             }
             self.rounds_of[n] += 1;
-            self.model.spec_rounds(&mut rounds)?
+            let piece = Self::piece(&mut self.prefill, plan, true);
+            self.model.spec_rounds_with(&mut rounds, piece)?
         };
         let decay = 0.9;
         let mut still = Vec::with_capacity(self.active.len());
@@ -433,7 +500,7 @@ impl<B: QwenOps> Engine<B> {
             }
         }
         self.active = still;
-        Ok(())
+        self.after_piece(plan, piece_out)
     }
 
     /// Samples from a sequence's last logits and sends the token; the reason it ends, if it
