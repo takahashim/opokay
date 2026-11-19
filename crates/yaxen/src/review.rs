@@ -19,7 +19,7 @@ use crate::batch::EngineClient;
 use crate::doc::{self, Document};
 use crate::load::{OnModel, with_model};
 use crate::runlog::RunLog;
-use crate::summarize::{Ask, Gen, GenOpts, Part, fit_parallel, note_as, split};
+use crate::summarize::{Ask, Doc, Gen, GenOpts, Part, load_for, note_as, split};
 
 /// The default prompt: a first reading of a technical article for its editor.
 const DEFAULT_PROMPT: &str = include_str!("review_prompt.md");
@@ -34,9 +34,11 @@ pub struct ReviewArgs {
     /// technical article for an editor: its points, values, readers and questions.
     #[arg(long)]
     pub prompt: Option<PathBuf>,
-    /// Tokens of the document read in one prompt (longer ones are read in parts).
-    #[arg(long, default_value_t = 16000)]
-    pub part_tokens: usize,
+    /// Tokens of the document read in one prompt (longer ones are read in parts of about the
+    /// same size). `auto`: the whole document in one prompt up to 64000 tokens, a longer one in
+    /// parts of 16000 (HISTORY 8.67).
+    #[arg(long, default_value = "auto")]
+    pub part_tokens: PartTokens,
     /// At most this many tokens of output.
     #[arg(long, default_value_t = 6000)]
     pub max_tokens: usize,
@@ -73,6 +75,43 @@ pub struct ReviewArgs {
     pub parallel: usize,
 }
 
+/// `--part-tokens`: a limit, or `auto` (the whole up to [`ONE_PROMPT`], else parts of
+/// [`AUTO_PART`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartTokens {
+    Auto,
+    Limit(usize),
+}
+
+impl std::str::FromStr for PartTokens {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            _ => s.parse().map(Self::Limit).map_err(|_| format!("`auto` or a number of tokens, not `{s}`")),
+        }
+    }
+}
+
+/// The longest document `auto` reads in one prompt: book_1 (56k tokens) took 19.0 min on the
+/// 27B in one prompt and 19.8 in parts, its review shorter and as good (HISTORY 8.67).
+const ONE_PROMPT: usize = 64000;
+/// The parts of a longer one under `auto`.
+const AUTO_PART: usize = 16000;
+
+/// The parts `doc` is read in.
+fn parts_of(doc: &Document, limit: PartTokens, tok: &Tokenizer) -> Vec<Part> {
+    let count = |s: &str| tok.encode(s).len();
+    let limit = match limit {
+        PartTokens::Limit(n) => n,
+        PartTokens::Auto => {
+            let total: usize = doc.sections.iter().map(|s| count(&s.text)).sum();
+            if total <= ONE_PROMPT { total.max(1) } else { AUTO_PART }
+        }
+    };
+    split(&doc.sections, limit, &count)
+}
+
 pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
     let prompt = match &args.prompt {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
@@ -84,7 +123,7 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
     if args.dry_run {
         for f in &args.files {
             let doc = doc::open(f)?;
-            let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+            let parts = parts_of(&doc, args.part_tokens, &tok);
             let total: usize = parts.iter().map(|p| p.tokens).sum();
             println!("{}: 「{}」, {total} tokens in {} part(s)", f.display(), doc.title, parts.len());
             for (i, p) in parts.iter().enumerate() {
@@ -94,29 +133,33 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let think = if args.think { 8192 } else { 0 };
-    let need = args.part_tokens + tok.encode(&prompt).len() + 512 + args.max_tokens + think;
-    ensure!(
-        need <= load.kv_tokens,
-        "a part of {} tokens and the output need --kv-tokens of at least {need}",
-        args.part_tokens
-    );
     let todo =
         crate::batch::outputs(&args.files, args.out.as_deref(), args.out_dir.as_deref(), "review", args.skip_existing)?;
     if todo.is_empty() {
         eprintln!("[nothing to do: every output exists]");
         return Ok(());
     }
-    struct Job<'a>(&'a ReviewArgs, &'a LoadArgs, Tokenizer, String, Vec<(PathBuf, Option<PathBuf>)>, bool);
+    // (the documents read before loading, for the KV cache their longest part needs)
+    let mut docs = Vec::new();
+    for (file, out) in todo {
+        let doc = doc::open(&file)?;
+        let parts = parts_of(&doc, args.part_tokens, &tok);
+        docs.push(Doc { file, out, doc, parts });
+    }
+    let think = if args.think { 8192 } else { 0 };
+    let longest = docs.iter().flat_map(|d| d.parts.iter().map(|p| p.tokens)).max().unwrap_or(0);
+    let need = longest + tok.encode(&prompt).len() + 512 + args.max_tokens + think;
+    let most = docs.iter().map(|d| d.parts.len()).sum();
+    struct Job<'a>(&'a ReviewArgs, &'a LoadArgs, Tokenizer, String, Vec<Doc>, bool);
     impl OnModel for Job<'_> {
         type Out = Vec<Result<()>>;
         fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<Vec<Result<()>>> {
-            let Job(args, load, tok, prompt, todo, many) = self;
+            let Job(args, load, tok, prompt, docs, many) = self;
             let parallel = engine.max_active;
             let workers = if many { parallel } else { 1 };
-            crate::batch::run(&mut engine, todo, workers, |client, (file, out)| {
-                let name = many.then(|| file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
-                let r = review_file(client, &tok, args, load, &prompt, &file, out.as_deref(), parallel, name.clone());
+            crate::batch::run(&mut engine, docs, workers, |client, d| {
+                let name = many.then(|| d.file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
+                let r = review_file(client, &tok, args, load, &prompt, &d, parallel, name.clone());
                 if let (Err(e), Some(n)) = (&r, &name) {
                     eprintln!("[{n}] failed: {e:#}");
                 }
@@ -124,10 +167,8 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
             })
         }
     }
-    let slots = fit_parallel(args.parallel, need, load.kv_tokens);
-    // (one snapshot: the system prompt's state, which every ask starts from, HISTORY 8.66)
-    let load2 = LoadArgs { slots, snapshots: 1, ..load.clone() };
-    let results = with_model(&load2, Job(args, load, tok, prompt, todo, many))?;
+    let load2 = load_for(load, need, args.parallel, most)?;
+    let results = with_model(&load2, Job(args, &load2, tok, prompt, docs, many))?;
     crate::batch::finish(results)
 }
 
@@ -144,13 +185,12 @@ fn review_file(
     args: &ReviewArgs,
     load: &LoadArgs,
     prompt: &str,
-    file: &Path,
-    out: Option<&Path>,
+    d: &Doc,
     parallel: usize,
     name: Option<String>,
 ) -> Result<()> {
-    let doc = doc::open(file)?;
-    let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+    let Doc { file, out, doc, parts } = d;
+    let (file, out) = (file.as_path(), out.as_deref());
     let total: usize = parts.iter().map(|p| p.tokens).sum();
     let log = match &args.log {
         Some(p) => Some(RunLog::open(
@@ -159,7 +199,7 @@ fn review_file(
             file,
             load,
             serde_json::json!({
-                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed, "part_tokens": args.part_tokens,
+                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed, "part_tokens": match args.part_tokens { PartTokens::Auto => serde_json::json!("auto"), PartTokens::Limit(n) => serde_json::json!(n) },
                 "max_tokens": args.max_tokens, "chars": args.chars, "doc_tokens": total, "parts": parts.len(), "parallel": parallel,
                 "prompt": args.prompt.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
             }),
@@ -169,7 +209,7 @@ fn review_file(
     let opts = GenOpts { system: prompt.to_string(), think: args.think, temp: args.temp, seed: args.seed };
     let mut g = Gen { client, tok, opts, log, parallel, name };
     g.note(&format!("[{}: 「{}」, {total} tokens in {} part(s)]", file.display(), doc.title, parts.len()));
-    let md = review(&mut g, args, file, &doc, &parts)?;
+    let md = review(&mut g, args, file, doc, parts)?;
     crate::batch::write_out(&g, out, &md)
 }
 
@@ -243,4 +283,16 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
     md.push_str(&body);
     md.push('\n');
     Ok(md)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PartTokens;
+
+    #[test]
+    fn part_tokens_are_auto_or_a_number() {
+        assert_eq!("auto".parse(), Ok(PartTokens::Auto));
+        assert_eq!("16000".parse(), Ok(PartTokens::Limit(16000)));
+        assert!("16k".parse::<PartTokens>().is_err());
+    }
 }

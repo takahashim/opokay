@@ -69,6 +69,14 @@ pub struct SummarizeArgs {
     pub parallel: usize,
 }
 
+/// A document to read: where it is and its output goes, its text and the parts it is read in.
+pub(crate) struct Doc {
+    pub file: PathBuf,
+    pub out: Option<PathBuf>,
+    pub doc: Document,
+    pub parts: Vec<Part>,
+}
+
 /// A part of the document: its label (the first and last headings or pages) and text.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Part {
@@ -102,13 +110,6 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
         }
         return Ok(());
     }
-    // (the longest prompt: a part and the instructions)
-    let need = args.part_tokens + 1024 + max_new(args, args.summary_chars);
-    ensure!(
-        need <= load.kv_tokens,
-        "a part of {} tokens and its summary need --kv-tokens of at least {need}",
-        args.part_tokens
-    );
     let todo = crate::batch::outputs(
         &args.files,
         args.out.as_deref(),
@@ -120,16 +121,27 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
         eprintln!("[nothing to do: every output exists]");
         return Ok(());
     }
-    struct Job<'a>(&'a SummarizeArgs, &'a LoadArgs, Tokenizer, Vec<(PathBuf, Option<PathBuf>)>, bool);
+    // (the documents read before loading, for the KV cache their longest part needs)
+    let mut docs = Vec::new();
+    for (file, out) in todo {
+        let doc = doc::open(&file)?;
+        let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+        docs.push(Doc { file, out, doc, parts });
+    }
+    // (the longest prompt: a part and the instructions)
+    let longest = docs.iter().flat_map(|d| d.parts.iter().map(|p| p.tokens)).max().unwrap_or(0);
+    let need = longest + 1024 + max_new(args, args.summary_chars);
+    let most = docs.iter().map(|d| d.parts.len()).sum();
+    struct Job<'a>(&'a SummarizeArgs, &'a LoadArgs, Tokenizer, Vec<Doc>, bool);
     impl OnModel for Job<'_> {
         type Out = Vec<Result<()>>;
         fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<Vec<Result<()>>> {
-            let Job(args, load, tok, todo, many) = self;
+            let Job(args, load, tok, docs, many) = self;
             let parallel = engine.max_active;
             let workers = if many { parallel } else { 1 };
-            crate::batch::run(&mut engine, todo, workers, |client, (file, out)| {
-                let name = many.then(|| file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
-                let r = summarize_file(client, &tok, args, load, &file, out.as_deref(), parallel, name.clone());
+            crate::batch::run(&mut engine, docs, workers, |client, d| {
+                let name = many.then(|| d.file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
+                let r = summarize_file(client, &tok, args, load, &d, parallel, name.clone());
                 if let (Err(e), Some(n)) = (&r, &name) {
                     eprintln!("[{n}] failed: {e:#}");
                 }
@@ -137,10 +149,8 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
             })
         }
     }
-    let slots = fit_parallel(args.parallel, need, load.kv_tokens);
-    // (one snapshot: the system prompt's state, which every ask starts from, HISTORY 8.66)
-    let load2 = LoadArgs { slots, snapshots: 1, ..load.clone() };
-    let results = with_model(&load2, Job(args, load, tok, todo, many))?;
+    let load2 = load_for(load, need, args.parallel, most)?;
+    let results = with_model(&load2, Job(args, &load2, tok, docs, many))?;
     crate::batch::finish(results)
 }
 
@@ -151,13 +161,12 @@ fn summarize_file(
     tok: &Tokenizer,
     args: &SummarizeArgs,
     load: &LoadArgs,
-    file: &Path,
-    out: Option<&Path>,
+    d: &Doc,
     parallel: usize,
     name: Option<String>,
 ) -> Result<()> {
-    let doc = doc::open(file)?;
-    let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
+    let Doc { file, out, doc, parts } = d;
+    let (file, out) = (file.as_path(), out.as_deref());
     let total: usize = parts.iter().map(|p| p.tokens).sum();
     let log = match &args.log {
         Some(p) => Some(RunLog::open(
@@ -183,8 +192,28 @@ fn summarize_file(
         parts.len(),
         if parts.len() == 1 { "" } else { "s" }
     ));
-    let md = summarize(&mut g, args, file, &doc, &parts)?;
+    let md = summarize(&mut g, args, file, doc, parts)?;
     crate::batch::write_out(&g, out, &md)
+}
+
+/// The load for prompts needing up to `need` tokens each (a prompt with its output), `most` of
+/// them in all and at most `parallel` side by side: with `--kv-tokens`, as many side by side as
+/// it holds; without, a KV cache for them all. One snapshot: the system prompt's state, which
+/// every ask starts from (HISTORY 8.66).
+pub(crate) fn load_for(load: &LoadArgs, need: usize, parallel: usize, most: usize) -> Result<LoadArgs> {
+    let side = parallel.min(most).max(1);
+    let (kv, slots) = match load.kv_tokens {
+        Some(kv) => {
+            ensure!(need <= kv, "the longest prompt and its output need --kv-tokens of at least {need}");
+            (kv, fit_parallel(side, need, kv))
+        }
+        None => {
+            let kv = (need * side).next_multiple_of(1024);
+            eprintln!("[KV cache: {kv} tokens, {side} prompt(s) of up to {need} with the output]");
+            (kv, side)
+        }
+    };
+    Ok(LoadArgs { kv_tokens: Some(kv), slots, snapshots: 1, ..load.clone() })
 }
 
 /// `parallel` capped to what `kv_tokens` holds of prompts needing `need` tokens each (with a

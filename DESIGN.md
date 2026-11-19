@@ -301,7 +301,8 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   (`--think`)。`--instruction` で要約への注文を足す、`--dry-run` は部分の分け方だけを見せる。出力は Markdown (全体、部分ごと)。
 - `yaxen review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]` (`review.rs`、HISTORY 8.35): 同じ読み込みで、自分のプロンプト (既定は
   技術記事の編集者向けの下読み、`review_prompt.md`) をシステムプロンプトに、文書をユーザーのメッセージにして出力させる。
-  `--part-tokens` (16000) を超える文書は部分ごとに「指示の各項目に使える材料のメモ」を取り、メモ全体から出力を作る。
+  `--part-tokens` (既定 `auto`: 64,000 トークンまでの文書は 1 回のプロンプトで、それより長いものは 16,000 ずつ。HISTORY 8.67)
+  を超える文書は部分ごとに「指示の各項目に使える材料のメモ」を取り、メモ全体から出力を作る。
   `--chars` (4000): 出力をおよそ何字にするかをプロンプトで頼む (部分のメモはその半分、0 で頼まない)。
   `--max-tokens` (6000)、`--think`、`--dry-run`。
 - `summarize` と `review` の `--log FILE.jsonl` (`runlog.rs`、HISTORY 8.51): 応答 1 回ごとに 1 行の JSON を追記する。呼び出しの種類
@@ -313,11 +314,13 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   プロンプトを 1 つずつ読み、読み終えたものを 1 回のパスで並べて進める。FILE を複数渡すと (`--out-dir DIR` に `NAME.summary.md`、
   `NAME.review.md`)、N 冊を同時に進める: 文書ごとの処理は自分のスレッドで直線のまま動き、`EngineClient` で要求を送って待つ。
   エンジンは呼んだスレッドに置き、届いた要求を入れながら進める (ある文書の全体の要約と別の文書の部分が重なる)。終わった文書から
-  書き、`--skip-existing` で出力のあるものを飛ばす (止まった続きから)。1 冊の失敗は他を止めない。N は KV に収まる数
-  (`--kv-tokens` ÷ 1 部分に要るトークン) で頭打ち。スナップショットは持たない。行の結果はパスの組み方によらない (下の 3 点を
+  書き、`--skip-existing` で出力のあるものを飛ばす (止まった続きから)。1 冊の失敗は他を止めない。`--kv-tokens` を
+  渡さなければ、モデルを読み込む前に文書を開いて分け、いちばん長いプロンプト (部分、指示、出力の上限) x 並べる数 (N と部分の数の
+  小さい方) の KV を取る (HISTORY 8.67)。渡せば N はそれに収まる数 (`--kv-tokens` ÷ 1 部分に要るトークン) で頭打ち。
+  スナップショットはシステムプロンプトの状態の 1 つ (HISTORY 8.66)。行の結果はパスの組み方によらない (下の 3 点を
   直した後、Gemma 4 と 35B-A3B の 3 冊で並行 1 と 3 の出力がバイト単位で同じ)。
 - `yaxen chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`yaxen serve MODEL [--addr 127.0.0.1:8080]`。共通の
-  オプション: `--cpu`、`--kv-tokens` (32768)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
+  オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と

@@ -38,6 +38,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
   デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 582 / 519 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.47。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
 - 手元の書籍 6 ファイルでの試行 (HISTORY 8.55): 1 冊あたり summarize は 35B / Gemma で約 2.5 分、review は Gemma 5.5 分、35B 11 分、27B (`--mtp`) 24 分。27B の review は `--mtp --parallel 2 --kv-tokens 49152` で 2 冊 29 分 (HISTORY 8.56)。
+- review の `--part-tokens` は既定 `auto` (64,000 トークンまで 1 回で読む、HISTORY 8.67)。summarize と review は `--kv-tokens` を渡さなければ文書から KV の大きさを決める。
 - エンジンはプリフィルの一片を生成中の系列のパスに入れる (HISTORY 8.63、27B で重なる間が約 3% 速い)。
   MoE では効かないので既定 (`--mix auto`) では入れない (HISTORY 8.64)。
 - 次の候補 (DESIGN §9): thinking の量の制御など。

@@ -65,7 +65,7 @@ fn warn_on_gpu_memory(a: &LoadArgs, before: u64) {
             gib(PASS_MARGIN),
             gib(before),
             gib(total),
-            a.kv_tokens,
+            a.kv(),
             a.slots,
             a.snapshots
         );
@@ -108,7 +108,7 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
 }
 
 pub fn with_model<F: OnModel>(a: &LoadArgs, f: F) -> Result<F::Out> {
-    let opts = Options { kv_tokens: a.kv_tokens, slots: a.slots, snapshots: a.snapshots };
+    let opts = Options { kv_tokens: a.kv(), slots: a.slots, snapshots: a.snapshots };
     let t = Instant::now();
     if a.cpu {
         let model = Model::load(&a.model, Cpu::new(), opts)?;

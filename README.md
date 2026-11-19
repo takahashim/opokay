@@ -31,8 +31,10 @@ output can be summarized), an EPUB's chapters in reading order, or a UTF-8 text 
 the document in parts of `--part-tokens` (12000), then the whole from the parts' summaries; `--dry-run`
 shows the parts without loading the model. `review` reads the same files with a prompt of one's own as
 the system prompt (by default, a first reading of a technical article for its editor, in Japanese:
-`crates/yaxen/src/review_prompt.md`); a document longer than `--part-tokens` (16000) is read in parts,
-each giving notes under the prompt's headings, and the notes give the output.
+`crates/yaxen/src/review_prompt.md`); a document longer than `--part-tokens` (by default `auto`: the
+whole up to 64000 tokens, a longer one in parts of 16000) is read in parts, each giving notes under the
+prompt's headings, and the notes give the output. Without `--kv-tokens`, both commands size the KV
+cache from the documents' longest prompt (and how many run side by side).
 
 The server takes `messages`, `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 `presence_penalty`, `seed` and `reasoning_effort` (`none` turns thinking off), returns the thinking as

@@ -81,9 +81,11 @@ pub struct LoadArgs {
     /// Run on the CPU (f32 reference) instead of the GPU.
     #[arg(long)]
     pub cpu: bool,
-    /// Tokens the KV cache holds, over all sequences.
-    #[arg(long, default_value_t = 32768)]
-    pub kv_tokens: usize,
+    /// Tokens the KV cache holds, over all sequences (by default 32768; for `summarize` and
+    /// `review`, what their longest prompt and its output need, times the prompts read side by
+    /// side).
+    #[arg(long)]
+    pub kv_tokens: Option<usize>,
     /// Sequences generating at once.
     #[arg(long, default_value_t = 4)]
     pub slots: usize,
@@ -130,6 +132,13 @@ pub struct LoadArgs {
     /// 512 candidates per token and only theirs are computed exactly: HISTORY 8.24).
     #[arg(long)]
     pub exact_head: bool,
+}
+
+impl LoadArgs {
+    /// The tokens the KV cache holds (`--kv-tokens`, by default 32768).
+    pub fn kv(&self) -> usize {
+        self.kv_tokens.unwrap_or(32768)
+    }
 }
 
 fn main() -> anyhow::Result<()> {
