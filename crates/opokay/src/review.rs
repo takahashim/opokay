@@ -146,11 +146,13 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
         return Ok(());
     }
     // (the documents read before loading, for the KV cache their longest part needs)
-    let mut docs = Vec::new();
-    for (file, out) in todo {
+    let (docs, unread) = crate::batch::open_all(todo, many, |file, out| {
         let doc = doc::open(&file)?;
         let parts = parts_of(&doc, args.part_tokens, &tok);
-        docs.push(Doc { file, out, doc, parts });
+        Ok(Doc { file, out, doc, parts })
+    })?;
+    if docs.is_empty() {
+        return crate::batch::finish(unread);
     }
     let think = if args.think { 8192 } else { 0 };
     let longest = docs.iter().flat_map(|d| d.parts.iter().map(|p| p.tokens)).max().unwrap_or(0);
@@ -174,7 +176,8 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
         }
     }
     let load2 = load_for(load, need, args.parallel, most)?;
-    let results = with_model(&load2, Job(args, &load2, tok, prompt, docs, many))?;
+    let mut results = with_model(&load2, Job(args, &load2, tok, prompt, docs, many))?;
+    results.extend(unread);
     crate::batch::finish(results)
 }
 

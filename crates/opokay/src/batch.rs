@@ -254,6 +254,28 @@ pub fn write_out(g: &crate::summarize::Gen, out: Option<&std::path::Path>, md: &
 
 /// The run's result from its documents': one's as it is; of many, an error naming how many
 /// failed (each was noted as it did).
+/// The documents of `todo` opened with `open`, before loading. With many, one that fails (a
+/// scanned PDF without text, say) is left out and told, its error kept for [`finish`].
+pub fn open_all<D>(
+    todo: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)>,
+    many: bool,
+    mut open: impl FnMut(std::path::PathBuf, Option<std::path::PathBuf>) -> Result<D>,
+) -> Result<(Vec<D>, Vec<Result<()>>)> {
+    let (mut docs, mut unread) = (Vec::new(), Vec::new());
+    for (file, out) in todo {
+        let name = file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        match open(file, out) {
+            Ok(d) => docs.push(d),
+            Err(e) if many => {
+                eprintln!("[{name}] failed: {e:#}");
+                unread.push(Err(e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((docs, unread))
+}
+
 pub fn finish(mut results: Vec<Result<()>>) -> Result<()> {
     if results.len() == 1 {
         return results.remove(0);

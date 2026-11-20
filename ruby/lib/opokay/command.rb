@@ -61,15 +61,25 @@ module Opokay
           return
         end
         # (the documents read before loading, for the KV cache their longest part needs)
-        docs = todo.map do |file, out|
+        # (with many, one that fails to open, a scanned PDF without text say, left out and counted)
+        unread = 0
+        docs = todo.filter_map do |file, out|
           doc = w.extract(file)
           {file:, out:, doc:, parts: parts_of(w, doc)}
+        rescue StandardError => e
+          raise unless many
+
+          $stderr.puts "[#{File.basename(file)}] failed: #{e.message}"
+          unread += 1
+          nil
         end
+        raise Error, "#{unread} of #{todo.size} documents failed" if docs.empty?
+
         longest = docs.flat_map { |d| d[:parts].map { _1["tokens"] } }.max || 0
         most = docs.sum { |d| d[:parts].size }
         kv, slots = Command.load_for(@o.kv_tokens, need(w, longest), @o.parallel, most)
         w.load(kv_tokens: kv, slots:, snapshots: 1)
-        read_all(w, docs, slots, many)
+        read_all(w, docs, slots, many, unread)
       end
     end
 
@@ -94,11 +104,11 @@ module Opokay
 
     # The documents, `slots` at a time with many (each on a thread of its own), one failing
     # without stopping the others.
-    def read_all(w, docs, slots, many)
+    def read_all(w, docs, slots, many, unread = 0)
       queue = Queue.new
       docs.each { queue << _1 }
       queue.close
-      failed = 0
+      failed = unread
       lock = Mutex.new
       Array.new([many ? slots : 1, docs.size].min) do
         Thread.new do
@@ -115,7 +125,7 @@ module Opokay
           end
         end
       end.each(&:join)
-      raise Error, "#{failed} of #{docs.size} documents failed" if failed > 0
+      raise Error, "#{failed} of #{docs.size + unread} documents failed" if failed > 0
     end
 
     def read_file(w, d, slots, name)

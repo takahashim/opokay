@@ -91,12 +91,17 @@ run_task() { # DIR TASK NAME EXTRA...
     echo "[$name/$task] ${#todo[@]} document(s), waiting for the GPU..."
     (
         flock 9
-        echo "== $(date '+%F %T') $cmd $name${RUBY/#1/ (ruby)}: ${todo[*]##*/}${SANDBOX[0]:+ (no network: ${SANDBOX[*]})}"
+        echo "== $(date '+%F %T') $cmd $name$([[ $RUBY == 1 ]] && echo " (ruby)"): ${todo[*]##*/}${SANDBOX[0]:+ (no network: ${SANDBOX[*]})}"
+        rc=0
         "${SANDBOX[@]}" "${run[@]}" "$MODEL_PATH" "${todo[@]}" "${COMMON[@]}" "${opts[@]}" "$@" \
-            --out-dir "$out" --skip-existing --log "$out/runs.jsonl"
-        echo "== $(date '+%F %T') done"
-    ) 9>"$LOCK" >>"$out/run.log" 2>&1
-    echo "[$name/$task] done (log: $out/run.log)"
+            --out-dir "$out" --skip-existing --log "$out/runs.jsonl" || rc=$?
+        echo "== $(date '+%F %T') done$([[ $rc == 0 ]] || echo " (exit $rc)")"
+        exit "$rc"
+    ) 9>"$LOCK" >>"$out/run.log" 2>&1 && echo "[$name/$task] done (log: $out/run.log)" || {
+        # (a document that fails, a scanned PDF say, leaves the others written; the next task still runs)
+        FAILED=1
+        echo "[$name/$task] done, some failed (see $out/run.log)"
+    }
 }
 
 status() { # DIR
@@ -156,6 +161,7 @@ run)
     both) run_task "$dir" summary "$name" "${extra[@]}"; run_task "$dir" review "$name" "${extra[@]}" ;;
     *) echo "TASK is summary, review or both" >&2; exit 2 ;;
     esac
-    status "$dir" >/dev/null ;;
+    status "$dir" >/dev/null
+    exit "${FAILED:-0}" ;;
 *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
