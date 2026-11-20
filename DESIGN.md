@@ -92,7 +92,8 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
 | `opokay-core` | GGUF と safetensors の読み込み (`TensorRef`、`stack_rows`、`split_cols`)、ggml の形式と GPU 用の並べ替え、量子化 (Q8、Q4、Q4_K)、ページ式の KV (`KvCache`、`PassMeta`) |
 | `opokay-model` | 設定、`QwenOps` と `Model<B>`、f32 の CPU 参照 (`Cpu`)、エンジン、トークナイザ、チャットテンプレート、サンプラー、端末の対話 (`repl`) |
 | `opokay-gpu` | wgpu (Vulkan、Metal) のカーネルと `GpuBackend`、qwen35 の実装 `QwenGpu` (`src/qwen/`) |
-| `opokay` | コマンド `opokay chat`、`serve` (axum)、`summarize`、`review`、`worker` (Ruby から使うモデルの子プロセス) |
+| `opokay-ocr` | スキャンの頁の OCR: NDL OCR-Lite の ONNX のモデル (配置の検出 DEIM、行の認識 PARSeq 3 つ) を tract (Rust だけの ONNX の実行系) で動かし、前後の処理 (画像の縮小、XML の組み立て、読む順番) をその Python から写したもの (§6) |
+| `opokay` | コマンド `opokay chat`、`serve` (axum)、`summarize`、`review`、`ocr`、`worker` (Ruby から使うモデルの子プロセス) |
 | `ruby/` | Ruby 版の文書のコマンド (`opokay-summarize`、`opokay-review`)。モデルは `opokay worker`、プロンプトと段取りは Ruby (§6) |
 
 ## 3. 推論 (`opokay-model`)
@@ -294,7 +295,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 ## 6. コマンドとサーバ
 
 - `opokay summarize MODEL FILE [-o OUT.md]` (`summarize.rs`、`doc.rs`、HISTORY 8.34): PDF (poppler の `pdftotext`、ページごと。
-  ページの最長の行の 8 割に満たない行で段落を切る。文字がページあたり 20 字に満たなければスキャンとみなし、隣の `ocr/STEM.txt` (OCR のテキスト、ページはフォームフィードで終わる) をページとして読む。無ければ OCR を案内して失敗。多くの文書を渡したときは、開けない文書だけを飛ばして最後に失敗として数える)、EPUB
+  ページの最長の行の 8 割に満たない行で段落を切る。文字がページあたり 20 字に満たなければスキャンとみなし、隣の `ocr/STEM.txt` (OCR のテキスト、ページはフォームフィードで終わる) をページとして読む。無ければその場で OCR して (`opokay-ocr`、CPU) そこに残す。多くの文書を渡したときは、開けない文書だけを飛ばして最後に失敗として数える)、EPUB
   (`container.xml` → OPF の spine の順の XHTML、`h1`〜`h5` で章に分け、ルビ (`rt`、`rp`) は落とす)、UTF-8 のテキストを読む。
   章やページを順に `--part-tokens` (12000) 以下で同じくらいの大きさの部分にまとめ (長い章は段落で切る。目安の 4 分の 1 に満たない
   部分は、上限に収まる限り次とまとめる: 章番号だけの部分を作らない)、部分ごとに要約
@@ -336,8 +337,15 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   で待つ)、`Opokay::Gen` (1 文書の問い合わせ、システムプロンプトの状態の使い回し、`--log` は Rust と同じ形)、
   `Opokay::Command` (文書のコマンドの共通部分)、`opokay-summarize` と `opokay-review` (Rust の `summarize` と `review` を写したもの、
   オプションも同じ。0.8B の greedy で Rust と出力がバイト単位で同じ)。`scripts/docs.sh run ... --ruby` で Ruby 版を使う。
-- `scripts/docs.sh ocr DIR` (`run` も先に行う): `DIR/pdf` のスキャンの PDF を NDL OCR-Lite (`~/.cache/opokay/ocr/ndlocr-lite`、
-  venv は `~/.venvs/ndlocr`、CPU、bwrap でネットワークなし、300 dpi) で読み、ページごとのテキストを `DIR/pdf/ocr/STEM.txt` に。
+- `opokay ocr PDF... [-o OUT.txt] [--dpi 300] [--threads N] [--force]` (`ocr.rs`、`opokay-ocr`、HISTORY 8.75): スキャンの PDF の
+  ページを `pdftoppm` で画像にし、NDL OCR-Lite のモデル (`~/.cache/opokay/ocr/ndlocr-lite/src` の `model/` と `config/`、
+  `OPOKAY_NDLOCR` で変えられる) で読んで `ocr/STEM.txt` に書く。手順は `ocr.py` の 1 ページ分と同じ: 正方形に埋めて
+  Pillow の bicubic で 800×800 (整数の計算まで同じ) → DEIM (検出、`GridSample` は自前の op) → `convert_to_xml_string3` の
+  木 (`layout.rs`) → 読む順番 (`order.rs`: XY-cut の順位、`sort_lines` を CPython のソートの順で、割注のまとめ、
+  `smooth_order` の最短の経路) → 行ごとに OpenCV の bilinear で高さ 24 に (同じく整数まで) → PARSeq (30 / 50 / 100 字、
+  予測の字数で選び、溢れたら次へ)。同じ画像なら Python 版と行の枠、順番、文字が一致する。読み込みは約 20 秒 (100 字の
+  認識器の最適化、4 つを並べて読む)、1 ページ 1〜2 秒の検出と行の認識。`OPOKAY_OCR_TIMING=1` で内訳。
+- `scripts/docs.sh ocr DIR` (`run` も先に行う): `DIR/pdf` のスキャンの PDF を `opokay ocr` で (bwrap でネットワークなし)。
 - `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。

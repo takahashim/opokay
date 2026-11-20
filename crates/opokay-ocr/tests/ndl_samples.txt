@@ -1,0 +1,4 @@
+# The PNG images of NDL OCR-Lite's resource/: the file, its lines, and the FNV-1a 64 of
+# "x,y,w,h,text\n" per line in reading order, as its ocr.py gave them (onnxruntime, 2026-11-21).
+tategaki2026-04-24-094138.png 6 89474d8a7ce7684d
+yokogaki2026-04-24-103617.png 5 4942e7c72fb13944

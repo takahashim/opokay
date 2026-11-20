@@ -15,10 +15,9 @@
 # so after adding files the same command does only the new ones. Runs wait for each other (one at a time on the GPU, a lock in $XDG_RUNTIME_DIR).
 # opokay runs without a network (bwrap --unshare-net: only the loopback; the GPU and the files
 # as they are); without bwrap the run stops, unless OPOKAY_ALLOW_NET=1.
-# A PDF without text (a scan) is read by NDL OCR-Lite (on the CPU, without a network) into
-# DIR/pdf/ocr/NAME.txt, its pages ending with a form feed, which opokay reads in its place; the
-# tool is in $NDLOCR (~/.cache/opokay/ocr/ndlocr-lite) with its Python in $NDLOCR_PYTHON
-# (~/.venvs/ndlocr/bin/python). A run without it leaves such PDFs failed.
+# A PDF without text (a scan) is read by `opokay ocr` (NDL OCR-Lite's models on the CPU, without
+# a network) into DIR/pdf/ocr/NAME.txt, its pages ending with a form feed, which opokay reads in
+# its place (the models: ~/.cache/opokay/ocr/ndlocr-lite, a clone of github.com/ndl-lab/ndlocr-lite).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,8 +35,6 @@ else
     exit 2
 fi
 
-NDLOCR=${NDLOCR:-~/.cache/opokay/ocr/ndlocr-lite}
-NDLOCR_PYTHON=${NDLOCR_PYTHON:-~/.venvs/ndlocr/bin/python}
 
 gguf() { ls "$HUB"/models--$1/snapshots/*/"$2" 2>/dev/null | head -1; }
 
@@ -121,33 +118,21 @@ scanned() { # PDF
 }
 
 ocr() { # DIR [quiet]
-    local dir=$1 f stem dest tmp n=0 start
+    local dir=$1 f stem todo=()
     mapfile -t files < <(docs "$dir")
     for f in "${files[@]}"; do
         [[ ${f,,} == *.pdf ]] || continue
-        stem=$(basename "${f%.*}"); dest=$dir/pdf/ocr/$stem.txt
-        [[ -e $dest ]] && continue
-        scanned "$f" || continue
-        if [[ ! -x $NDLOCR_PYTHON || ! -f $NDLOCR/src/ocr.py ]]; then
-            echo "[ocr] $(basename "$f") is a scan, but NDL OCR-Lite is not in $NDLOCR (with $NDLOCR_PYTHON)" >&2
-            continue
-        fi
-        mkdir -p "$dir/pdf/ocr"
-        tmp=$(mktemp -d "$dir/pdf/ocr/.tmp.XXXXXX")
-        start=$SECONDS
-        echo "[ocr] $(basename "$f")..."
-        if (cd "$NDLOCR/src" && "${SANDBOX[@]}" "$NDLOCR_PYTHON" ocr.py --sourcepdf "$f" --output "$tmp" \
-            --pdf-render-dpi 300 >"$tmp/log" 2>&1) && compgen -G "$tmp/*.txt" >/dev/null; then
-            # (the pages in order, each ending with a form feed as pdftotext's)
-            for p in "$tmp"/*.txt; do cat "$p"; printf '\n\f'; done >"$dest.part"
-            mv "$dest.part" "$dest"
-            echo "[ocr] $(basename "$f"): $(compgen -G "$tmp/*.txt" | wc -l) pages, $(wc -m <"$dest") characters in $((SECONDS - start)) s -> $dest"
-            rm -rf "$tmp"; n=$((n + 1))
-        else
-            echo "[ocr] $(basename "$f") failed (see $tmp/log)" >&2
-        fi
+        stem=$(basename "${f%.*}")
+        [[ -e $dir/pdf/ocr/$stem.txt ]] && continue
+        scanned "$f" && todo+=("$f")
     done
-    [[ $n -gt 0 || ${2:-} == quiet ]] || echo "[ocr] nothing new"
+    if [[ ${#todo[@]} -eq 0 ]]; then
+        [[ ${2:-} == quiet ]] || echo "[ocr] nothing new"
+        return
+    fi
+    # (one run for all: the models load once, about 20 s)
+    echo "[ocr] ${#todo[@]} scanned PDF(s): ${todo[*]##*/}"
+    "${SANDBOX[@]}" "$BIN" ocr "${todo[@]}" 2>&1 | tr '\r' '\n' | grep -v -e '/[0-9]* pages\]$' -e '^$' || echo "[ocr] failed" >&2
 }
 
 status() { # DIR

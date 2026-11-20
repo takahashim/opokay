@@ -15,6 +15,7 @@
 mod batch;
 mod doc;
 mod load;
+mod ocr;
 mod review;
 mod runlog;
 mod server;
@@ -55,6 +56,11 @@ enum Cmd {
         load: LoadArgs,
         #[command(flatten)]
         args: review::ReviewArgs,
+    },
+    /// The text of scanned PDFs (NDL OCR-Lite's models on the CPU), into ocr/STEM.txt beside each.
+    Ocr {
+        #[command(flatten)]
+        args: ocr::OcrArgs,
     },
     /// The model behind a pipe: JSON requests on stdin, JSON answers on stdout (for the Ruby
     /// commands in `ruby/`; see `worker.rs`).
@@ -161,5 +167,6 @@ fn main() -> anyhow::Result<()> {
         Cmd::Review { load, args } => review::run(&load, &args),
         Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
         Cmd::Worker { load } => worker::run(&load),
+        Cmd::Ocr { args } => ocr::run(&args),
     }
 }

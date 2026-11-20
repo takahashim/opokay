@@ -22,4 +22,5 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 opokay-gpu = { path = "../opokay-gpu" }
 opokay-core = { path = "../opokay-core" }
 opokay-model = { path = "../opokay-model" }
+opokay-ocr = { path = "../opokay-ocr" }
 

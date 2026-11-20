@@ -2083,3 +2083,29 @@ summarize と review の要求は、どれも同じシステムプロンプト (
   (`doc::ocr_path`)。書名の `titles.tsv`、出力の名前、Ruby 版はそのまま使える。
 - 計測 (bwrap の中、ネットワークなし): 8 ページを 150 dpi で 12.6 s (2,101 字)、300 dpi で 15.7 s (2,095 字)、メモリ約 1.3 GB。
   2 冊の本番 (300 dpi): 8 ページ 14 s (2,111 字)、16 ページ 23 s (10,276 字)。OCR の精度はまだ見ていない (ユーザーが見る)。
+
+### 8.75 NDL OCR-Lite を Rust で (opokay-ocr、2026-11-21)
+
+ユーザーの希望: NDL OCR-Lite を Rust から使う。3 案 (ONNX Runtime の `ort`、Rust だけの実行系 `tract`、自前の GPU のカーネル)
+から、ユーザーが tract を選んだ。
+
+- tract 0.23.10 で 4 つのモデル (DEIM 4,249 ノード、PARSeq 3 つ) がそのまま読めた。NDL のリポジトリの見本の画像 2 枚で、検出が
+  onnxruntime と同じ (44 と 14 個、ラベルと枠が同じ、点数の差は 1e-5 程度)。
+- 遅かったのは tract の `GridSample` (点ごとに Vec を作って N 次元で引く)。点が入力の内側に落ちるほど遅く、見本では目立たない
+  (検出 1.1 s) が、本のページでは 4.4〜4.9 s。2 次元の bilinear (0 埋め) を自前の op にして、入力の型付きのモデルで差し替えた
+  (`grid_sample.rs`)。本のページで 1.2〜2.0 s。onnxruntime は 8 スレッドで 0.39 s。
+- 前後の処理を Python から写した: Pillow の bicubic (固定小数点まで、`resize_pil_bicubic`)、OpenCV の `INTER_LINEAR` (横は整数、
+  縦は SIMD の行の式 `((S0>>4)*b0>>16 + (S1>>4)*b1>>16 + 2)>>2`、縦は重みを端で切らない、2 分の 1 ちょうどは INTER_AREA)。乱数の
+  画像 20 通り (大きさ 7×3〜3562×3562) で Pillow 13.0 と OpenCV 4.11 と 1 画素も違わない。XML の組み立て
+  (`convert_to_xml_string3`、添字のずれもそのまま)、読む順番 (XY-cut、`sort_lines` の比べ方は推移律を満たさないので CPython 3.12 の
+  ソートの最初の run と二分挿入まで写した (64 個以上は安定ソート)、割注のまとめ、networkx の `all_simple_paths` の順の最短の経路)。
+- 確認: 同じ画像 (PNG と PPM) で Python 版の出力と比べた。見本の 4 枚 (223 行) と、スキャンの 2 冊 (book_N、24 ページ、629 行、
+  12,336 字) で、行の数、枠、順番、文字がすべて同じ。PDF からは Python 版が pdfium、Rust 版が poppler の `pdftoppm` で画像に
+  するので、本の文字は 1.8〜2.5% 違う (画像が違うだけ)。
+- 速さ (本の 24 ページ、Gemma の生成と同時): Python 30 s、Rust 76 s (読み込み 22 s、1 ページ約 2.3 s)。読み込みのほとんどは 100 字の
+  認識器の最適化 (100 段の復号が展開されて 8,446 ノード、declutter に 16 s)。NNEF に残して読み直す案は、読み直した後の最適化に
+  14.7 s かかって得が小さく、やめた。4 つを並べて読む。
+- 使い方: `opokay ocr PDF...` (`ocr/STEM.txt` に)、`doc::open` は文字のない PDF でその場で OCR して残す (summarize、review、worker の
+  extract)、`scripts/docs.sh ocr` も `opokay ocr` に (Python は使わない)。テストは `--test ndl_samples` (見本の PNG 2 枚、行の数と
+  枠と文字のダイジェスト)。
+

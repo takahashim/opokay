@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 /// A part of a document in reading order, with its heading or page if it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,13 +105,20 @@ fn pdf(path: &Path, stem: &str) -> Result<Document> {
     let pages = text.matches('\u{c}').count().max(1);
     if chars < 20 * pages {
         let ocr = ocr_path(path, stem);
-        let Some(text) = read_if_exists(&ocr)? else {
-            bail!(
-                "{} has almost no text ({chars} characters in {pages} pages): a scanned PDF needs OCR first \
-                 (scripts/docs.sh ocr DIR with NDL OCR-Lite), its text in {} (pages ending with a form feed)",
-                path.display(),
-                ocr.display()
-            );
+        let text = match read_if_exists(&ocr)? {
+            Some(t) => t,
+            None => {
+                // (a scan: read now with NDL OCR-Lite's models, the text kept beside it for next time)
+                eprintln!("[{}: almost no text ({chars} characters in {pages} pages), a scan: OCR]", path.display());
+                let models = crate::ocr::models(crate::ocr::threads())
+                    .with_context(|| format!("{} has almost no text: a scanned PDF needs OCR first", path.display()))?;
+                let t = crate::ocr::pdf_text(&models, path, 300)?;
+                match crate::ocr::write(&ocr, &t) {
+                    Ok(()) => eprintln!("[ocr: the text kept in {}]", ocr.display()),
+                    Err(e) => eprintln!("[ocr: the text not kept: {e:#}]"),
+                }
+                t
+            }
         };
         let title_known = doc.title_known;
         let title = if title_known { doc.title } else { first_line(&text).unwrap_or_else(|| stem.to_string()) };

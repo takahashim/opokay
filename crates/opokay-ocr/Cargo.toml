@@ -1,0 +1,16 @@
+[package]
+name = "opokay-ocr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OCR of scanned pages with NDL OCR-Lite's models (layout detection and line recognition) on tract, in Rust"
+
+[dependencies]
+anyhow.workspace = true
+tract-onnx = "0.23.10"
+tract-core = "0.23.10"
+rayon = "1"
+tract-linalg = { version = "0.23.10", features = ["multithread-mm"] }
+
+[dev-dependencies]
+png = "0.18.1"
