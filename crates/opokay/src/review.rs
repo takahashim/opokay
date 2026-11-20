@@ -27,7 +27,9 @@ const DEFAULT_PROMPT: &str = include_str!("review_prompt.md");
 #[derive(Args, Clone)]
 pub struct ReviewArgs {
     /// The documents: `.pdf`, `.epub`, or UTF-8 text (Markdown, ...) files. Many are read side
-    /// by side (`--parallel`).
+    /// by side (`--parallel`). A document's title is
+    /// its own (a PDF's or EPUB's, a Markdown file's first heading), else asked of the model;
+    /// a `titles.tsv` beside the documents (a line each: the file name, a tab, the title) overrides both.
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
     /// The instructions (a text file; the system prompt). By default, a first reading of a

@@ -23,7 +23,9 @@ use crate::runlog::{Reply, RunLog};
 #[derive(Args, Clone)]
 pub struct SummarizeArgs {
     /// The documents: `.pdf` (its text, through poppler's `pdftotext`), `.epub`, or a UTF-8
-    /// text file (an OCR's output, for instance). Many are read side by side (`--parallel`).
+    /// text file (an OCR's output, for instance). Many are read side by side (`--parallel`). A document's title is
+    /// its own (a PDF's or EPUB's, a Markdown file's first heading), else asked of the model;
+    /// a `titles.tsv` beside the documents (a line each: the file name, a tab, the title) overrides both.
     #[arg(required = true)]
     pub files: Vec<PathBuf>,
     /// Tokens of the document in one part (the model reads each part in one prompt).

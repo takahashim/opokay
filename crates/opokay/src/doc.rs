@@ -50,9 +50,40 @@ pub fn open(path: &Path) -> Result<Document> {
             Document { title, title_known, title_clues: Vec::new(), sections }
         }
     };
+    let mut doc = doc;
+    if let Some(t) = listed_title(path)? {
+        (doc.title, doc.title_known, doc.title_clues) = (t, true, Vec::new());
+    }
     let chars: usize = doc.sections.iter().map(|s| s.text.chars().count()).sum();
     ensure!(chars > 0, "no text in {}", path.display());
     Ok(doc)
+}
+
+/// The file in a documents' directory that names their titles: a line per document, its file
+/// name, a tab and its title (`#` begins a comment). A title there is taken over the
+/// document's own and the model's.
+pub const TITLES: &str = "titles.tsv";
+
+/// The title [`TITLES`] beside `path` gives it, if any.
+fn listed_title(path: &Path) -> Result<Option<String>> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return Ok(None) };
+    let list = path.with_file_name(TITLES);
+    let text = match std::fs::read_to_string(&list) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", list.display())),
+    };
+    Ok(title_in_list(&text, name))
+}
+
+/// `name`'s title in the text of a [`TITLES`] file.
+fn title_in_list(text: &str, name: &str) -> Option<String> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('\t'))
+        .find(|(f, _)| f.trim() == name)
+        .map(|(_, t)| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 /// A PDF's text page by page, from `pdftotext` (its pages end with a form feed).
@@ -594,6 +625,15 @@ mod tests {
             line(30.0, &["目次........", "3"])
         );
         assert_eq!(large_lines(&xml), ["大きな書名", "Sub Title &副題"]);
+    }
+
+    #[test]
+    fn titles_are_listed_by_file_name() {
+        let list = "# file\ttitle\na.pdf\t本の名前 2026\n b.pdf \t  別の本 \nc.pdf\t\n";
+        assert_eq!(title_in_list(list, "a.pdf").as_deref(), Some("本の名前 2026"));
+        assert_eq!(title_in_list(list, "b.pdf").as_deref(), Some("別の本"));
+        assert_eq!(title_in_list(list, "c.pdf"), None);
+        assert_eq!(title_in_list(list, "file"), None);
     }
 
     #[test]
