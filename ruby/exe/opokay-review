@@ -1,0 +1,11 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "../lib/opokay"
+
+begin
+  Opokay::Review.main(ARGV)
+rescue Opokay::Error, OptionParser::ParseError => e
+  warn "error: #{e.message}"
+  exit 1
+end

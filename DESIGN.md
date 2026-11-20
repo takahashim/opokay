@@ -93,7 +93,7 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
 | `opokay-model` | 設定、`QwenOps` と `Model<B>`、f32 の CPU 参照 (`Cpu`)、エンジン、トークナイザ、チャットテンプレート、サンプラー、端末の対話 (`repl`) |
 | `opokay-gpu` | wgpu (Vulkan、Metal) のカーネルと `GpuBackend`、qwen35 の実装 `QwenGpu` (`src/qwen/`) |
 | `opokay` | コマンド `opokay chat`、`serve` (axum)、`summarize`、`review`、`worker` (Ruby から使うモデルの子プロセス) |
-| `ruby/` | Ruby 版の文書のコマンド (`opokay-summarize`)。モデルは `opokay worker`、プロンプトと段取りは Ruby (§6) |
+| `ruby/` | Ruby 版の文書のコマンド (`opokay-summarize`、`opokay-review`)。モデルは `opokay worker`、プロンプトと段取りは Ruby (§6) |
 
 ## 3. 推論 (`opokay-model`)
 
@@ -334,7 +334,8 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   終わる。モデルの失敗は `fatal` を出して終わる。ネットワークは使わない (パイプだけ、bwrap の中でもそのまま動く)。
 - `ruby/` (Ruby 3.4、標準添付の json と open3 だけ): `Opokay::Worker` (子プロセス、要求はどのスレッドからでも、`Reply#value`
   で待つ)、`Opokay::Gen` (1 文書の問い合わせ、システムプロンプトの状態の使い回し、`--log` は Rust と同じ形)、
-  `opokay-summarize` (Rust の `summarize` を写したもの、オプションも同じ。0.8B の greedy で Rust と出力がバイト単位で同じ)。
+  `Opokay::Command` (文書のコマンドの共通部分)、`opokay-summarize` と `opokay-review` (Rust の `summarize` と `review` を写したもの、
+  オプションも同じ。0.8B の greedy で Rust と出力がバイト単位で同じ)。`scripts/docs.sh run ... --ruby` で Ruby 版を使う。
 - `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。

@@ -7,7 +7,7 @@ Gem::Specification.new do |s|
   s.authors = ["takahashim"]
   s.license = "MIT OR Apache-2.0"
   s.required_ruby_version = ">= 3.3"
-  s.files = Dir["lib/**/*.rb", "exe/*"]
+  s.files = Dir["lib/**/*.rb", "lib/**/*.md", "exe/*"]
   s.bindir = "exe"
-  s.executables = ["opokay-summarize"]
+  s.executables = ["opokay-summarize", "opokay-review"]
 end

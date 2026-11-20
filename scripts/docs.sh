@@ -2,15 +2,16 @@
 # Runs `opokay summarize` / `review` over a directory of documents with named model presets,
 # keeping each model's output apart so that they can be compared, and lists what exists.
 #
-#   scripts/docs.sh run  DIR TASK MODEL [--tag NAME] [-- OPOKAY_OPTIONS...]
+#   scripts/docs.sh run  DIR TASK MODEL [--tag NAME] [--ruby] [-- OPOKAY_OPTIONS...]
 #   scripts/docs.sh status DIR      # table of documents x outputs, also written to DIR/out/INDEX.md
 #   scripts/docs.sh models          # the presets
 #
 # DIR holds the documents in DIR/pdf (.pdf, .epub, .txt, .md). TASK is summary, review or both.
 # MODEL is a preset (see `models`) or NAME=PATH.gguf. The output goes to
 # DIR/out/MODEL[-TAG]/TASK/NAME.TASK.md, with runs.jsonl (opokay's --log) and run.log beside it.
-# Documents whose output exists are skipped, so after adding files the same command does only
-# the new ones. Runs wait for each other (one at a time on the GPU, a lock in $XDG_RUNTIME_DIR).
+# --ruby runs the Ruby commands (ruby/exe/opokay-summarize, opokay-review: the same options and,
+# greedy, the same output) instead of opokay's own. Documents whose output exists are skipped,
+# so after adding files the same command does only the new ones. Runs wait for each other (one at a time on the GPU, a lock in $XDG_RUNTIME_DIR).
 # opokay runs without a network (bwrap --unshare-net: only the loopback; the GPU and the files
 # as they are); without bwrap the run stops, unless OPOKAY_ALLOW_NET=1.
 set -euo pipefail
@@ -81,6 +82,8 @@ run_task() { # DIR TASK NAME EXTRA...
     local out=$dir/out/$name/$task cmd opts
     mkdir -p "$out"
     if [[ $task == summary ]]; then cmd=summarize; opts=("${SUMMARY[@]}"); else cmd=review; opts=("${REVIEW[@]}"); fi
+    local run=("$BIN" "$cmd")
+    [[ $RUBY == 1 ]] && run=(ruby "$REPO/ruby/exe/opokay-$cmd")
     mapfile -t files < <(docs "$dir")
     local todo=()
     for f in "${files[@]}"; do [[ -e $out/$(out_name "$f" "${files[@]}").$task.md ]] || todo+=("$f"); done
@@ -88,8 +91,8 @@ run_task() { # DIR TASK NAME EXTRA...
     echo "[$name/$task] ${#todo[@]} document(s), waiting for the GPU..."
     (
         flock 9
-        echo "== $(date '+%F %T') $cmd $name: ${todo[*]##*/}${SANDBOX[0]:+ (no network: ${SANDBOX[*]})}"
-        "${SANDBOX[@]}" "$BIN" "$cmd" "$MODEL_PATH" "${todo[@]}" "${COMMON[@]}" "${opts[@]}" "$@" \
+        echo "== $(date '+%F %T') $cmd $name${RUBY/#1/ (ruby)}: ${todo[*]##*/}${SANDBOX[0]:+ (no network: ${SANDBOX[*]})}"
+        "${SANDBOX[@]}" "${run[@]}" "$MODEL_PATH" "${todo[@]}" "${COMMON[@]}" "${opts[@]}" "$@" \
             --out-dir "$out" --skip-existing --log "$out/runs.jsonl"
         echo "== $(date '+%F %T') done"
     ) 9>"$LOCK" >>"$out/run.log" 2>&1
@@ -140,9 +143,9 @@ models) models ;;
 status) status "${2:?DIR}" ;;
 run)
     dir=${2:?DIR}; task=${3:?TASK}; model=${4:?MODEL}; shift 4
-    tag=""; extra=()
+    tag=""; extra=(); RUBY=0
     while [[ $# -gt 0 ]]; do
-        case $1 in --tag) tag=$2; shift 2 ;; --) shift; extra=("$@"); break ;; *) echo "unknown: $1" >&2; exit 2 ;; esac
+        case $1 in --tag) tag=$2; shift 2 ;; --ruby) RUBY=1; shift ;; --) shift; extra=("$@"); break ;; *) echo "unknown: $1" >&2; exit 2 ;; esac
     done
     [[ -d $dir/pdf ]] || { echo "no $dir/pdf" >&2; exit 2; }
     [[ -x $BIN ]] || { echo "build it first: cargo build --release -p opokay" >&2; exit 2; }

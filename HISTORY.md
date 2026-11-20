@@ -2060,3 +2060,13 @@ summarize と review の要求は、どれも同じシステムプロンプト (
 - 速さ: 0.8B で 2 文書の要約が Rust 118.5 s、Ruby 123.9 s (1 回ずつ。JSON の行のやり取りはトークンの生成に比べて小さい)。
 - テスト: `ruby -Iruby/lib ruby/test/test_worker.rb` (0.8B、CPU、1.5 s: 読み込み前の要求、extract、生成中の文字、
   システムプロンプトの状態の使い回し、打ち切り)。
+
+### 8.73 Ruby 版の review (2026-11-20)
+
+- `ruby/lib/opokay/review.rb` (`review.rs` を写した)、共通部分を `Opokay::Command` に (オプション、読み込む前に文書を開いて分ける、
+  KV の大きさ、文書を並べる)。既定のプロンプトは `ruby/lib/opokay/prompts/review.md` (Rust の `review_prompt.md` の写し)。
+- 確認 (0.8B、GPU、温度 0、`--mix off`、DESIGN の先頭 6,000 字と見出しのないテキストの 2 文書): 1 回で読む既定、
+  `--part-tokens 1500` (部分のメモから全体)、それに `--parallel 2` で、Rust の `review` と出力がバイト単位で同じ。共通部分に
+  移した後の summarize (`--part-tokens 2200 --parallel 2`) も同じ。
+- `scripts/docs.sh run ... --ruby`: Ruby 版で動かす (bwrap の中で Ruby ごと、worker はパイプだけ)。0.8B (GGUF) の summarize で
+  Rust と同じ出力、実行ログに `impl: "ruby"`。

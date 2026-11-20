@@ -57,6 +57,7 @@ cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # 
 scripts/docs.sh run DIR summary|review|both MODEL [--tag T] [-- OPTS]   # DIR/pdf の文書を、モデルの名前 (scripts/docs.sh models) ごとに DIR/out/MODEL/TASK へ (出来ているものは飛ばす、GPU は順番待ち)
 scripts/docs.sh status DIR   # 文書 x 出力の表 (字数と時間、DIR/out/INDEX.md にも書く)
 ruby/exe/opokay-summarize MODEL FILE... [opokay summarize と同じオプション]   # Ruby 版 (モデルは opokay worker、ruby/README.md)
+ruby/exe/opokay-review MODEL FILE... [opokay review と同じオプション]   # (scripts/docs.sh run ... --ruby でも)
 ruby -Iruby/lib ruby/test/test_worker.rb   # worker の要求のテスト (0.8B、CPU)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
