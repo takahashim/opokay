@@ -43,6 +43,9 @@ pub struct SummarizeArgs {
     /// Let the model think before each summary (slower).
     #[arg(long)]
     pub think: bool,
+    /// The style asked of the output (in the prompt; empty: none asked)
+    #[arg(long, default_value = "です・ます調（敬体）")]
+    pub style: String,
     #[arg(long, default_value_t = 0.7)]
     pub temp: f32,
     #[arg(long, default_value_t = 0)]
@@ -177,14 +180,19 @@ fn summarize_file(
             file,
             load,
             serde_json::json!({
-                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed,
+                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "style": args.style, "seed": args.seed,
                 "part_tokens": args.part_tokens, "part_chars": args.part_chars, "summary_chars": args.summary_chars, "doc_tokens": total,
                 "parts": parts.len(), "parallel": parallel,
             }),
         )?),
         None => None,
     };
-    let opts = GenOpts { system: SYSTEM.into(), think: args.think, temp: args.temp, seed: args.seed };
+    let opts = GenOpts {
+        system: format!("{SYSTEM}{}", style(&args.style)),
+        think: args.think,
+        temp: args.temp,
+        seed: args.seed,
+    };
     let mut g = Gen { client, tok, opts, log, parallel, name };
     g.note(&format!(
         "[{}: {}, {} sections, {total} tokens in {} part{}]",
@@ -344,6 +352,11 @@ pub(crate) fn title_of(g: &mut Gen, d: &Document) -> Result<String> {
             Ok(d.title.clone())
         }
     }
+}
+
+/// The request for the output's style (none for an empty one).
+pub(crate) fn style(style: &str) -> String {
+    if style.is_empty() { String::new() } else { format!("文体は{style}で統一してください。") }
 }
 
 pub(crate) struct GenOpts {

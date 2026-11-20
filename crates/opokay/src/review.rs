@@ -52,6 +52,9 @@ pub struct ReviewArgs {
     /// Let the model think first (slower).
     #[arg(long)]
     pub think: bool,
+    /// The style asked of the output (in the prompt; empty: none asked)
+    #[arg(long, default_value = "です・ます調（敬体）")]
+    pub style: String,
     #[arg(long, default_value_t = 0.7)]
     pub temp: f32,
     #[arg(long, default_value_t = 0)]
@@ -213,7 +216,7 @@ fn review_file(
             file,
             load,
             serde_json::json!({
-                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "seed": args.seed, "part_tokens": match args.part_tokens { PartTokens::Auto => serde_json::json!("auto"), PartTokens::Limit(n) => serde_json::json!(n) },
+                "temp": crate::runlog::f32_value(args.temp), "think": args.think, "style": args.style, "seed": args.seed, "part_tokens": match args.part_tokens { PartTokens::Auto => serde_json::json!("auto"), PartTokens::Limit(n) => serde_json::json!(n) },
                 "max_tokens": args.max_tokens, "chars": args.chars, "doc_tokens": total, "parts": parts.len(), "parallel": parallel,
                 "prompt": args.prompt.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
             }),
@@ -235,8 +238,9 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
     let mut md = format!("# 「{title}」\n\n({name}、{total} トークン)\n\n");
     let body = if parts.len() == 1 {
         let user = format!(
-            "以下が対象の文書「{title}」です。指示に従って出力してください。{}\n\n---\n{}",
+            "以下が対象の文書「{title}」です。指示に従って出力してください。{}{}\n\n---\n{}",
             length(args.chars),
+            crate::summarize::style(&args.style),
             parts[0].text
         );
         let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;
@@ -283,8 +287,9 @@ fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[
         let user = format!(
             "対象の文書「{title}」は長いため、部分ごとに読んでメモを取りました。以下がそのメモです。これをもとに、文書全体について\
              指示に従って出力してください。メモは部分ごとに細かく取ってあるので、すべてを盛り込まず、文書全体にとって重要なものを\
-             選んでください。{}\n\n---\n{}",
+             選んでください。{}{}\n\n---\n{}",
             whole_length(args.chars),
+            crate::summarize::style(&args.style),
             notes.join("\n\n")
         );
         let (s, secs) = g.ask(&user, args.max_tokens + think, ("whole", ""))?;
