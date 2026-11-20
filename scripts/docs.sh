@@ -11,12 +11,24 @@
 # DIR/out/MODEL[-TAG]/TASK/NAME.TASK.md, with runs.jsonl (opokay's --log) and run.log beside it.
 # Documents whose output exists are skipped, so after adding files the same command does only
 # the new ones. Runs wait for each other (one at a time on the GPU, a lock in $XDG_RUNTIME_DIR).
+# opokay runs without a network (bwrap --unshare-net: only the loopback; the GPU and the files
+# as they are); without bwrap the run stops, unless OPOKAY_ALLOW_NET=1.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 BIN=$REPO/target/release/opokay
 HUB=~/.cache/huggingface/hub
 LOCK=${XDG_RUNTIME_DIR:-/tmp}/opokay-gpu.lock
+
+# what runs opokay: in a namespace of its own without a network
+if command -v bwrap >/dev/null; then
+    SANDBOX=(bwrap --unshare-net --die-with-parent --dev-bind / /)
+elif [[ ${OPOKAY_ALLOW_NET:-} == 1 ]]; then
+    SANDBOX=()
+else
+    echo "bwrap (bubblewrap) is needed to run opokay without a network; OPOKAY_ALLOW_NET=1 runs it as it is" >&2
+    exit 2
+fi
 
 gguf() { ls "$HUB"/models--$1/snapshots/*/"$2" 2>/dev/null | head -1; }
 
@@ -76,8 +88,8 @@ run_task() { # DIR TASK NAME EXTRA...
     echo "[$name/$task] ${#todo[@]} document(s), waiting for the GPU..."
     (
         flock 9
-        echo "== $(date '+%F %T') $cmd $name: ${todo[*]##*/}"
-        "$BIN" "$cmd" "$MODEL_PATH" "${todo[@]}" "${COMMON[@]}" "${opts[@]}" "$@" \
+        echo "== $(date '+%F %T') $cmd $name: ${todo[*]##*/}${SANDBOX[0]:+ (no network: ${SANDBOX[*]})}"
+        "${SANDBOX[@]}" "$BIN" "$cmd" "$MODEL_PATH" "${todo[@]}" "${COMMON[@]}" "${opts[@]}" "$@" \
             --out-dir "$out" --skip-existing --log "$out/runs.jsonl"
         echo "== $(date '+%F %T') done"
     ) 9>"$LOCK" >>"$out/run.log" 2>&1

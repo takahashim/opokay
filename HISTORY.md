@@ -2029,3 +2029,14 @@ summarize と review の要求は、どれも同じシステムプロンプト (
   埋まって 1 部分 (11,516 トークン) に 556 s かかった (8.55 と同じ)。`--kv-tokens 32768` (2 系列) では同じ部分が 57 s。
   `scripts/docs.sh` の Gemma 4 は `--kv-tokens 32768`、review は `--part-tokens 24000` (1 回で読むと 5 万トークンを超える)。
   起動時の GPU メモリの警告 (8.65) はこれを捕まえていない。
+
+### 8.71 ネットワークのない名前空間で動かす (2026-11-20)
+
+- 確認: `summarize` と `review` は外へつながない。依存に HTTP のクライアントはなく (axum、hyper、tokio は `serve` の待ち受け
+  だけ)、0.8B の CPU の summarize と GPU の review を strace で見て、`socket`、`connect`、`sendto`、`sendmsg`、`bind` は 0 回。
+  GGUF のチャットテンプレート (Jinja) は実行しない (テンプレートは `chat.rs` に書いてある)。
+- `scripts/docs.sh` は opokay を `bwrap --unshare-net --die-with-parent --dev-bind / /` の中で動かす (ループバックだけ、GPU と
+  ファイルはそのまま)。`unshare -rn` は AppArmor (`kernel.apparmor_restrict_unprivileged_userns = 1`) で使えなかった。
+  bwrap がなければ止まる (`OPOKAY_ALLOW_NET=1` で外して動かす)。
+- 速さは変わらない: 9B (Q4_K_S、MTP なし) の `qwen_timing` 128 トークンで、プリフィル 352.8 / 351.5 tok/s (bwrap なし) と
+  352.4 / 351.5 (あり)、デコードはどれも 15.2 tok/s (交互に 2 回ずつ)。
