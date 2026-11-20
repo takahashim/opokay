@@ -2040,3 +2040,23 @@ summarize と review の要求は、どれも同じシステムプロンプト (
   bwrap がなければ止まる (`OPOKAY_ALLOW_NET=1` で外して動かす)。
 - 速さは変わらない: 9B (Q4_K_S、MTP なし) の `qwen_timing` 128 トークンで、プリフィル 352.8 / 351.5 tok/s (bwrap なし) と
   352.4 / 351.5 (あり)、デコードはどれも 15.2 tok/s (交互に 2 回ずつ)。
+
+### 8.72 `opokay worker` と Ruby 版の summarize (2026-11-20)
+
+ユーザーの希望: コマンドを Ruby で書き、出力やプロンプトは Ruby で自由にし、重いところは Rust に任せる。
+
+- つなぎ方は 3 つを比べた: ネイティブ拡張 (magnus / rb_sys: GPU の失敗で Ruby ごと落ちる、GVL とスレッド)、`opokay serve` に
+  HTTP (ソケットを使う、トークン数とプレフィックスの使い回しと時間の内訳がない)、子プロセスと JSON の行。3 つ目にした (ネット
+  ワークを使わない、落ちても Ruby は続けられる、`EngineClient` と同じ形でエンジンに渡せる)。
+- `opokay worker` (`worker.rs`): 要求と応答は DESIGN §6。`load` を別にしたのは、KV の大きさを文書を数えてから決めるため
+  (summarize と同じ順)。
+- Ruby (`ruby/`): `Opokay::Worker`、`Gen`、`Documents`、`RunLog`、`Summarize` (`summarize.rs` のプロンプトと段取りを写した)。
+- 確認 (Qwen3.5-0.8B、GPU、温度 0): リポジトリの README の先頭 3,500 字 (1 部分) と DESIGN の先頭 6,000 字 (2 部分、
+  `--parallel` 1 と 2)、見出しのないテキスト (書名をモデルに尋ねる) で、Rust の `summarize` と Ruby の `opokay-summarize` の出力が
+  バイト単位で同じ。実行ログも時間以外の項目が同じ。部分を 900 トークンにしたときは両方とも同じ所 (部分の要約が短くならない) で
+  止まった。
+- 並べて生成すると、密なモデルの既定 (`--mix auto` で入れる、8.63) では Rust どうしでも出力が揺れる (プリフィルの一片が生成中の
+  パスに入るかどうかが時間で変わり、その行は int8 の活性で計算される)。比べるときは `--mix off`。
+- 速さ: 0.8B で 2 文書の要約が Rust 118.5 s、Ruby 123.9 s (1 回ずつ。JSON の行のやり取りはトークンの生成に比べて小さい)。
+- テスト: `ruby -Iruby/lib ruby/test/test_worker.rb` (0.8B、CPU、1.5 s: 読み込み前の要求、extract、生成中の文字、
+  システムプロンプトの状態の使い回し、打ち切り)。

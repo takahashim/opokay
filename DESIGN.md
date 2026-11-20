@@ -92,7 +92,8 @@ HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことが�
 | `opokay-core` | GGUF と safetensors の読み込み (`TensorRef`、`stack_rows`、`split_cols`)、ggml の形式と GPU 用の並べ替え、量子化 (Q8、Q4、Q4_K)、ページ式の KV (`KvCache`、`PassMeta`) |
 | `opokay-model` | 設定、`QwenOps` と `Model<B>`、f32 の CPU 参照 (`Cpu`)、エンジン、トークナイザ、チャットテンプレート、サンプラー、端末の対話 (`repl`) |
 | `opokay-gpu` | wgpu (Vulkan、Metal) のカーネルと `GpuBackend`、qwen35 の実装 `QwenGpu` (`src/qwen/`) |
-| `opokay` | コマンド `opokay chat` と `opokay serve` (axum) |
+| `opokay` | コマンド `opokay chat`、`serve` (axum)、`summarize`、`review`、`worker` (Ruby から使うモデルの子プロセス) |
+| `ruby/` | Ruby 版の文書のコマンド (`opokay-summarize`)。モデルは `opokay worker`、プロンプトと段取りは Ruby (§6) |
 
 ## 3. 推論 (`opokay-model`)
 
@@ -322,6 +323,18 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   小さい方) の KV を取る (HISTORY 8.67)。渡せば N はそれに収まる数 (`--kv-tokens` ÷ 1 部分に要るトークン) で頭打ち。
   スナップショットはシステムプロンプトの状態の 1 つ (HISTORY 8.66)。行の結果はパスの組み方によらない (下の 3 点を
   直した後、Gemma 4 と 35B-A3B の 3 冊で並行 1 と 3 の出力がバイト単位で同じ)。
+- `opokay worker MODEL [読み込みのオプション]` (`worker.rs`、HISTORY 8.72): 別の言語のプログラム (`ruby/`) がプロンプトと出力を
+  書き、重い処理だけを任せるための子プロセス。標準入力に 1 行 1 要求の JSON、標準出力に 1 行 1 応答の JSON (メモは stderr)、
+  要求の `id` を応答が返す。最初はトークナイザだけを読み、`extract` (文書の書名と章・ページ、書名がなければ尋ねるプロンプト)、
+  `count` (トークン数)、`split` (summarize の部分の分け方)、`render` (チャットテンプレート) に答える。`load` (KV の大きさ、
+  スロット、スナップショット) でモデルを 1 度だけ読み、`generate` (`messages` か描画済みの `prompt`、`max_new`、`think`、
+  `effort`、`temp`、`top_p`、`top_k`、`seed`、`keep: "system"` か トークン数、`stream`) は `delta` (生成中の文字) と `done`
+  (本文、thinking、止まった理由、プロンプト・使い回し・出力のトークン数、最初のトークンまでと全体の秒数) を返す。生成中の要求は
+  エンジンがスロットの数まで並べる。`cancel` は次のトークンで打ち切る。標準入力が閉じるか `shutdown` で、生成中のものを終えて
+  終わる。モデルの失敗は `fatal` を出して終わる。ネットワークは使わない (パイプだけ、bwrap の中でもそのまま動く)。
+- `ruby/` (Ruby 3.4、標準添付の json と open3 だけ): `Opokay::Worker` (子プロセス、要求はどのスレッドからでも、`Reply#value`
+  で待つ)、`Opokay::Gen` (1 文書の問い合わせ、システムプロンプトの状態の使い回し、`--log` は Rust と同じ形)、
+  `opokay-summarize` (Rust の `summarize` を写したもの、オプションも同じ。0.8B の greedy で Rust と出力がバイト単位で同じ)。
 - `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。

@@ -3,6 +3,7 @@
 //! `/v1/models`).
 //! `opokay summarize MODEL FILE [-o OUT.md]`: a summary of a PDF, EPUB or text file
 //! (`FILE... --out-dir DIR [--parallel N]`: of many, side by side).
+//! `opokay worker MODEL`: the model behind a pipe, JSON lines in and out (the Ruby commands).
 //! `opokay review MODEL FILE [--prompt PROMPT.md] [-o OUT.md]`: a reading of one with a prompt
 //! of one's own (a technical article's first reading for its editor by default; many as
 //! `summarize`).
@@ -18,6 +19,7 @@ mod review;
 mod runlog;
 mod server;
 mod summarize;
+mod worker;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -53,6 +55,12 @@ enum Cmd {
         load: LoadArgs,
         #[command(flatten)]
         args: review::ReviewArgs,
+    },
+    /// The model behind a pipe: JSON requests on stdin, JSON answers on stdout (for the Ruby
+    /// commands in `ruby/`; see `worker.rs`).
+    Worker {
+        #[command(flatten)]
+        load: LoadArgs,
     },
     /// Serve the OpenAI chat API.
     Serve {
@@ -152,5 +160,6 @@ fn main() -> anyhow::Result<()> {
         Cmd::Summarize { load, args } => summarize::run(&load, &args),
         Cmd::Review { load, args } => review::run(&load, &args),
         Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
+        Cmd::Worker { load } => worker::run(&load),
     }
 }
