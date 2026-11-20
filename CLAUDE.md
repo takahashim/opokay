@@ -54,6 +54,8 @@ cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # 
 ./target/release/opokay summarize MODEL.gguf A.epub B.pdf ... --out-dir OUT --parallel 3 --skip-existing   # 多くの文書を並べて
 # (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分と文書を N 個並べて生成、
 #  --mtp 27B.gguf: 27B の MTP の投機 (lmstudio の 27B の GGUF に MTP 層が入っているので同じファイルを渡す。生成中が 3 系列までなら効く)
+scripts/docs.sh run DIR summary|review|both MODEL [--tag T] [-- OPTS]   # DIR/pdf の文書を、モデルの名前 (scripts/docs.sh models) ごとに DIR/out/MODEL/TASK へ (出来ているものは飛ばす、GPU は順番待ち)
+scripts/docs.sh status DIR   # 文書 x 出力の表 (字数と時間、DIR/out/INDEX.md にも書く)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 OPOKAY_REQUIRE_GOLDEN=1 cargo test --release -p opokay-model --test tokenizer

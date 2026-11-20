@@ -1,0 +1,133 @@
+#!/bin/bash
+# Runs `opokay summarize` / `review` over a directory of documents with named model presets,
+# keeping each model's output apart so that they can be compared, and lists what exists.
+#
+#   scripts/docs.sh run  DIR TASK MODEL [--tag NAME] [-- OPOKAY_OPTIONS...]
+#   scripts/docs.sh status DIR      # table of documents x outputs, also written to DIR/out/INDEX.md
+#   scripts/docs.sh models          # the presets
+#
+# DIR holds the documents in DIR/pdf (.pdf, .epub, .txt, .md). TASK is summary, review or both.
+# MODEL is a preset (see `models`) or NAME=PATH.gguf. The output goes to
+# DIR/out/MODEL[-TAG]/TASK/NAME.TASK.md, with runs.jsonl (opokay's --log) and run.log beside it.
+# Documents whose output exists are skipped, so after adding files the same command does only
+# the new ones. Runs wait for each other (one at a time on the GPU, a lock in $XDG_RUNTIME_DIR).
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+BIN=$REPO/target/release/opokay
+HUB=~/.cache/huggingface/hub
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/opokay-gpu.lock
+
+gguf() { ls "$HUB"/models--$1/snapshots/*/"$2" 2>/dev/null | head -1; }
+
+# preset -> MODEL_PATH, the options of every run, then summary's and review's own
+preset() {
+    case $1 in
+    qwen35-35b)
+        MODEL_PATH=$(gguf unsloth--Qwen3.5-35B-A3B-GGUF Qwen3.5-35B-A3B-Q4_K_M.gguf)
+        COMMON=(); SUMMARY=(--parallel 3); REVIEW=() ;;
+    qwen38-27b)
+        MODEL_PATH=$(gguf lmstudio-community--Qwen3.8-27B-GGUF Qwen3.8-27B-Q4_K_M.gguf)
+        COMMON=(--mtp "$MODEL_PATH"); SUMMARY=(--parallel 3); REVIEW=() ;;
+    gemma4-26b)
+        MODEL_PATH=$(gguf google--gemma-4-26B-A4B-it-qat-q4_0-gguf gemma-4-26B_q4_0-it.gguf)
+        COMMON=(); SUMMARY=(--parallel 3); REVIEW=() ;;
+    qwen35-9b)
+        MODEL_PATH=$(gguf unsloth--Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_S.gguf)
+        COMMON=(--mtp ~/.cache/opokay/Qwen3.5-9B-mtp.safetensors); SUMMARY=(--parallel 3); REVIEW=() ;;
+    *=*)
+        MODEL_PATH=${1#*=}; COMMON=(); SUMMARY=(--parallel 3); REVIEW=() ;;
+    *) echo "unknown model: $1 (scripts/docs.sh models)" >&2; exit 2 ;;
+    esac
+    [[ -f $MODEL_PATH ]] || { echo "model file not found for $1: '$MODEL_PATH'" >&2; exit 2; }
+}
+
+models() {
+    cat <<'EOF'
+qwen35-35b   Qwen3.5-35B-A3B Q4_K_M (MoE)       summary --parallel 3, review 1 at a time
+qwen38-27b   Qwen3.8-27B Q4_K_M with its MTP    summary --parallel 3, review 1 at a time
+gemma4-26b   Gemma 4 26B-A4B QAT Q4_0 (MoE)     summary --parallel 3, review 1 at a time
+qwen35-9b    Qwen3.5-9B Q4_K_S with the MTP     summary --parallel 3, review 1 at a time
+NAME=PATH    any GGUF, named NAME in out/
+EOF
+}
+
+docs() { find "$1/pdf" -maxdepth 1 -type f \( -iname '*.pdf' -o -iname '*.epub' -o -iname '*.txt' -o -iname '*.md' \) | sort; }
+
+run_task() { # DIR TASK NAME EXTRA...
+    local dir=$1 task=$2 name=$3; shift 3
+    local out=$dir/out/$name/$task cmd opts
+    mkdir -p "$out"
+    if [[ $task == summary ]]; then cmd=summarize; opts=("${SUMMARY[@]}"); else cmd=review; opts=("${REVIEW[@]}"); fi
+    mapfile -t files < <(docs "$dir")
+    local todo=()
+    for f in "${files[@]}"; do [[ -e $out/$(basename "$f").$task.md ]] || todo+=("$f"); done
+    if [[ ${#todo[@]} -eq 0 ]]; then echo "[$name/$task] nothing new"; return; fi
+    echo "[$name/$task] ${#todo[@]} document(s), waiting for the GPU..."
+    (
+        flock 9
+        echo "== $(date '+%F %T') $cmd $name: ${todo[*]##*/}"
+        "$BIN" "$cmd" "$MODEL_PATH" "${todo[@]}" "${COMMON[@]}" "${opts[@]}" "$@" \
+            --out-dir "$out" --skip-existing --log "$out/runs.jsonl"
+        echo "== $(date '+%F %T') done"
+    ) 9>"$LOCK" >>"$out/run.log" 2>&1
+    echo "[$name/$task] done (log: $out/run.log)"
+}
+
+status() { # DIR
+    python3 -I - "$1" <<'EOF'
+import json, sys, pathlib
+d = pathlib.Path(sys.argv[1]); out = d / "out"
+exts = {".pdf", ".epub", ".txt", ".md"}
+docs = sorted(p.name for p in (d / "pdf").iterdir() if p.suffix.lower() in exts)
+cols = sorted(p.relative_to(out).as_posix() for p in out.glob("*/*") if p.is_dir()) if out.is_dir() else []
+def cell(col, doc):
+    task = col.split("/")[1]
+    f = out / col / f"{doc}.{task}.md"
+    if not f.exists():
+        return "-"
+    chars = len(f.read_text(encoding="utf-8"))
+    rows = []
+    log = out / col / "runs.jsonl"
+    if log.exists():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("document") == doc:
+                rows.append(r)
+    t = ""
+    if rows:  # from the first reply's start to the last reply's end
+        t = f", {(max(r['time'] for r in rows) - min(r['time'] - r['total_s'] for r in rows)) / 60:.1f} min"
+    return f"[{chars:,} chars{t}]({col}/{doc}.{task}.md)"
+lines = ["| document | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
+lines += [f"| {doc} | " + " | ".join(cell(c, doc) for c in cols) + " |" for doc in docs]
+text = "\n".join(lines) + "\n" if cols else "(no outputs yet: " + ", ".join(docs) + ")\n"
+if out.is_dir():
+    (out / "INDEX.md").write_text("# outputs\n\n(scripts/docs.sh status: characters of the output, minutes from the first reply's start to the last's end)\n\n" + text, encoding="utf-8")
+print(text, end="")
+EOF
+}
+
+case ${1:-} in
+models) models ;;
+status) status "${2:?DIR}" ;;
+run)
+    dir=${2:?DIR}; task=${3:?TASK}; model=${4:?MODEL}; shift 4
+    tag=""; extra=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in --tag) tag=$2; shift 2 ;; --) shift; extra=("$@"); break ;; *) echo "unknown: $1" >&2; exit 2 ;; esac
+    done
+    [[ -d $dir/pdf ]] || { echo "no $dir/pdf" >&2; exit 2; }
+    [[ -x $BIN ]] || { echo "build it first: cargo build --release -p opokay" >&2; exit 2; }
+    preset "$model"
+    name=${model%%=*}${tag:+-$tag}
+    case $task in
+    summary | review) run_task "$dir" "$task" "$name" "${extra[@]}" ;;
+    both) run_task "$dir" summary "$name" "${extra[@]}"; run_task "$dir" review "$name" "${extra[@]}" ;;
+    *) echo "TASK is summary, review or both" >&2; exit 2 ;;
+    esac
+    status "$dir" >/dev/null ;;
+*) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
