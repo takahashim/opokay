@@ -54,6 +54,14 @@ EOF
 
 docs() { find "$1/pdf" -maxdepth 1 -type f \( -iname '*.pdf' -o -iname '*.epub' -o -iname '*.txt' -o -iname '*.md' \) | sort; }
 
+# opokay's name for a document's output: the file's stem, or its name when another document has the same stem
+out_name() { # FILE ALL_FILES...
+    local f=$1 b stem n=0; shift
+    b=$(basename "$f"); stem=${b%.*}
+    for g in "$@"; do g=$(basename "$g"); [[ ${g%.*} == "$stem" ]] && n=$((n + 1)); done
+    if [[ $n -gt 1 ]]; then echo "$b"; else echo "$stem"; fi
+}
+
 run_task() { # DIR TASK NAME EXTRA...
     local dir=$1 task=$2 name=$3; shift 3
     local out=$dir/out/$name/$task cmd opts
@@ -61,7 +69,7 @@ run_task() { # DIR TASK NAME EXTRA...
     if [[ $task == summary ]]; then cmd=summarize; opts=("${SUMMARY[@]}"); else cmd=review; opts=("${REVIEW[@]}"); fi
     mapfile -t files < <(docs "$dir")
     local todo=()
-    for f in "${files[@]}"; do [[ -e $out/$(basename "$f").$task.md ]] || todo+=("$f"); done
+    for f in "${files[@]}"; do [[ -e $out/$(out_name "$f" "${files[@]}").$task.md ]] || todo+=("$f"); done
     if [[ ${#todo[@]} -eq 0 ]]; then echo "[$name/$task] nothing new"; return; fi
     echo "[$name/$task] ${#todo[@]} document(s), waiting for the GPU..."
     (
@@ -81,9 +89,12 @@ d = pathlib.Path(sys.argv[1]); out = d / "out"
 exts = {".pdf", ".epub", ".txt", ".md"}
 docs = sorted(p.name for p in (d / "pdf").iterdir() if p.suffix.lower() in exts)
 cols = sorted(p.relative_to(out).as_posix() for p in out.glob("*/*") if p.is_dir()) if out.is_dir() else []
+stems = [pathlib.Path(x).stem for x in docs]
+def out_name(doc):  # as opokay names it: the stem, or the name when another document has the same stem
+    return doc if stems.count(pathlib.Path(doc).stem) > 1 else pathlib.Path(doc).stem
 def cell(col, doc):
     task = col.split("/")[1]
-    f = out / col / f"{doc}.{task}.md"
+    f = out / col / f"{out_name(doc)}.{task}.md"
     if not f.exists():
         return "-"
     chars = len(f.read_text(encoding="utf-8"))
@@ -100,7 +111,7 @@ def cell(col, doc):
     t = ""
     if rows:  # from the first reply's start to the last reply's end
         t = f", {(max(r['time'] for r in rows) - min(r['time'] - r['total_s'] for r in rows)) / 60:.1f} min"
-    return f"[{chars:,} chars{t}]({col}/{doc}.{task}.md)"
+    return f"[{chars:,} chars{t}]({col}/{out_name(doc)}.{task}.md)"
 lines = ["| document | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
 lines += [f"| {doc} | " + " | ".join(cell(c, doc) for c in cols) + " |" for doc in docs]
 text = "\n".join(lines) + "\n" if cols else "(no outputs yet: " + ", ".join(docs) + ")\n"
