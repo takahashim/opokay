@@ -97,9 +97,9 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
             let parts = split(&doc.sections, args.part_tokens, &|s| tok.encode(s).len());
             let total: usize = parts.iter().map(|p| p.tokens).sum();
             println!(
-                "{}: 「{}」, {} sections, {total} tokens in {} parts",
+                "{}: {}, {} sections, {total} tokens in {} parts",
                 f.display(),
-                doc.title,
+                doc.shown_title(),
                 doc.sections.len(),
                 parts.len()
             );
@@ -185,9 +185,9 @@ fn summarize_file(
     let opts = GenOpts { system: SYSTEM.into(), think: args.think, temp: args.temp, seed: args.seed };
     let mut g = Gen { client, tok, opts, log, parallel, name };
     g.note(&format!(
-        "[{}: 「{}」, {} sections, {total} tokens in {} part{}]",
+        "[{}: {}, {} sections, {total} tokens in {} part{}]",
         file.display(),
-        doc.title,
+        doc.shown_title(),
         doc.sections.len(),
         parts.len(),
         if parts.len() == 1 { "" } else { "s" }
@@ -321,6 +321,29 @@ fn pieces_of(text: &str, limit: usize, count: &dyn Fn(&str) -> usize) -> Vec<Str
 }
 
 /// How [`Gen`] asks: the system prompt, thinking, and the sampler's temperature and seed.
+/// The document's title: its own, or else the model's answer to [`doc::title_prompt`] (greedy,
+/// without thinking), or the guess when the answer is not one.
+pub(crate) fn title_of(g: &mut Gen, d: &Document) -> Result<String> {
+    if d.title_known {
+        return Ok(d.title.clone());
+    }
+    let saved = (g.opts.think, g.opts.temp);
+    (g.opts.think, g.opts.temp) = (false, 0.0);
+    let r = g.ask(&doc::title_prompt(d), 128, ("title", ""));
+    (g.opts.think, g.opts.temp) = saved;
+    let (reply, secs) = r?;
+    match doc::title_from_reply(&reply) {
+        Some(t) => {
+            g.note(&format!("[title: 「{t}」 ({secs:.1} s)]"));
+            Ok(t)
+        }
+        None => {
+            g.note(&format!("[title: no answer ({secs:.1} s), 「{}」 kept]", d.title));
+            Ok(d.title.clone())
+        }
+    }
+}
+
 pub(crate) struct GenOpts {
     pub system: String,
     pub think: bool,
@@ -448,7 +471,7 @@ fn extra(args: &SummarizeArgs) -> String {
 }
 
 fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, parts: &[Part]) -> Result<String> {
-    let title = &doc.title;
+    let title = &title_of(g, doc)?;
     let name = file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let total: usize = parts.iter().map(|p| p.tokens).sum();
     let whole = |chars: usize| {

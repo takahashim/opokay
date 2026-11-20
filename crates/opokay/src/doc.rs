@@ -16,7 +16,21 @@ pub struct Section {
 #[derive(Debug, Clone)]
 pub struct Document {
     pub title: String,
+    /// Whether `title` is the document's own (a PDF's or EPUB's metadata, a Markdown file's
+    /// first heading) rather than a guess (a PDF's first line, the file's name): a guess is
+    /// asked of the model before the document is read ([`title_prompt`]).
+    pub title_known: bool,
+    /// The largest text on a PDF's first pages (its cover or title page, if they have text), as
+    /// clues to its title; empty when the title is known.
+    pub title_clues: Vec<String>,
     pub sections: Vec<Section>,
+}
+
+impl Document {
+    /// The title in quotes, marked when it is a guess (the model is asked for it then).
+    pub fn shown_title(&self) -> String {
+        if self.title_known { format!("「{}」", self.title) } else { format!("「{}」 (a guess)", self.title) }
+    }
 }
 
 /// Reads `path` by its extension: `.epub`, `.pdf`, else UTF-8 text.
@@ -30,8 +44,10 @@ pub fn open(path: &Path) -> Result<Document> {
             let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
             // (a Markdown file's title is its first heading)
             let heading = text.lines().map(str::trim).find(|l| !l.is_empty()).and_then(|l| l.strip_prefix("# "));
+            let title_known = heading.is_some();
             let title = heading.map_or(stem, |h| h.trim().to_string());
-            Document { title, sections: vec![Section { title: None, text: clean(&text) }] }
+            let sections = vec![Section { title: None, text: clean(&text) }];
+            Document { title, title_known, title_clues: Vec::new(), sections }
         }
     };
     let chars: usize = doc.sections.iter().map(|s| s.text.chars().count()).sum();
@@ -49,11 +65,11 @@ fn pdf(path: &Path, stem: &str) -> Result<Document> {
         .context("running pdftotext (poppler-utils) to read the PDF")?;
     ensure!(out.status.success(), "pdftotext failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     let text = String::from_utf8_lossy(&out.stdout);
-    let title = pdf_title(path)
-        .filter(|t| !garbled(t, &text))
-        .or_else(|| first_line(&text))
-        .unwrap_or_else(|| stem.to_string());
-    let doc = Document { title, sections: pdf_pages(&text) };
+    let meta = pdf_title(path).filter(|t| !garbled(t, &text));
+    let title_known = meta.is_some();
+    let title = meta.or_else(|| first_line(&text)).unwrap_or_else(|| stem.to_string());
+    let title_clues = if title_known { Vec::new() } else { pdf_large_lines(path) };
+    let doc = Document { title, title_known, title_clues, sections: pdf_pages(&text) };
     let chars: usize = doc.sections.iter().map(|s| s.text.chars().count()).sum();
     let pages = text.matches('\u{c}').count().max(1);
     if chars < 20 * pages {
@@ -87,6 +103,109 @@ fn garbled(title: &str, text: &str) -> bool {
 fn first_line(text: &str) -> Option<String> {
     let l = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     (l.chars().count() <= 80).then(|| l.to_string())
+}
+
+/// The pages [`pdf_large_lines`] looks at.
+const CLUE_PAGES: usize = 4;
+
+/// The lines of the largest text on a PDF's first pages (`pdftotext -bbox-layout`: a line's
+/// size is its tallest word's), larger than the body text, the largest first (at most 8).
+fn pdf_large_lines(path: &Path) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("pdftotext")
+        .args(["-enc", "UTF-8", "-f", "1", "-l", &CLUE_PAGES.to_string(), "-bbox-layout"])
+        .arg(path)
+        .arg("-")
+        .output()
+    else {
+        return Vec::new();
+    };
+    large_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// [`pdf_large_lines`] of `pdftotext -bbox-layout`'s XHTML.
+fn large_lines(xml: &str) -> Vec<String> {
+    let num = |t: &str, a: &str| attr(t, a).and_then(|v| v.parse::<f64>().ok());
+    let mut lines: Vec<(f64, String)> = Vec::new();
+    for line in xml.split("<line").skip(1) {
+        let line = line.split("</line>").next().unwrap_or("");
+        let mut height: f64 = 0.0;
+        let mut text = String::new();
+        for w in line.split("<word").skip(1) {
+            let Some((tag, rest)) = w.split_once('>') else { continue };
+            if let (Some(y0), Some(y1)) = (num(tag, "yMin"), num(tag, "yMax")) {
+                height = height.max(y1 - y0);
+            }
+            let word = unescape(rest.split("</word>").next().unwrap_or("")).trim().to_string();
+            // (no space between Japanese words)
+            if !text.is_empty() && !(text.ends_with(is_cjk) || word.starts_with(is_cjk)) {
+                text.push(' ');
+            }
+            text.push_str(&word);
+        }
+        let text = text.trim().to_string();
+        if height > 0.0 && !text.is_empty() {
+            lines.push((height, text));
+        }
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    // (the body text's size: the median of the lines')
+    let mut sizes: Vec<f64> = lines.iter().map(|l| l.0).collect();
+    sizes.sort_by(f64::total_cmp);
+    let body = sizes[sizes.len() / 2];
+    lines.retain(|(h, t)| *h >= body * 1.3 && t.chars().count() <= 80 && !t.contains("....."));
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seen = Vec::new();
+    for (_, t) in lines {
+        if !seen.contains(&t) {
+            seen.push(t);
+        }
+    }
+    seen.truncate(8);
+    seen
+}
+
+/// Characters of the document's beginning and end [`title_prompt`] shows.
+const CLUE_CHARS: usize = 2500;
+
+/// The request for a document's title, when it is not known: the largest text of its first
+/// pages, its beginning (a cover, a title page, a preface) and its end (a colophon names the
+/// title, the author and the publisher).
+pub fn title_prompt(doc: &Document) -> String {
+    let all: Vec<&str> = doc.sections.iter().map(|s| s.text.as_str()).collect();
+    let text = all.join("\n\n");
+    let chars: Vec<char> = text.chars().collect();
+    let head: String = chars.iter().take(CLUE_CHARS).collect();
+    let tail: String =
+        if chars.len() > 2 * CLUE_CHARS { chars[chars.len() - CLUE_CHARS..].iter().collect() } else { String::new() };
+    let mut p = String::from(
+        "次は、ある文書（本）の書名を確かめるための抜粋です。表紙や扉、冒頭、末尾の奥付などを手がかりに、この文書の書名を\
+         答えてください。副題があれば書名に続けて含めてください。書名だけを1行で書き、説明やかぎ括弧は付けないでください。\
+         「はじめに」「まえがき」のような章の見出しや著者名は書名ではありません。",
+    );
+    if !doc.title_clues.is_empty() {
+        p.push_str("\n\n## 最初のページの大きな文字（大きい順）\n");
+        for c in &doc.title_clues {
+            p.push_str(&format!("- {c}\n"));
+        }
+    }
+    p.push_str(&format!("\n## 冒頭\n{head}\n"));
+    if !tail.is_empty() {
+        p.push_str(&format!("\n## 末尾\n{tail}\n"));
+    }
+    p
+}
+
+/// The title in a reply to [`title_prompt`]: its first line, without quotes or a label, or
+/// none if it does not look like one.
+pub fn title_from_reply(reply: &str) -> Option<String> {
+    let l = reply.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let l = l.trim_start_matches('#').trim().trim_matches('*').trim();
+    let l = ["書名：", "書名:", "タイトル：", "タイトル:"].iter().fold(l, |l, p| l.strip_prefix(p).unwrap_or(l)).trim();
+    let l = l.trim_matches(|c| matches!(c, '「' | '」' | '『' | '』' | '"' | '“' | '”')).trim();
+    let n = l.chars().count();
+    (n > 0 && n <= 120).then(|| l.to_string())
 }
 
 /// `pdftotext`'s output as sections of one page each (`p. N`), empty pages left out.
@@ -178,7 +297,9 @@ fn epub(path: &Path, stem: &str) -> Result<Document> {
         let Ok(xhtml) = read(&name) else { continue };
         sections.extend(html_sections(&xhtml));
     }
-    Ok(Document { title: title.map(|t| t.trim().to_string()).unwrap_or_else(|| stem.to_string()), sections })
+    let title_known = title.is_some();
+    let title = title.map(|t| t.trim().to_string()).unwrap_or_else(|| stem.to_string());
+    Ok(Document { title, title_known, title_clues: Vec::new(), sections })
 }
 
 /// `href` relative to the directory `base` (ending in `/`), with `..` taken away.
@@ -453,6 +574,33 @@ mod tests {
         let hrefs: Vec<String> = tags(opf, "item").filter_map(|t| attr(t, "href")).collect();
         assert_eq!(hrefs, ["text/ch%201.xhtml", "b.xhtml"]);
         assert_eq!(between(opf, "dc:title").as_deref(), Some("坊っちゃん"));
+    }
+
+    #[test]
+    fn the_largest_lines_are_title_clues() {
+        let line = |h: f64, words: &[&str]| {
+            let w: String = words
+                .iter()
+                .map(|w| format!(r#"<word xMin="0" yMin="10" xMax="5" yMax="{}">{w}</word>"#, 10.0 + h))
+                .collect();
+            format!("<line xMin=\"0\">{w}</line>")
+        };
+        let body: Vec<String> = (0..6).map(|_| line(10.0, &["本文", "です"])).collect();
+        let xml = format!(
+            "<page>{}{}{}{}</page>",
+            line(40.0, &["大きな", "書名"]),
+            body.join(""),
+            line(20.0, &["Sub", "Title", "&amp;", "副題"]),
+            line(30.0, &["目次........", "3"])
+        );
+        assert_eq!(large_lines(&xml), ["大きな書名", "Sub Title &副題"]);
+    }
+
+    #[test]
+    fn a_title_is_taken_from_the_reply() {
+        assert_eq!(title_from_reply("\n「本の名前 副題」\n説明").as_deref(), Some("本の名前 副題"));
+        assert_eq!(title_from_reply("**書名：Book**").as_deref(), Some("Book"));
+        assert_eq!(title_from_reply("  \n").as_deref(), None);
         assert_eq!(resolve("OEBPS/", &percent_decode("text/ch%201.xhtml")), "OEBPS/text/ch 1.xhtml");
         assert_eq!(resolve("OEBPS/text/", "../img/a.xhtml#p1"), "OEBPS/img/a.xhtml");
     }

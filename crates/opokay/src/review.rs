@@ -126,7 +126,7 @@ pub fn run(load: &LoadArgs, args: &ReviewArgs) -> Result<()> {
             let doc = doc::open(f)?;
             let parts = parts_of(&doc, args.part_tokens, &tok);
             let total: usize = parts.iter().map(|p| p.tokens).sum();
-            println!("{}: 「{}」, {total} tokens in {} part(s)", f.display(), doc.title, parts.len());
+            println!("{}: {}, {total} tokens in {} part(s)", f.display(), doc.shown_title(), parts.len());
             for (i, p) in parts.iter().enumerate() {
                 let head: String = p.text.chars().take(60).collect::<String>().replace('\n', " ");
                 println!("{}. {} ({} tokens): {head}…", i + 1, p.label, p.tokens);
@@ -220,13 +220,13 @@ fn review_file(
     };
     let opts = GenOpts { system: prompt.to_string(), think: args.think, temp: args.temp, seed: args.seed };
     let mut g = Gen { client, tok, opts, log, parallel, name };
-    g.note(&format!("[{}: 「{}」, {total} tokens in {} part(s)]", file.display(), doc.title, parts.len()));
+    g.note(&format!("[{}: {}, {total} tokens in {} part(s)]", file.display(), doc.shown_title(), parts.len()));
     let md = review(&mut g, args, file, doc, parts)?;
     crate::batch::write_out(&g, out, &md)
 }
 
 fn review(g: &mut Gen, args: &ReviewArgs, file: &Path, doc: &Document, parts: &[Part]) -> Result<String> {
-    let title = &doc.title;
+    let title = &crate::summarize::title_of(g, doc)?;
     let name = file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
     let total: usize = parts.iter().map(|p| p.tokens).sum();
     let think = if args.think { 8192 } else { 0 };

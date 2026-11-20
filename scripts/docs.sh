@@ -31,7 +31,9 @@ preset() {
         COMMON=(--mtp "$MODEL_PATH"); SUMMARY=(--parallel 3); REVIEW=() ;;
     gemma4-26b)
         MODEL_PATH=$(gguf google--gemma-4-26B-A4B-it-qat-q4_0-gguf gemma-4-26B_q4_0-it.gguf)
-        COMMON=(); SUMMARY=(--parallel 3); REVIEW=() ;;
+        # (its KV is large: past 32768 tokens the GTT is full and it slows down many times, HISTORY 8.55;
+        # so 2 side by side, and the review in parts that fit)
+        COMMON=(--kv-tokens 32768); SUMMARY=(--parallel 3); REVIEW=(--part-tokens 24000) ;;
     qwen35-9b)
         MODEL_PATH=$(gguf unsloth--Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_S.gguf)
         COMMON=(--mtp ~/.cache/opokay/Qwen3.5-9B-mtp.safetensors); SUMMARY=(--parallel 3); REVIEW=() ;;
@@ -46,7 +48,7 @@ models() {
     cat <<'EOF'
 qwen35-35b   Qwen3.5-35B-A3B Q4_K_M (MoE)       summary --parallel 3, review 1 at a time
 qwen38-27b   Qwen3.8-27B Q4_K_M with its MTP    summary --parallel 3, review 1 at a time
-gemma4-26b   Gemma 4 26B-A4B QAT Q4_0 (MoE)     summary --parallel 3, review 1 at a time
+gemma4-26b   Gemma 4 26B-A4B QAT Q4_0 (MoE)     KV 32768 (summary 2 side by side), review in parts of 24000 tokens
 qwen35-9b    Qwen3.5-9B Q4_K_S with the MTP     summary --parallel 3, review 1 at a time
 NAME=PATH    any GGUF, named NAME in out/
 EOF
