@@ -2070,3 +2070,16 @@ summarize と review の要求は、どれも同じシステムプロンプト (
   移した後の summarize (`--part-tokens 2200 --parallel 2`) も同じ。
 - `scripts/docs.sh run ... --ruby`: Ruby 版で動かす (bwrap の中で Ruby ごと、worker はパイプだけ)。0.8B (GGUF) の summarize で
   Rust と同じ出力、実行ログに `impl: "ruby"`。
+
+### 8.74 スキャンの PDF と OCR (2026-11-21)
+
+- 書籍が 21 冊増え、うち 2 冊 (book_N、8 ページと 16 ページ、350〜600 dpi の画像) は `pdftotext` で 8 字と 16 字しか取れない。
+  多くの文書を渡すと、モデルを読む前に開けない文書が 1 つあるだけで全体が止まっていたので、その文書だけを飛ばして最後に失敗と
+  数えるようにした (Rust は `batch::open_all`、Ruby も同じ)。`scripts/docs.sh` も、失敗があっても `both` の後半と一覧の更新まで
+  続け、最後に 1 で終わる。
+- OCR は NDL OCR-Lite にした (ユーザーの決定。日本語向け、CPU、CC BY 4.0、ONNX のモデルがリポジトリに入っている、約 300 MB、
+  venv 約 330 MB)。YomiToku (表や段組みに強い、PyTorch、CC BY-NC-SA) と Tesseract も候補だった。
+- `scripts/docs.sh ocr DIR` が `DIR/pdf/ocr/STEM.txt` に書き、opokay はスキャンの PDF の隣にそれがあればページとして読む
+  (`doc::ocr_path`)。書名の `titles.tsv`、出力の名前、Ruby 版はそのまま使える。
+- 計測 (bwrap の中、ネットワークなし): 8 ページを 150 dpi で 12.6 s (2,101 字)、300 dpi で 15.7 s (2,095 字)、メモリ約 1.3 GB。
+  2 冊の本番 (300 dpi): 8 ページ 14 s (2,111 字)、16 ページ 23 s (10,276 字)。OCR の精度はまだ見ていない (ユーザーが見る)。

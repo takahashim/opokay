@@ -104,13 +104,34 @@ fn pdf(path: &Path, stem: &str) -> Result<Document> {
     let chars: usize = doc.sections.iter().map(|s| s.text.chars().count()).sum();
     let pages = text.matches('\u{c}').count().max(1);
     if chars < 20 * pages {
-        bail!(
-            "{} has almost no text ({chars} characters in {pages} pages): a scanned PDF needs OCR first \
-             (NDL OCR-Lite, YomiToku, ...), whose text output can be summarized instead",
-            path.display()
-        );
+        let ocr = ocr_path(path, stem);
+        let Some(text) = read_if_exists(&ocr)? else {
+            bail!(
+                "{} has almost no text ({chars} characters in {pages} pages): a scanned PDF needs OCR first \
+                 (scripts/docs.sh ocr DIR with NDL OCR-Lite), its text in {} (pages ending with a form feed)",
+                path.display(),
+                ocr.display()
+            );
+        };
+        let title_known = doc.title_known;
+        let title = if title_known { doc.title } else { first_line(&text).unwrap_or_else(|| stem.to_string()) };
+        return Ok(Document { title, title_known, title_clues: Vec::new(), sections: pdf_pages(&text) });
     }
     Ok(doc)
+}
+
+/// Where a scanned PDF's OCR text goes: `ocr/STEM.txt` beside it, its pages ending with a form
+/// feed as `pdftotext`'s (`scripts/docs.sh ocr` writes it).
+pub fn ocr_path(pdf: &Path, stem: &str) -> std::path::PathBuf {
+    pdf.with_file_name("ocr").join(format!("{stem}.txt"))
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// The `Title` of `pdfinfo`, if it has one.
@@ -577,6 +598,14 @@ fn html_sections(html: &str) -> Vec<Section> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scanned_pdfs_ocr_text_is_in_ocr_beside_it() {
+        assert_eq!(ocr_path(Path::new("d/pdf/a b.pdf"), "a b"), Path::new("d/pdf/ocr/a b.txt"));
+        // (its pages, ending with form feeds, are the PDF's pages)
+        let pages = pdf_pages("one\n\u{c}\n\u{c}three\n\u{c}");
+        assert_eq!(pages.iter().map(|p| p.title.as_deref().unwrap()).collect::<Vec<_>>(), ["p. 1", "p. 3"]);
+    }
 
     #[test]
     fn html_keeps_paragraphs_and_drops_ruby() {

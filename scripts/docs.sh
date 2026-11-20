@@ -4,6 +4,7 @@
 #
 #   scripts/docs.sh run  DIR TASK MODEL [--tag NAME] [--ruby] [-- OPOKAY_OPTIONS...]
 #   scripts/docs.sh status DIR      # table of documents x outputs, also written to DIR/out/INDEX.md
+#   scripts/docs.sh ocr DIR         # the text of scanned PDFs (NDL OCR-Lite; run does it first too)
 #   scripts/docs.sh models          # the presets
 #
 # DIR holds the documents in DIR/pdf (.pdf, .epub, .txt, .md). TASK is summary, review or both.
@@ -14,6 +15,10 @@
 # so after adding files the same command does only the new ones. Runs wait for each other (one at a time on the GPU, a lock in $XDG_RUNTIME_DIR).
 # opokay runs without a network (bwrap --unshare-net: only the loopback; the GPU and the files
 # as they are); without bwrap the run stops, unless OPOKAY_ALLOW_NET=1.
+# A PDF without text (a scan) is read by NDL OCR-Lite (on the CPU, without a network) into
+# DIR/pdf/ocr/NAME.txt, its pages ending with a form feed, which opokay reads in its place; the
+# tool is in $NDLOCR (~/.cache/opokay/ocr/ndlocr-lite) with its Python in $NDLOCR_PYTHON
+# (~/.venvs/ndlocr/bin/python). A run without it leaves such PDFs failed.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -30,6 +35,9 @@ else
     echo "bwrap (bubblewrap) is needed to run opokay without a network; OPOKAY_ALLOW_NET=1 runs it as it is" >&2
     exit 2
 fi
+
+NDLOCR=${NDLOCR:-~/.cache/opokay/ocr/ndlocr-lite}
+NDLOCR_PYTHON=${NDLOCR_PYTHON:-~/.venvs/ndlocr/bin/python}
 
 gguf() { ls "$HUB"/models--$1/snapshots/*/"$2" 2>/dev/null | head -1; }
 
@@ -104,6 +112,44 @@ run_task() { # DIR TASK NAME EXTRA...
     }
 }
 
+# Whether a PDF is a scan: under 20 characters of text a page (as opokay's rule).
+scanned() { # PDF
+    local chars pages
+    chars=$(pdftotext -q -enc UTF-8 "$1" - 2>/dev/null | wc -m)
+    pages=$(pdfinfo "$1" 2>/dev/null | awk '/^Pages:/ {print $2}')
+    [[ $chars -lt $((20 * ${pages:-1})) ]]
+}
+
+ocr() { # DIR [quiet]
+    local dir=$1 f stem dest tmp n=0 start
+    mapfile -t files < <(docs "$dir")
+    for f in "${files[@]}"; do
+        [[ ${f,,} == *.pdf ]] || continue
+        stem=$(basename "${f%.*}"); dest=$dir/pdf/ocr/$stem.txt
+        [[ -e $dest ]] && continue
+        scanned "$f" || continue
+        if [[ ! -x $NDLOCR_PYTHON || ! -f $NDLOCR/src/ocr.py ]]; then
+            echo "[ocr] $(basename "$f") is a scan, but NDL OCR-Lite is not in $NDLOCR (with $NDLOCR_PYTHON)" >&2
+            continue
+        fi
+        mkdir -p "$dir/pdf/ocr"
+        tmp=$(mktemp -d "$dir/pdf/ocr/.tmp.XXXXXX")
+        start=$SECONDS
+        echo "[ocr] $(basename "$f")..."
+        if (cd "$NDLOCR/src" && "${SANDBOX[@]}" "$NDLOCR_PYTHON" ocr.py --sourcepdf "$f" --output "$tmp" \
+            --pdf-render-dpi 300 >"$tmp/log" 2>&1) && compgen -G "$tmp/*.txt" >/dev/null; then
+            # (the pages in order, each ending with a form feed as pdftotext's)
+            for p in "$tmp"/*.txt; do cat "$p"; printf '\n\f'; done >"$dest.part"
+            mv "$dest.part" "$dest"
+            echo "[ocr] $(basename "$f"): $(compgen -G "$tmp/*.txt" | wc -l) pages, $(wc -m <"$dest") characters in $((SECONDS - start)) s -> $dest"
+            rm -rf "$tmp"; n=$((n + 1))
+        else
+            echo "[ocr] $(basename "$f") failed (see $tmp/log)" >&2
+        fi
+    done
+    [[ $n -gt 0 || ${2:-} == quiet ]] || echo "[ocr] nothing new"
+}
+
 status() { # DIR
     python3 -I - "$1" <<'EOF'
 import json, sys, pathlib
@@ -146,6 +192,9 @@ EOF
 case ${1:-} in
 models) models ;;
 status) status "${2:?DIR}" ;;
+ocr)
+    [[ -d ${2:?DIR}/pdf ]] || { echo "no $2/pdf" >&2; exit 2; }
+    ocr "$2" ;;
 run)
     dir=${2:?DIR}; task=${3:?TASK}; model=${4:?MODEL}; shift 4
     tag=""; extra=(); RUBY=0
@@ -156,6 +205,7 @@ run)
     [[ -x $BIN ]] || { echo "build it first: cargo build --release -p opokay" >&2; exit 2; }
     preset "$model"
     name=${model%%=*}${tag:+-$tag}
+    ocr "$dir" quiet
     case $task in
     summary | review) run_task "$dir" "$task" "$name" "${extra[@]}" ;;
     both) run_task "$dir" summary "$name" "${extra[@]}"; run_task "$dir" review "$name" "${extra[@]}" ;;
@@ -163,5 +213,5 @@ run)
     esac
     status "$dir" >/dev/null
     exit "${FAILED:-0}" ;;
-*) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '2,/^set -/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

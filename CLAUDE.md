@@ -55,6 +55,7 @@ cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # 
 # (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分と文書を N 個並べて生成、
 #  --mtp 27B.gguf: 27B の MTP の投機 (lmstudio の 27B の GGUF に MTP 層が入っているので同じファイルを渡す。生成中が 3 系列までなら効く)
 scripts/docs.sh run DIR summary|review|both MODEL [--tag T] [-- OPTS]   # DIR/pdf の文書を、モデルの名前 (scripts/docs.sh models) ごとに DIR/out/MODEL/TASK へ (出来ているものは飛ばす、GPU は順番待ち)
+scripts/docs.sh ocr DIR      # スキャンの PDF を NDL OCR-Lite で DIR/pdf/ocr/STEM.txt に (run も先に行う。opokay はこれを PDF の代わりに読む)
 scripts/docs.sh status DIR   # 文書 x 出力の表 (字数と時間、DIR/out/INDEX.md にも書く)
 ruby/exe/opokay-summarize MODEL FILE... [opokay summarize と同じオプション]   # Ruby 版 (モデルは opokay worker、ruby/README.md)
 ruby/exe/opokay-review MODEL FILE... [opokay review と同じオプション]   # (scripts/docs.sh run ... --ruby でも)
@@ -92,6 +93,8 @@ golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):
   4B-GGUF の Q8_0、lmstudio-community/Qwen3.5-9B-GGUF の Q4_K_M (前の開発の中心、llama.cpp との一字一句の比較の記録はこれ)。
   パスは `ls -d ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/*` で引く。
 - 9B の MTP 層: `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` (HF の safetensors から `mtp.*` だけを範囲指定で取り寄せた)。
+- NDL OCR-Lite: `~/.cache/opokay/ocr/ndlocr-lite` (GitHub の ndl-lab/ndlocr-lite、CC BY 4.0、ONNX のモデル込み)、Python は
+  `~/.venvs/ndlocr` (requirements.txt から GUI の flet を除いて uv で入れた)。
 - HF の参照実装用 Python: `~/.venvs/yaxen-ref/bin/python` (torch 2.15 CPU、transformers 5.23)。
   golden の生成スクリプトは `tests/golden/gen_*.py`。
 - llama.cpp: `~/git/llama.cpp` (チェックアウトは触らない)、Vulkan ビルドは `build-vulkan/bin/`
