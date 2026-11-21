@@ -346,7 +346,9 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   予測の字数で選び、溢れたら次へ)。同じ画像なら Python 版と行の枠、順番、文字が一致する。読み込みは約 20 秒 (100 字の
   認識器の最適化、4 つを並べて読む)、1 ページ 1〜2 秒の検出と行の認識。`OPOKAY_OCR_TIMING=1` で内訳。
 - `scripts/docs.sh ocr DIR` (`run` も先に行う): `DIR/pdf` のスキャンの PDF を `opokay ocr` で (bwrap でネットワークなし)。
-- `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [PROMPT]`、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
+- `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [--file BOOK] [PROMPT]` (`--file`: 文書を summarize と同じに開いて
+  (スキャンは OCR の結果、`titles.tsv` のタイトル) システムプロンプトに入れ、その文書について対話する。KV は文書 + 8,192 トークン、
+  返答は `-n` がなければ 2,048 トークンまで。システムプロンプトの状態はターンをまたいで使い回す)、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、

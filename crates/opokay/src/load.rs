@@ -127,7 +127,7 @@ pub fn with_model<F: OnModel>(a: &LoadArgs, f: F) -> Result<F::Out> {
     }
 }
 
-pub fn chat(load: &LoadArgs, args: &repl::Args) -> Result<()> {
+pub fn chat(load: &LoadArgs, args: &repl::Args, file: Option<&std::path::Path>) -> Result<()> {
     struct Chat<'a>(&'a repl::Args, opokay_model::Tokenizer);
     impl OnModel for Chat<'_> {
         type Out = ();
@@ -137,6 +137,60 @@ pub fn chat(load: &LoadArgs, args: &repl::Args) -> Result<()> {
     }
     let tok = repl::tokenizer(&load.model)?;
     // (the chat loop runs one conversation)
-    let load = LoadArgs { slots: 1, ..load.clone() };
+    let mut load = LoadArgs { slots: 1, ..load.clone() };
+    let mut args_file;
+    let args = match file {
+        None => args,
+        Some(f) => {
+            let (system, tokens) = file_system(f, args.system.as_deref(), &tok)?;
+            let need = (tokens + CHAT_ROOM).div_ceil(1024) * 1024;
+            match load.kv_tokens {
+                Some(kv) => anyhow::ensure!(
+                    kv >= need,
+                    "{} is {tokens} tokens: --kv-tokens {kv} leaves no room for the conversation (it needs {need})",
+                    f.display()
+                ),
+                None => load.kv_tokens = Some(need.max(load.kv())),
+            }
+            eprintln!("[{}: {tokens} tokens in the system prompt, the KV cache {} tokens]", f.display(), load.kv());
+            args_file = repl::Args { system: Some(system), ..args.clone() };
+            if !args.max_new_given {
+                args_file.max_new = 2048;
+            }
+            &args_file
+        }
+    };
     with_model(&load, Chat(args, tok))
+}
+
+/// The KV cache's room for a conversation about a file beyond the file (`chat --file`).
+const CHAT_ROOM: usize = 8192;
+
+/// The system prompt of a conversation about the document `path` (opened as `summarize` opens
+/// it: an EPUB's chapters, a PDF's pages or its OCR text, a title from `titles.tsv`), after
+/// `system` if given, and its tokens.
+pub fn file_system(
+    path: &std::path::Path,
+    system: Option<&str>,
+    tok: &opokay_model::Tokenizer,
+) -> Result<(String, usize)> {
+    let doc = crate::doc::open(path)?;
+    let text = crate::summarize::split(&doc.sections, usize::MAX / 4, &|s| s.len())
+        .into_iter()
+        .map(|p| p.text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut s = String::new();
+    if let Some(sys) = system {
+        s.push_str(sys);
+        s.push_str("\n\n");
+    }
+    s.push_str(&format!(
+        "以下は文書「{}」です。この文書について、ユーザーの質問に答えてください。文書に書かれていることに基づいて答え、\
+         根拠になる箇所 (章、節、ページ) を示してください。文書に書かれていないことを述べるときは、推測や一般的な知識で\
+         あることを明示してください。\n\n---\n{text}",
+        doc.title
+    ));
+    let tokens = tok.encode(&s).len();
+    Ok((s, tokens))
 }

@@ -26,12 +26,15 @@ use crate::engine::{Engine, Event, Request};
 use crate::sampler::SamplerConfig;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 
+#[derive(Clone)]
 pub struct Args {
     pub model: PathBuf,
     pub system: Option<String>,
     pub prompt: Option<String>,
     pub think: bool,
     pub max_new: usize,
+    /// Whether `-n` was given (else `max_new` is the default).
+    pub max_new_given: bool,
     pub sampler: SamplerConfig,
     /// Flags not listed above (for the caller), in order.
     pub rest: Vec<String>,
@@ -48,6 +51,7 @@ impl Args {
             prompt: None,
             think: false,
             max_new: 512,
+            max_new_given: false,
             sampler: SamplerConfig::default(),
             rest: Vec::new(),
         };
@@ -65,7 +69,7 @@ impl Args {
                 "--presence-penalty" => cfg.presence_penalty = val()?.parse()?,
                 "--repetition-penalty" => cfg.repetition_penalty = val()?.parse()?,
                 "--seed" => cfg.seed = val()?.parse()?,
-                "-n" => a.max_new = val()?.parse()?,
+                "-n" => (a.max_new, a.max_new_given) = (val()?.parse()?, true),
                 f if own.contains(&f) => a.rest.push(flag),
                 f if f.starts_with("--") => bail!("unknown option {f}"),
                 _ => a.prompt = Some(flag),

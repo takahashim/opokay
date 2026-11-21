@@ -55,6 +55,7 @@ cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # 
 # (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分と文書を N 個並べて生成、
 #  --mtp 27B.gguf: 27B の MTP の投機 (lmstudio の 27B の GGUF に MTP 層が入っているので同じファイルを渡す。生成中が 3 系列までなら効く)
 scripts/docs.sh run DIR summary|review|both MODEL [--tag T] [-- OPTS]   # DIR/pdf の文書を、モデルの名前 (scripts/docs.sh models) ごとに DIR/out/MODEL/TASK へ (出来ているものは飛ばす、GPU は順番待ち)
+./target/release/opokay chat MODEL --file BOOK.pdf   # 文書について対話 (本文をシステムプロンプトに。Gemma は KV 32768 を超えると遅いので約 2.4 万トークンまでの本、長い本は 35B-A3B)
 ./target/release/opokay ocr SCAN.pdf   # スキャンの PDF を ocr/STEM.txt に (NDL OCR-Lite のモデルを tract で、CPU。文字のない PDF は summarize などでも自動で)
 scripts/docs.sh ocr DIR      # DIR/pdf のスキャンの PDF を opokay ocr で DIR/pdf/ocr/STEM.txt に (run も先に行う。opokay はこれを PDF の代わりに読む)
 cargo test --release -p opokay-ocr --test ndl_samples -- --ignored   # NDL OCR-Lite の見本の PNG で Python 版と同じか

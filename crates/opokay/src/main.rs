@@ -38,7 +38,9 @@ enum Cmd {
         #[command(flatten)]
         load: LoadArgs,
         /// The options of the chat loop (`--think`, `--greedy`, `--temp T`, `-n N`, ...) and
-        /// the prompt.
+        /// the prompt; `--file BOOK` to talk about a document (PDF, EPUB or text, opened as
+        /// `summarize` opens it) in the system prompt, the KV cache sized for it and 8192 tokens
+        /// more, replies of up to 2048 tokens unless `-n`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
@@ -158,10 +160,19 @@ impl LoadArgs {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Chat { load, rest } => {
+            // (`--file F` is this command's, the rest the chat loop's)
             let mut argv = vec![load.model.display().to_string()];
-            argv.extend(rest);
+            let mut file = None;
+            let mut it = rest.into_iter();
+            while let Some(a) = it.next() {
+                if a == "--file" {
+                    file = Some(std::path::PathBuf::from(anyhow::Context::context(it.next(), "--file needs a value")?));
+                } else {
+                    argv.push(a);
+                }
+            }
             let args = opokay_model::repl::Args::parse(argv.into_iter(), &[])?;
-            load::chat(&load, &args)
+            load::chat(&load, &args, file.as_deref())
         }
         Cmd::Summarize { load, args } => summarize::run(&load, &args),
         Cmd::Review { load, args } => review::run(&load, &args),
