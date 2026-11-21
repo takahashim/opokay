@@ -56,6 +56,36 @@ impl GpuBackend {
         t.elapsed().as_secs_f64() / reps as f64
     }
 
+    /// Test hook: as [`Self::debug_time_wgsl`], on buffers holding `data`.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn debug_time_wgsl_data(
+        &mut self,
+        src: &str,
+        read_only: &[bool],
+        data: &[Vec<u8>],
+        imm: &[u32],
+        groups: (u32, u32),
+        reps: usize,
+    ) -> f64 {
+        let mut g = self.g();
+        let settings = g.kernels.settings();
+        let mut k = g.rec.dev.compiler(settings).compile("debug", src, read_only);
+        k.id = debug_kernel_id();
+        let bufs: Vec<crate::Buf> = data.iter().map(|d| g.rec.dev.upload("debug", d)).collect();
+        let refs: Vec<&crate::Buf> = bufs.iter().collect();
+        let mut im = [0u32; 8];
+        im[..imm.len()].copy_from_slice(imm);
+        g.rec.dev.dispatch(&k, &refs, &im, groups, None);
+        g.rec.dev.read(refs[0], 0, 4);
+        let t = web_time::Instant::now();
+        for _ in 0..reps {
+            g.rec.dev.dispatch(&k, &refs, &im, groups, None);
+        }
+        g.rec.dev.read(refs[0], 0, 4);
+        t.elapsed().as_secs_f64() / reps as f64
+    }
+
     /// Test hook: one dispatch of the WGSL `src` on buffers holding `data` (read-only as
     /// `read_only` says); returns buffer 0 afterwards.
     #[doc(hidden)]

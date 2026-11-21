@@ -44,8 +44,13 @@ fn main() {
     backend.output_quant = output;
     // (the f32 path keeps an f32 KV too, as the comparison with the CPU does)
     backend.kv_f16 = !f32_path && !std::env::args().any(|a| a == "--kv-f32");
-    let mut model =
-        Model::load(&path, backend, Options { kv_tokens: n.max(1024) + 64, slots: 1, snapshots: 0 }).unwrap();
+    // (room for the decode steps and the `--rows` passes after the prompt, 16 of each)
+    let rows_after: usize = args
+        .iter()
+        .position(|a| a == "--rows")
+        .map_or(0, |i| args[i + 1].split(',').map(|r| r.parse::<usize>().unwrap()).sum());
+    let kv_tokens = n.max(1024) + 64 + 16 * rows_after;
+    let mut model = Model::load(&path, backend, Options { kv_tokens, slots: 1, snapshots: 0 }).unwrap();
     if args.iter().any(|a| a == "--two-stage") {
         model.enable_two_stage_head().unwrap();
     }

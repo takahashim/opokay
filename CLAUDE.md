@@ -73,6 +73,7 @@ cargo test --release -p opokay-gpu -- --ignored --test-threads 1   # GPU のテ�
 OPOKAY_QWEN35=MODEL cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture
 cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
 cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
+cargo run --release -p opokay-gpu --example attn_bench -- [KEYS,..] [ROWS,..]   # デコードと検証の attention だけの時間 (27B の形、CUT=v/k で V か K のループを外す、WGS=N で分割)
 cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
 cargo check --target wasm32-unknown-unknown -p opokay-gpu   # WebGPU の経路が壊れていないか
 OPOKAY_DEVICE=metal cargo test --release -p opokay-gpu --test kernels -- --ignored --test-threads 1   # Mac: wgpu を通さない Metal で (付けなければ wgpu の Metal)

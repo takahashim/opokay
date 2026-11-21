@@ -37,8 +37,9 @@ pub struct QwenGpu {
     /// Prefill attention on cooperative matrices where the device has them (the default;
     /// `OPOKAY_ATTN_COOP=0` also turns it off): to compare with the other kernels.
     pub coop_attention: bool,
-    /// Runs in the pass being recorded (`MetaBuf::QwRuns`).
+    /// Runs in the pass being recorded (`MetaBuf::QwRuns`), and the rows of the longest.
     runs: usize,
+    longest_run: usize,
     /// Rows of the pass whose state is kept (`Pass::ckpt`).
     ckrows: usize,
 }
@@ -68,7 +69,16 @@ pub struct QwenStore {
 
 impl QwenGpu {
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
-        QwenGpu { gpu, quant, output_quant: None, kv_f16: true, coop_attention: true, runs: 0, ckrows: 0 }
+        QwenGpu {
+            gpu,
+            quant,
+            output_quant: None,
+            kv_f16: true,
+            coop_attention: true,
+            runs: 0,
+            longest_run: 0,
+            ckrows: 0,
+        }
     }
 }
 
@@ -144,7 +154,10 @@ impl QwenGpu {
         } else {
             let (nkv, hd) = (cfg.num_kv_heads, cfg.head_dim);
             add(KernelId::QwQkPrep { f16 });
-            add(KernelId::QwAttention { g: cfg.num_heads / nkv, hd, f16 });
+            let (g, sg) = (cfg.num_heads / nkv, caps.subgroups);
+            for r in 1..=super::shaders::attention_rows(g, hd, sg, caps.max_workgroup_storage) {
+                add(KernelId::QwAttention { g, hd, f16, r, sg });
+            }
             add(KernelId::QwAttnCombine);
             if coop(hd) && hd == 256 {
                 add(KernelId::QwVTail);
@@ -330,6 +343,7 @@ impl QwenOps for QwenGpu {
         // checked by `deltanet`, which has it)
         self.ckrows = if pass.ckpt { MAX_CHECKPOINTS } else { 0 };
         self.runs = runs.len();
+        self.longest_run = runs.iter().map(|r| r[1] as usize).max().unwrap_or(0);
     }
 
     fn embed(&mut self, table: &Weight) -> Tensor {
@@ -660,20 +674,29 @@ impl QwenOps for QwenGpu {
         }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
         // least `MIN_SPAN` keys.
-        const TARGET_WGS: usize = 256;
         const MIN_SPAN: usize = 256;
+        let sg = g.caps.subgroups;
+        let target_wgs = if sg { super::shaders::SG_WGS } else { 256 };
         let keys = g.pass.max_pos + 1;
-        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, MIN_SPAN);
+        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, MIN_SPAN);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
         } else {
             (g.tensor(1, 1), g.tensor(1, 1))
         };
+        // (a run's rows in groups of up to `rmax`, as even as they go, which read the keys and
+        // values once)
+        let gh = nh / nkv;
+        let rmax = super::shaders::attention_rows(gh, hd, sg, g.caps.max_workgroup_storage);
+        let n = self.longest_run.max(1);
+        let r = n.div_ceil(n.div_ceil(rmax));
+        let cpr = n.div_ceil(r);
+        let runs = g.meta_buf(MetaBuf::QwRuns);
         g.dispatch(
-            KernelId::QwAttention { g: nh / nkv, hd, f16: store.kv.f16 },
-            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf()],
-            &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32, first_key as u32],
-            ((nkv * nsplit) as u32, t as u32),
+            KernelId::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
+            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf(), &runs],
+            &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32, first_key as u32, cpr as u32],
+            ((nkv * nsplit) as u32, (self.runs * cpr) as u32),
         );
         if nsplit > 1 {
             g.dispatch(

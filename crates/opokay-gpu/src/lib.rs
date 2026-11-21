@@ -39,6 +39,9 @@ pub use ops::MoeArgs;
 mod plan;
 mod profile;
 mod qwen;
+/// (for the benchmarks: the qwen35 kernels' sources)
+#[doc(hidden)]
+pub use qwen::shaders as qwen_shaders;
 mod shaders;
 mod steps;
 #[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]

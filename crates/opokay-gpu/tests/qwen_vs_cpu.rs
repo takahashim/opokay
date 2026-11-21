@@ -214,6 +214,40 @@ fn long_context_decode_matches_cpu() {
     }
 }
 
+/// A pass of several rows after a long prompt (as a verification of drafts: the rows share
+/// the attention's loads of the keys, in groups) gives each row what it gets alone, one pass
+/// per row: with the tuned (integer) kernels the same bits, else within rounding.
+#[test]
+#[ignore]
+fn rows_of_a_pass_match_one_at_a_time() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let ids = prompt(1500);
+    let more = prompt(1506)[1500..].to_vec();
+    let mut sa = g.new_state().unwrap();
+    g.forward(&mut sa, &ids, false, false).unwrap();
+    let all = g.forward(&mut sa, &more, true, false).unwrap().logits;
+    g.free_state(sa);
+    let mut sb = g.new_state().unwrap();
+    g.forward(&mut sb, &ids, false, false).unwrap();
+    let v = all.len() / more.len();
+    for (i, &t) in more.iter().enumerate() {
+        let one = g.forward(&mut sb, &[t], false, false).unwrap().logits;
+        let row = &all[i * v..(i + 1) * v];
+        let same = one.iter().zip(row).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+        let e = rel(row, &one);
+        eprintln!("row {i}: {same} of {v} logits the same bits, rel err {e:.2e}");
+        if tuned() {
+            assert_eq!(same, v, "row {i} of the pass differs from it alone");
+        } else {
+            assert!(e < 1e-5, "row {i}: {e:.2e}");
+        }
+    }
+    g.free_state(sb);
+}
+
 /// A prompt resumed from a snapshot gives what it gives from the start, on the GPU and on
 /// the CPU; the snapshot outlives the sequence it was taken from.
 #[test]
