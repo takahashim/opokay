@@ -165,14 +165,16 @@ struct Gpu {
 
 impl Gpu {
     fn open() -> Gpu {
+        // (Metal on macOS, Vulkan elsewhere, as the backend opens them)
+        let backends = if cfg!(target_os = "macos") { wgpu::Backends::METAL } else { wgpu::Backends::VULKAN };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+        let adapter = pollster::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
-            .expect("no Vulkan GPU");
+            .expect("no GPU");
         eprintln!("{}", adapter.get_info().name);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {

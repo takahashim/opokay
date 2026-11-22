@@ -38,6 +38,11 @@ ACO (25.2.8 の `aco_ir.cpp`) も同じ値を使う: wave64 で SIMD あたり 5
 2 SIMD、LDS は CU あたり 64 KiB。GPU のクロックは 27B の 4,096 トークンのプリフィルの間 2,600 MHz のまま (53〜56 W、75 度、
 HISTORY 8.60)。計測は同じコードでも時間帯で 1 割動くことがあったので、比べるときは同じセッションで交互に測る。
 
+Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く (HISTORY 8.77)。macOS では wgpu の Metal が既定で、
+`OPOKAY_DEVICE=metal` で wgpu を通さない Metal。Metal から使えるのは推奨の作業領域 (約 3 分の 2) までなので、載るのは 9B まで。
+0.8B で GPU のカーネルテスト、CPU との一致 (`qwen_vs_cpu`)、投機ありと無しの greedy の一致を確かめた。整数の内積の命令が無いので
+行列積は f32 (yaxus の Apple 向けのカーネル)、16x16 の行列コアが無いので長いプリフィルの attention は行ごとのカーネル。
+
 ### 1.2 モデル
 
 | | 0.8B / 2B / 4B / 9B (Qwen3.5、`config.json` と GGUF のメタデータ) | 27B (Qwen3.8) |
@@ -419,6 +424,9 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   質は変わらないので、いまは手を付けない (ユーザーの判断 2026-11-20: 質が良くならないなら少し速くなってもうれしくない)。
 - 4 系列以上が並んで生成するときの投機 (3 系列までは済、HISTORY 8.56。プリフィルとデコードを同じパスに混ぜることも済、8.63)。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K と IQ4_XS の MSL (Metal) の読み方。
+- Mac (HISTORY 8.77): 9B Q4_K_S での確認と計測、llama.cpp の Metal との比較、Apple 向けの `Tuning` の値 (780M のまま)。
+  長いプリフィルの attention のタイル版 (`qw_attn_tile_d256`) が Apple の 32 KiB を 128 バイト (`slots`) 超えて使えない。
+  `scripts/docs.sh` は macOS の bash 3.2 と `flock`、`bwrap` が無いので動かない。
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、
   8.47)。KV ヘッドを共有する q ヘッドで K と V の読み込みを分け合う余地がある。
   35B-A3B の MTP 層。

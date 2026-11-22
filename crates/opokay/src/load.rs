@@ -51,20 +51,29 @@ const PASS_MARGIN: u64 = 3 << 29;
 /// and what other processes held before loading (`before`), is more than the GPU's memory.
 /// The driver commits buffers as they are first used, so a run can start and later stall or
 /// fail when the KV cache fills.
+/// On macOS, Metal's recommended working set stands for the GPU's memory (what other
+/// processes hold is not counted: `before` is 0).
 fn warn_on_gpu_memory(a: &LoadArgs, before: u64) {
-    let Some((_, total)) = gpu_memory() else { return };
+    let (total, what) = match gpu_memory() {
+        Some((_, total)) => (total, "GTT and VRAM"),
+        None => match GpuBackend::memory_budget() {
+            Some(total) => (total, "Metal's recommended working set"),
+            None => return,
+        },
+    };
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let made = GpuBackend::live_bytes();
     let need = made + PASS_MARGIN + before;
     if need > total {
         eprintln!(
             "[warning: this needs more GPU memory than there is: {:.1} GiB of buffers (weights, KV cache, state) \
-             + {:.1} for passes + {:.1} held by other processes, of {:.1} GiB (GTT and VRAM). \
+             + {:.1} for passes + {:.1} held by other processes, of {:.1} GiB ({}). \
              A smaller --kv-tokens (now {}) or fewer --slots / --snapshots (now {} / {}) need less]",
             gib(made),
             gib(PASS_MARGIN),
             gib(before),
             gib(total),
+            what,
             a.kv(),
             a.slots,
             a.snapshots
