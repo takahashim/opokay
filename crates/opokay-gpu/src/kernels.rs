@@ -154,7 +154,10 @@ pub(crate) enum KernelId {
     QwConvState,
     QwL2Norm,
     QwGates,
-    QwRecurrence,
+    QwRecurrence {
+        /// State columns per workgroup (`qwen::shaders::recurrence_cols`).
+        cols: usize,
+    },
     QwGatedNorm,
     /// qwen35: q/k norm, RoPE and the KV write; the gated attention for `g` query heads per
     /// KV head and head size `hd`.
@@ -256,7 +259,13 @@ impl KernelId {
             QwConvState => "qw_conv_state".into(),
             QwL2Norm => "qw_l2norm".into(),
             QwGates => "qw_gates".into(),
-            QwRecurrence => "qw_recurrence".into(),
+            QwRecurrence { cols } => {
+                if cols == 128 {
+                    "qw_recurrence".into()
+                } else {
+                    format!("qw_recurrence_c{cols}")
+                }
+            }
             QwGatedNorm => "qw_gated_norm".into(),
             QwQkPrep { f16 } => format!("qw_qk_prep{}", kv(f16)),
             QwAttention { g, hd, f16 } => format!("qw_attention_g{g}_d{hd}{}", kv(f16)),
@@ -309,7 +318,7 @@ impl KernelId {
             QwConvState => &[false, true, true],
             QwL2Norm => &[false, true],
             QwGates | QwGatedNorm => &[false, true, true, true],
-            QwRecurrence => &[false, false, true, true, true, true, false],
+            QwRecurrence { .. } => &[false, false, true, true, true, true, false],
             QwQkPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
             QwAttention { .. } => &[false, true, true, true, true, true, true, false, false],
             QwAttnCombine => &[false, true, true, true],
@@ -415,7 +424,7 @@ impl KernelId {
             QwConvState => crate::qwen::shaders::CONV_STATE.into(),
             QwL2Norm => crate::qwen::shaders::L2NORM.into(),
             QwGates => crate::qwen::shaders::GATES.into(),
-            QwRecurrence => crate::qwen::shaders::recurrence(),
+            QwRecurrence { cols } => crate::qwen::shaders::recurrence(cols),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
             QwAttention { g, hd, f16 } => crate::qwen::shaders::attention(g, hd, f16),
@@ -518,7 +527,15 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
     }
     out.extend([Swiglu, Add]);
-    out.extend([QwConv, QwConvState, QwL2Norm, QwGates, QwRecurrence, QwGatedNorm, QwAttnCombine]);
+    out.extend([
+        QwConv,
+        QwConvState,
+        QwL2Norm,
+        QwGates,
+        QwRecurrence { cols: crate::qwen::shaders::recurrence_cols(caps) },
+        QwGatedNorm,
+        QwAttnCombine,
+    ]);
     // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
     for f16 in [false, true] {
         out.push(QwQkPrep { f16 });
@@ -919,7 +936,10 @@ mod tests {
             crate::qwen::shaders::attention(6, 256, false),
             crate::qwen::shaders::attention(6, 256, true),
             crate::qwen::shaders::qk_prep(true),
-            crate::qwen::shaders::recurrence(),
+            crate::qwen::shaders::recurrence(128),
+            crate::qwen::shaders::recurrence(64),
+            crate::qwen::shaders::recurrence(32),
+            crate::qwen::shaders::recurrence(16),
             crate::qwen::shaders::attn_coop(256),
             crate::qwen::shaders::attn_coop(512),
             crate::qwen::shaders::V_TAIL.to_string(),

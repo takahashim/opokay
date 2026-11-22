@@ -43,7 +43,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 - エンジンはプリフィルの一片を生成中の系列のパスに入れる (HISTORY 8.63、27B で重なる間が約 3% 速い)。
   MoE では効かないので既定 (`--mix auto`) では入れない (HISTORY 8.64)。
 - Mac (Apple M2、16 GB) でも動く (HISTORY 8.77): macOS では wgpu の Metal が既定、`OPOKAY_DEVICE=metal` で wgpu を通さない
-  Metal。0.8B でカーネルテスト、`qwen_vs_cpu`、chat と serve を確かめた (デコード 70 tok/s)。9B は未確認、載るのは 9B まで。
+  Metal。0.8B でカーネルテスト、`qwen_vs_cpu`、chat と serve を確かめた。DeltaNet の更新を Apple では 32 列ずつに分けて
+  デコード 7%、プリフィル 10〜17% 速い (HISTORY 8.78)。9B は未確認、載るのは 9B まで。
 - 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
@@ -129,6 +130,8 @@ golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):
   新しいカーネルの比較が逆に出たらまずこれを疑う (HISTORY 8.43)。
 - Mac の GPU のカーネルテストは長い (初回、wgpu の Metal で時間を測る 2 本を含め 28 分。ほとんどが Metal のシェーダの
   コンパイル)。16 GB の Mac では `qwen_vs_cpu` は 0.8B で (CPU と GPU の 2 つを持つので大きいモデルはスワップする)。
+- この Mac の速さは時間帯で 2 割ほど揺れる (同じバイナリの chat で 60〜87 tok/s)。比べるときはバイナリを 2 つ作って交互に、
+  4〜5 回ずつ測る (HISTORY 8.78)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方
