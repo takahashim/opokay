@@ -771,8 +771,10 @@ const GR4: u32 = {GR4}u;
 @group(0) @binding(9) var<storage, read> runs: array<vec4<u32>>;
 var<workgroup> qs: array<vec4<f32>, {GRHD4}>;
 var<workgroup> part: array<f32, {GRKC}>;
-// (the weights of a chunk's keys, [key][row, head] padded to GR4, read 4 at a time)
-var<workgroup> pw: array<vec4<f32>, {PW4}>;
+// (the weights of a chunk's keys, [key][row, head] padded to GR4, read 4 at a time. Scalars,
+// not vec4s: lanes write the components of one vec4, and Apple's compiler writes a component as
+// a read-modify-write of the whole vector, so the lanes lose each other's)
+var<workgroup> pw: array<f32, {PW}>;
 var<workgroup> corr: array<f32, {GR}>;
 var<workgroup> mst: array<f32, {GR}>;
 var<workgroup> lst: array<f32, {GR}>;
@@ -874,7 +876,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             sum += subgroupShuffleXor(sum, 1u);
             if (e < KC * GR) {
                 let pi = k * GR4 + j;
-                pw[pi / 4u][pi % 4u] = ev;
+                pw[pi] = ev;
                 if (k == 0u) {
                     let cr = exp(m0 - mn);
                     corr[j] = cr;
@@ -900,7 +902,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         }
         workgroupBarrier();
     }
-    // (the odd keys' sums to the even keys' lanes, through `qs`)
+    // (the odd keys' sums to the even keys' lanes, through `qs`. A lane writes a whole vec4,
+    // its neighbour's pair in the upper half: two lanes writing the halves of one vec4 lose each
+    // other's on Apple's compiler, as with `pw`)
+    HALF_NB
     if (half == 1u && dl < HD) {
         HALF_STORE
     }
@@ -984,10 +989,18 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
         Some(match name {
             "ACC_DECL" => e2(&|j| format!("var acc{j} = vec2<f32>(0.0);"), "\n    "),
             "ACC_SCALE" => e2(&|j| format!("acc{j} = acc{j} * corr[{j}u];"), "\n            "),
+            "HALF_NB" => e2(
+                &|j| {
+                    format!(
+                        "let nb{j} = vec2<f32>(subgroupShuffleXor(acc{j}.x, 1u), subgroupShuffleXor(acc{j}.y, 1u));"
+                    )
+                },
+                "\n    ",
+            ),
             "HALF_STORE" => e2(
                 &|j| {
                     format!(
-                        "qs[({j}u * HD + dl) / 4u][dl % 4u] = acc{j}.x; qs[({j}u * HD + dl) / 4u][dl % 4u + 1u] = acc{j}.y;"
+                        "if ((li & 1u) == 0u) {{ qs[({j}u * HD + dl) / 4u] = vec4<f32>(acc{j}.x, acc{j}.y, nb{j}.x, nb{j}.y); }}"
                     )
                 },
                 "\n        ",
@@ -1055,7 +1068,13 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
         };
         let mut add = vec![];
         for q4 in 0..gr4 / 4 {
-            add.push(format!("let w{q4} = pw[k * (GR4 / 4u) + {q4}u];"));
+            add.push(format!(
+                "let w{q4} = vec4<f32>(pw[k * GR4 + {a}u], pw[k * GR4 + {b}u], pw[k * GR4 + {c}u], pw[k * GR4 + {d}u]);",
+                a = q4 * 4,
+                b = q4 * 4 + 1,
+                c = q4 * 4 + 2,
+                d = q4 * 4 + 3
+            ));
             // (vv: the key's 2 values, a vec2)
             for c in 0..4 {
                 let j = q4 * 4 + c;
@@ -1078,7 +1097,7 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
     let kdecl = if sg && f16 { "array<vec2<u32>>" } else { decl };
     let vread2 = if f16 { "unpack2x16float(vc[vi / 2u])" } else { "vec2<f32>(vc[vi], vc[vi + 1u])" };
     let mut src = src.to_string();
-    for name in ["ACC_DECL", "ACC_SCALE", "HALF_STORE", "HALF_ADD", "PARTIAL", "OUT"] {
+    for name in ["ACC_DECL", "ACC_SCALE", "HALF_NB", "HALF_STORE", "HALF_ADD", "PARTIAL", "OUT"] {
         if let Some(v) = sgv(name) {
             src = src.replace(name, &v);
         }
@@ -1089,7 +1108,7 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
         .replace("VREAD", vread)
         .replace("{GRHD4}", &(gr * hd / 4).to_string())
         .replace("{GRHD}", &(gr * hd).to_string())
-        .replace("{PW4}", &(32 * gr4 / 4).to_string())
+        .replace("{PW}", &(32 * gr4).to_string())
         .replace("{GR4}", &gr4.to_string())
         .replace("{GR256}", &(gr * 256).to_string())
         .replace("{GRKC}", &(gr * 32).to_string())
