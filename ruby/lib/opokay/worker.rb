@@ -100,7 +100,13 @@ module Opokay
       @info = @events.pop
       unless @info["event"] == "ready" && @info["protocol"] == PROTOCOL
         close
-        raise Error, "the worker did not start (#{bin}; one that is older than this gem has another protocol): #{@info}"
+        # A worker that started and answers another protocol is another version of opokay; one
+        # that ended before it was ready says why on stderr (`log`).
+        if @info["event"] == "ready"
+          raise Error, "#{bin} speaks protocol #{@info["protocol"].inspect}, this gem #{PROTOCOL} " \
+                       "(another version of opokay)"
+        end
+        raise Error, "the worker did not start (#{bin}): #{@info}"
       end
     end
 

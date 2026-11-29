@@ -51,4 +51,30 @@ class TestBin < Minitest::Test
     out = IO.popen([RbConfig.ruby, "-I", lib, "-e", script], &:read)
     assert_equal %(["constant", nil]\n["constant", "constant"]\n), out
   end
+
+  # A stand-in for the binary: `body` after a shebang, whatever arguments it is given.
+  def fake(dir, body)
+    path = File.join(dir, "opokay")
+    File.write(path, "#!/bin/sh\n#{body}\n")
+    File.chmod(0o755, path)
+    path
+  end
+
+  def test_another_protocol_is_named_as_another_version
+    Dir.mktmpdir do |d|
+      bin = fake(d, %(echo '{"event":"ready","protocol":1,"model":"m","format":"qwen"}'; cat > /dev/null))
+      e = assert_raises(Opokay::Error) { Opokay::Worker.new("model", log: nil, bin:) }
+      assert_equal "#{bin} speaks protocol 1, this gem #{Opokay::Worker::PROTOCOL} (another version of opokay)",
+                   e.message
+    end
+  end
+
+  def test_a_worker_that_ends_before_it_is_ready_is_not_blamed_on_the_protocol
+    Dir.mktmpdir do |d|
+      bin = fake(d, "exit 1")
+      e = assert_raises(Opokay::Error) { Opokay::Worker.new("model", log: nil, bin:) }
+      assert_match(/\Athe worker did not start \(#{Regexp.escape(bin)}\): /, e.message)
+      refute_match(/protocol/, e.message)
+    end
+  end
 end

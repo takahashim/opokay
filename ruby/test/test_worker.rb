@@ -11,9 +11,12 @@ class TestWorker < Minitest::Test
 
   def setup
     skip "no Qwen3.5-0.8B in the HF cache" unless MODEL
-    # (not any `opokay` on PATH: an installed one may be older than this checkout)
+    # (not any `opokay` on PATH: an installed one may be older than this checkout). Asked of
+    # the binary picked rather than of the environment, so an empty OPOKAY_BIN, which
+    # Worker.bin ignores, does not let one through.
     bin = Opokay::Worker.bin
-    skip "no release build (cargo build --release -p opokay) or OPOKAY_BIN" unless ENV["OPOKAY_BIN"] || bin == Opokay::Worker::BUILT && File.executable?(bin)
+    picked = bin == Opokay::Worker::BUILT || bin == ENV["OPOKAY_BIN"]
+    skip "no release build (cargo build --release -p opokay) or OPOKAY_BIN" unless picked && File.executable?(bin)
     @w = Opokay::Worker.new(MODEL, "--cpu", log: nil)
   end
 

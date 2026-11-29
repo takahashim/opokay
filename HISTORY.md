@@ -2333,7 +2333,12 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
   これまでは前の 2 つだけで、gem として入れるとリポジトリが無いので見つからなかった。チェックアウトではリリースビルドを
   PATH より先にする (Ruby の側と同じ版の本体)。どれも無ければリリースビルドのパスを返し、エラーはそれと 3 つの手段を言う。
 - gemspec の `summary` を worker と文書のコマンドの両方に。
-- 確認: `ruby/test/test_bin.rb` (モデル不要、4 本): `OPOKAY_BIN`、リリースビルドと PATH の順、PATH だけのとき、
-  `require "opokay"` が `Summarize` を読まないこと (別のプロセスで)。`test_worker.rb` は Mac (M2) で通る。
+- 起動の失敗: `ready` が来て protocol が違うときだけ「別の版の opokay」と言い、`ready` の前に終わったとき (モデルの
+  パスが無いなど) は使った本体の名前と最後の知らせだけを言う (理由は worker の stderr、`log` に出る)。
+- `test_worker.rb` は、選ばれた本体がリリースビルドか `OPOKAY_BIN` のときだけ動く (PATH の古い `opokay` で落ちないように)。
+  環境変数ではなく選ばれた本体で見るので、`Worker.bin` が無視する空の `OPOKAY_BIN` でも PATH のものは通さない。
+- 確認: `ruby/test/test_bin.rb` (モデル不要、6 本): `OPOKAY_BIN`、リリースビルドと PATH の順、PATH だけのとき、
+  `require "opokay"` が `Summarize` を読まないこと (別のプロセスで)、起動の失敗の 2 通り (偽の本体で)。
+  `test_worker.rb` は Mac (M2) で通る。
   `exe/opokay-summarize`、`opokay-review` の `--help` が出る。
 - 本体を gem に入れること (torobi と同じ platform gem) はまだしない。
