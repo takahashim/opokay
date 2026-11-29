@@ -289,10 +289,43 @@ impl Model<Cpu> {
 impl<B: QwenOps> Model<B> {
     /// A model from an HF checkpoint directory (`config.json` and safetensors) or a GGUF file.
     pub fn load(path: &Path, backend: B, opts: Options) -> Result<Self> {
+        Self::load_with(path, backend, opts, None)
+    }
+
+    /// [`Model::load`] with a LoRA adapter (PEFT's directory) applied to the weights as they are
+    /// read: `W + (alpha / r) B A`, with no merged model written. Only a Hugging Face checkpoint
+    /// takes one: the weights of a GGUF file are quantized, and an adapter is not folded into those.
+    pub fn load_with(path: &Path, backend: B, opts: Options, lora: Option<&Path>) -> Result<Self> {
+        if lora.is_some() {
+            ensure!(
+                path.is_dir(),
+                "an adapter applies to a Hugging Face checkpoint directory, not to {}",
+                path.display()
+            );
+        }
         if path.is_dir() {
             let cfg = Config::from_hf_dir(path)?;
             let w = Weights::open(path)?;
-            let map = w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
+            let mut map: HashMap<String, TensorRef> =
+                w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
+            if let Some(dir) = lora {
+                ensure!(
+                    cfg.qwen2,
+                    "an adapter is applied to Qwen2 and Qwen2.5 models: the weights' names are the ones PEFT writes for them"
+                );
+                let applied = opokay_core::lora::apply(&mut map, dir)?;
+                eprintln!(
+                    "[adapter {}: rank {}, {} weights{}]",
+                    dir.display(),
+                    applied.rank,
+                    applied.weights,
+                    if applied.token_rows > 0 {
+                        format!(", {} trained rows", applied.token_rows)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
             let plain_norm = cfg.qwen2;
             Self::build(cfg, Source { map, gguf: false, plain_norm }, backend, opts)
         } else {

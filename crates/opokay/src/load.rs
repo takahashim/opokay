@@ -124,7 +124,7 @@ pub fn with_model<F: OnModel>(a: &LoadArgs, f: F) -> Result<F::Out> {
     let opts = Options { kv_tokens: a.kv(), slots: a.slots, snapshots: a.snapshots };
     let t = Instant::now();
     if a.cpu {
-        let model = Model::load(&a.model, Cpu::new(), opts)?;
+        let model = Model::load_with(&a.model, Cpu::new(), opts, a.lora.as_deref())?;
         f.run(engine(a, model, t)?)
     } else {
         // (what other processes hold on the GPU before this one allocates)
@@ -132,7 +132,7 @@ pub fn with_model<F: OnModel>(a: &LoadArgs, f: F) -> Result<F::Out> {
         let mut backend = QwenGpu::new(GpuBackend::new()?, Quant::Auto);
         backend.output_quant = a.output_quant;
         backend.kv_f16 = !a.kv_f32;
-        let model = Model::load(&a.model, backend, opts)?;
+        let model = Model::load_with(&a.model, backend, opts, a.lora.as_deref())?;
         model.backend.gpu.precompile();
         let e = engine(a, model, t)?;
         warn_on_gpu_memory(a, before);

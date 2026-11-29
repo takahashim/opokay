@@ -108,6 +108,11 @@ pub struct LoadArgs {
     /// Conversation states kept for reuse by the next turn.
     #[arg(long, default_value_t = 4)]
     pub snapshots: usize,
+    /// A LoRA adapter (PEFT's directory: `adapter_config.json` and `adapter_model.safetensors`),
+    /// applied to the weights as they are read, with no merged model written. For a Qwen2 /
+    /// Qwen2.5 checkpoint directory.
+    #[arg(long)]
+    pub lora: Option<std::path::PathBuf>,
     /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors) for
     /// speculative decoding.
     #[arg(long)]
