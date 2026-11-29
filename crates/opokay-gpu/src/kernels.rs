@@ -432,7 +432,9 @@ impl KernelId {
             QwRecurrence { cols } => crate::qwen::shaders::recurrence(cols),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
-            QwAttention { g, hd, f16, r, sg } => crate::qwen::shaders::attention(g, hd, f16, r, sg),
+            QwAttention { g, hd, f16, r, sg } => {
+                crate::qwen::shaders::attention_with(g, hd, f16, r, sg, crate::qwen::shaders::scalar_pw(caps))
+            }
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
             QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
@@ -890,6 +892,19 @@ mod tests {
         }
     }
 
+    /// The decode attention holds the softmax weights as scalars on Apple GPUs only (two lanes
+    /// writing components of one vec4 lose each other's there), and as vec4s elsewhere.
+    #[test]
+    fn attention_weights_are_scalars_on_apple_only() {
+        let apple = DeviceCaps { vendor: Vendor::Apple, api: Api::Metal, ..vulkan() };
+        let id = KernelId::QwAttention { g: 7, hd: 64, f16: true, r: 4, sg: true };
+        let tuning = Tuning::for_device(&vulkan());
+        let (on_apple, elsewhere) = (id.source(&apple, &tuning), id.source(&vulkan(), &tuning));
+        assert!(on_apple.contains("var<workgroup> pw: array<f32,"), "{on_apple}");
+        assert!(elsewhere.contains("var<workgroup> pw: array<vec4<f32>,"), "{elsewhere}");
+        assert!(!on_apple.contains("pw[pi / 4u]") && elsewhere.contains("pw[pi / 4u][pi % 4u] = ev;"));
+    }
+
     /// Passes longer than [`AHEAD_ROWS`] take no kernel the ahead set lacks.
     #[test]
     fn the_ahead_set_covers_longer_passes() {
@@ -948,6 +963,8 @@ mod tests {
             crate::qwen::shaders::attention(6, 256, true, 4, false),
             crate::qwen::shaders::attention(6, 256, true, 1, true),
             crate::qwen::shaders::attention(6, 256, true, 4, true),
+            crate::qwen::shaders::attention_with(6, 256, true, 4, true, false),
+            crate::qwen::shaders::attention_with(7, 64, true, 4, true, false),
             crate::qwen::shaders::attention(4, 256, false, 4, true),
             // (Qwen2.5's 64 and 128: head sizes under 256)
             crate::qwen::shaders::attention(7, 64, false, 4, false),

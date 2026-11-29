@@ -2364,7 +2364,31 @@ Linux (Radeon 780M、Vulkan) では通るので、Apple だけで起きる。
 - **未確認**: Linux (Radeon 780M) で、`qwen_vs_cpu` が変わらず通ること、`attn_bench` で速さが落ちていないこと (`pw` の読みが vec4 1 回から
   スカラー 4 回になった)。`opokay chat` と worker での実際の生成を Mac で。
 
-### 8.85 `opokay convert`: Qwen2 / Qwen2.5 の HF のディレクトリを GGUF に (Python 無し、2026-11-29)
+### 8.85 subgroup 版の attention の `pw` は Apple だけスカラーに (2026-11-29)
+
+8.84 で `pw` (キーごとの softmax の重み) を `array<f32>` にして Radeon 780M で `attn_bench` が最大 4% 遅くなった。
+原因を切り分けた (27B の形、f16 の KV、各 5 回の中央値、8.84 の前と同じ形のカーネルを基準に 14 通りの平均):
+
+| `pw` | HALF (奇数キーの和の受け渡し) | 平均の差 |
+|---|---|---|
+| スカラー (8.84) | shuffle (8.84) | +1.7% (最大 +4.0%) |
+| vec4 | shuffle (8.84) | +0.2% |
+| スカラー | 8.84 の前 | +1.7% |
+
+遅くなったのは `pw` の読みだけで、V を足し込むループが 16 バイトの読み 1 回の代わりにスカラーの読み 4 回になる。HALF の
+shuffle は影響がない。
+
+- 直し: `attention_with(.., scalar_pw)`。`scalar_pw` は `Vendor::Apple` だけ true (`qwen_shaders::scalar_pw`、`KernelId::source` が
+  デバイスの `caps` で決める)。ほかは 8.84 の前と同じ vec4 の `pw` に戻した (書くのは `pw[pi / 4u][pi % 4u]`、読みは 1 回)。
+  HALF の shuffle は両方に残した。`qwen_shaders::attention` は従来どおりスカラー版。
+- 試して採らなかった: スカラーで書いてから 1 レーンが vec4 にコピーする案 (barrier が 1 つ増えて、r=4 の行で +6〜12%)。
+  1 レーンが 4 つの (行, ヘッド) の重みを持って vec4 を丸ごと書く組み替えは、手間に対して得が小さいので見送った。
+- 確認 (Radeon 780M、Vulkan): `attn_bench` の 14 通りの平均が 8.84 の前との差 -0.1% (最大 +0.2%)。`attn_check` はスカラー版と vec4 版の
+  どちらも最大誤差 7.7e-8、NaN なし。`qwen_vs_cpu` は 0.8B で 13 本、Qwen2.5-0.5B で 4 本、`tests/kernels.rs` 13 本、単体テスト
+  (shader の検証、Apple だけスカラーになること) が通る。
+- 未確認: Mac では 8.84 と同じカーネルが選ばれるはずだが (`attention_weights_are_scalars_on_apple_only`)、Mac での `qwen_vs_cpu` はまだ。
+
+### 8.86 `opokay convert`: Qwen2 / Qwen2.5 の HF のディレクトリを GGUF に (Python 無し、2026-11-29)
 
 rpeft (Ruby の LoRA fine-tuning) の `export_gguf` を Python なしで動かすため。rpeft は llama.cpp の `convert_hf_to_gguf.py` を呼んでいる。
 学習した adapter を merge したモデル (torobi の `export_model!(merge:)`、HF の配置) を、llama.cpp / Ollama / opokay が読める 1 つの
@@ -2402,7 +2426,7 @@ GGUF にする。`opokay convert HF_DIR -o OUT.gguf [--outtype f32|f16|bf16|q8_0
 - まだしていないこと: Qwen2.5 の他の大きさ (1.5B 以上の head_dim 128、7B の untied な `output.weight`、分割された safetensors)、Instruct (chat template の
   既定の system)、merge 済みの fine-tune を通した一巡 (torobi の `export_model!(merge:)` → `opokay convert` → llama.cpp)。
 
-### 8.86 `--lora`: LoRA の adapter を、merge せずに読み込み時に重みに足す (2026-11-29)
+### 8.87 `--lora`: LoRA の adapter を、merge せずに読み込み時に重みに足す (2026-11-29)
 
 rpeft の `Adapter#generate` (merge せずに adapter を載せて生成する) のため。これまでは、adapter を base に merge した 1 GB 超のモデルを一度書いてから読んでいた。
 `opokay chat|serve|worker MODEL_DIR --lora ADAPTER_DIR` で、MODEL_DIR は Qwen2 / Qwen2.5 の HF のディレクトリ、ADAPTER_DIR は PEFT の形
