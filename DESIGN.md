@@ -70,7 +70,7 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
   スカラー、埋め込みに `sqrt(2816)`、logits に `30 tanh(x/30)`、出力行列は埋め込み (Q6_K) と共有。トークナイザは
   SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`opokay-model` の `Model` が層を持つ
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
-- **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.78。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
+- **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
   64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm
   なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。
   HF のディレクトリからだけ読む (sliding window は断る)。
@@ -337,7 +337,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   書き、重い処理だけを任せるための子プロセス。標準入力に 1 行 1 要求の JSON、標準出力に 1 行 1 応答の JSON (メモは stderr)、
   要求の `id` を応答が返す。最初はトークナイザだけを読み、`extract` (文書の書名と章・ページ、書名がなければ尋ねるプロンプト)、
   `count` (トークン数)、`tokenize` (トークン列。`count` と同じ encode)、`split` (summarize の部分の分け方)、`render` (チャット
-  テンプレート。`generation_prompt: false` で assistant の始まりを付けない) に答える (HISTORY 8.79。`protocol` は 2)。`load` (KV の大きさ、
+  テンプレート。`generation_prompt: false` で assistant の始まりを付けない) に答える (HISTORY 8.81。`protocol` は 2)。`load` (KV の大きさ、
   スロット、スナップショット) でモデルを 1 度だけ読み、`generate` (`messages` か描画済みの `prompt`、`max_new`、`think`、
   `effort`、`temp`、`top_p`、`top_k`、`seed`、`keep: "system"` か トークン数、`stream`) は `delta` (生成中の文字) と `done`
   (本文、thinking、止まった理由、プロンプト・使い回し・出力のトークン数、最初のトークンまでと全体の秒数) を返す。生成中の要求は

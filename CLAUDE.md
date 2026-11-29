@@ -38,7 +38,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   任意のプロンプトで読ませる `opokay review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
   デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 582 / 519 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.47。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
-- Qwen2.5 (`qwen2`、HF のディレクトリ、確かめたのは Qwen2.5-0.5B) も読める (HISTORY 8.78): CPU が HF と一致、GPU が CPU と一致。
+- Qwen2.5 (`qwen2`、HF のディレクトリ、確かめたのは Qwen2.5-0.5B) も読める (HISTORY 8.80): CPU が HF と一致、GPU が CPU と一致。
   torobi が merge した HF の配置を読むため (issue #2)。Mac (Metal) の `qwen_vs_cpu` は未確認。
 - 手元の書籍 6 ファイルでの試行 (HISTORY 8.55): 1 冊あたり summarize は 35B / Gemma で約 2.5 分、review は Gemma 5.5 分、35B 11 分、27B (`--mtp`) 24 分。27B の review は `--mtp --parallel 2 --kv-tokens 49152` で 2 冊 29 分 (HISTORY 8.56)。
 - review の `--part-tokens` は既定 `auto` (64,000 トークンまで 1 回で読む、HISTORY 8.67)。summarize と review は `--kv-tokens` を渡さなければ文書から KV の大きさを決める。

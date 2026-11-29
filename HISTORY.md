@@ -2238,7 +2238,7 @@ XeFlash (Intel Arc B60 の Qwen3.8-27B のエンジン) の長い文脈の atten
   の後) は変更前と同じ 1.5〜1.8e-6。
 - 最初の比較では `opokay` を作り直し忘れ (examples とテストだけ作っていた)、変更前どうしを比べていた。
 
-### 8.78 Qwen2.5 (architecture `qwen2`) を読む (2026-11-29、issue #2)
+### 8.80 Qwen2.5 (architecture `qwen2`) を読む (2026-11-29、issue #2)
 
 Ruby の LoRA fine-tuning を Python なしで動かすため、torobi (MLX) が merge して書く HF の配置 (`model.safetensors`、
 `config.json`、`tokenizer.json`) の Qwen2.5-Coder-0.5B を opokay で生成できるようにした。確かめたのは Qwen/Qwen2.5-0.5B (base)。
@@ -2291,7 +2291,7 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
 - Qwen2.5-0.5B 以外 (1.5B 以上は head_dim 128、hidden が 256 の倍数) は動かしていない。subgroup の f16 のカーネルは head_dim が
   32 の倍数を前提にする (64 と 128 は通る)。
 
-### 8.79 worker の tokenize と render の generation_prompt (2026-11-29、issue #3)
+### 8.81 worker の tokenize と render の generation_prompt (2026-11-29、issue #3)
 
 学習データのトークン化とテンプレートの描画を opokay の worker に任せるため (学習側は torobi でトークナイザを持たない)。
 
@@ -2303,12 +2303,12 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
 - 確認: Qwen2.5 の `tokenizer.json` で HF の `tokenizer(text, add_special_tokens=False)` と同じ ids と decode (36 のテキスト: 日本語、
   コード、空白と改行の続き、文中の `<|im_start|>` / `<|im_end|>` など、`tests/golden/qwen2_tokenizer.jsonl`、`gen_tokenizer_qwen35.py` で
   作った。`tests/qwen2.rs::encodes_like_hf`)。worker に直接渡した 3 つのテキストも HF と同じ ids。`generation_prompt: false` の描画は
-  `apply_chat_template(add_generation_prompt=False)` と一致 (8.78 の `qwen2_chat.jsonl` の 3 つの会話、worker の単体テスト
+  `apply_chat_template(add_generation_prompt=False)` と一致 (8.80 の `qwen2_chat.jsonl` の 3 つの会話、worker の単体テスト
   `render_without_the_generation_prompt`)。Ruby の `Worker#tokenize` と `render(generation_prompt:)` を足し、`test_worker.rb` で確かめた。
 
-### 8.80 レビューの修正: Qwen2 の既定の system をテンプレートから読む ほか (2026-11-29)
+### 8.82 レビューの修正: Qwen2 の既定の system をテンプレートから読む ほか (2026-11-29)
 
-8.78 と 8.79 のレビューで見つかったものを直した。
+8.80 と 8.81 のレビューで見つかったものを直した。
 
 - Qwen2 の既定の system プロンプトは、チェックポイントの chat template (`tokenizer_config.json` の `chat_template`、または
   `chat_template.jinja`) から読む (`Config::from_hf_dir`、`chat::qwen2_default_system`、`Format::Qwen2 { system }`)。
