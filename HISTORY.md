@@ -2285,9 +2285,7 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
 - `opokay chat` (greedy、`<|im_start|>` の後に base モデル): CPU は HF の greedy と同じ (`Assistant` の繰り返し)、GPU は別の語から
   始まる。HF の上位 2 つの logits が 13.828 (`Assistant`) と 13.819 (`You`) と僅差で、量子化で入れ替わっただけ。GPU は
   チャットで約 100 tok/s、CPU は約 48 tok/s (どちらも 40 トークンの 1 回きり)。`opokay serve` は返答を content に返す。
-- 未確認: Mac (Metal) の `qwen_vs_cpu` (wgpu の Metal と `OPOKAY_DEVICE=metal`)。この機械は Linux だけで、Apple の行列積
-  (`msl::gemv2`、`msl::gemm`) と `Add` / prep / attention の WGSL の Metal への変換は通していない (naga の検証と wasm の
-  `cargo check` は通る)。Mac で上の `qwen_vs_cpu` を 2 通り (wgpu の Metal と `OPOKAY_DEVICE=metal`) 動かす必要がある。
+- Mac (Metal) の `qwen_vs_cpu`: 8.84 (subgroup 版 attention が Apple で壊れていたのを直した後、両方の経路で通る)。
 - Qwen2.5-0.5B 以外 (1.5B 以上は head_dim 128、hidden が 256 の倍数) は動かしていない。subgroup の f16 のカーネルは head_dim が
   32 の倍数を前提にする (64 と 128 は通る)。
 
@@ -2342,3 +2340,26 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
   `test_worker.rb` は Mac (M2) で通る。
   `exe/opokay-summarize`、`opokay-review` の `--help` が出る。
 - 本体を gem に入れること (torobi と同じ platform gem) はまだしない。
+
+### 8.84 Mac (Metal) で subgroup 版の attention が壊れていたのを直した (2026-11-29)
+
+HISTORY 8.80 の「未確認: Mac の `qwen_vs_cpu`」を Mac (Apple M2、Metal) で流したところ、Qwen2.5 だけでなく Qwen3.5-0.8B も、
+最初の full attention の層から先の隠れ状態が NaN になった (wgpu の Metal も `OPOKAY_DEVICE=metal` も)。8.77 では通っていたので、
+attention の書き換え (8.79、コミット `cd2a818`) の前後で切ると、そこからだった。Metal の `subgroups` を切ると 1e-6 で通る。
+Linux (Radeon 780M、Vulkan) では通るので、Apple だけで起きる。
+
+- **原因**: `ATTENTION_SG` の 2 か所で、1 つの vec4 の別々の成分を別々の lane が同時に書いていた。`pw[pi / 4u][pi % 4u] = ev;` (softmax の
+  重み) と `HALF_STORE` (奇数番目のキーの和を偶数番目の lane に渡す `qs[..][dl % 4u]`)。Apple のコンパイラは成分への書き込みを vec4 全体の
+  読み出しと書き戻しにするらしく、同時に書くと互いの成分を消す (AMD では成分ごとのストア)。
+- **見つけ方**: `examples/attn_check.rs` (新、CPU の参照との比較。Qwen3.5-0.8B と Qwen2.5-0.5B の形、1 行と 4 行、5〜200 キー、f32 の KV) で
+  SG 版だけが 5 キーでも 1e36。カーネルの終わりに `part` / `mst` / `lst` / `pw` を `po` に書かせて CPU と並べると、キーの内積と
+  `mst` / `lst` は合い、`pw` だけが 4 成分のうち head 3 だけ正しかった。`pw` を直すと NaN が消え、誤差が 0.07〜1.5 残り、`HALF_STORE`
+  を直すと 2〜6e-8 (plain 版と同じ) になった。
+- **直し**: `pw` は `array<f32>` (書くときは 1 float、読むときは 4 つから vec4 を作る)。`HALF_STORE` は隣の lane (`li ^ 1`) の値を
+  `subgroupShuffleXor` で受け取り、偶数の lane が vec4 を丸ごと書く。ほかのカーネルに同じ形 (workgroup の vec 配列の成分への書き込み) は無い。
+- **確認** (Mac、M2): `qwen_vs_cpu` が Qwen3.5-0.8B で 13 本すべて (wgpu の Metal と `OPOKAY_DEVICE=metal`)。Qwen2.5-0.5B は
+  `gpu_matches_cpu` (logits 4.8e-6、argmax 40/40)、`long_context_decode_matches_cpu`、`chunked_prefill`、`two_sequences`、`rows_of_a_pass`、
+  `resumed_from_a_snapshot`、`rollback`、`qwen2_default_gpu_matches_hf` (上位 10 の logits の誤差 0.078 と 0.263、Linux の記録と同じ程度) が
+  両方の経路で通る。
+- **未確認**: Linux (Radeon 780M) で、`qwen_vs_cpu` が変わらず通ること、`attn_bench` で速さが落ちていないこと (`pw` の読みが vec4 1 回から
+  スカラー 4 回になった)。`opokay chat` と worker での実際の生成を Mac で。

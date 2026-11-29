@@ -101,6 +101,30 @@ impl GpuBackend {
         g.rec.dev.read(refs[0], 0, data[0].len() as u64)
     }
 
+    /// Test hook: as [`Self::debug_run_wgsl`], with the immediates `imm`; returns every buffer
+    /// afterwards, in the order given.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn debug_run_wgsl_imm(
+        &mut self,
+        src: &str,
+        read_only: &[bool],
+        data: &[Vec<u8>],
+        imm: &[u32],
+        groups: (u32, u32),
+    ) -> Vec<Vec<u8>> {
+        let mut g = self.g();
+        let settings = g.kernels.settings();
+        let mut k = g.rec.dev.compiler(settings).compile("debug", src, read_only);
+        k.id = debug_kernel_id();
+        let bufs: Vec<crate::Buf> = data.iter().map(|d| g.rec.dev.upload("debug", d)).collect();
+        let refs: Vec<&crate::Buf> = bufs.iter().collect();
+        let mut im = [0u32; 8];
+        im[..imm.len()].copy_from_slice(imm);
+        g.rec.dev.dispatch(&k, &refs, &im, groups, None);
+        refs.iter().zip(data).map(|(b, d)| g.rec.dev.read(b, 0, d.len() as u64)).collect()
+    }
+
     /// For tests: the attention of passes with more than 16 rows uses the tiled kernel,
     /// splitting keys until about `target_wgs` workgroups run (default 384), or the
     /// per-row kernel when `target_wgs` is 0.
