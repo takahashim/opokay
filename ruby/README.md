@@ -11,7 +11,7 @@ scripts/docs.sh run DIR review MODEL --ruby   # docs.sh から Ruby 版で (bwra
 ruby -Iruby/lib ruby/test/test_worker.rb               # worker の要求のテスト (0.8B、CPU、約 2 秒)
 ```
 
-- `lib/opokay/worker.rb`: `Opokay::Worker` (子プロセスと要求)。`extract`、`count`、`split`、`render`、`load`、
+- `lib/opokay/worker.rb`: `Opokay::Worker` (子プロセスと要求)。`extract`、`count`、`tokenize` (トークン列)、`split`、`render` (`generation_prompt: false` で assistant の始まりを付けない)、`load`、
   `submit` / `generate` (ブロックで生成中の文字)、`Reply#cancel`。要求はどのスレッドからでも出せ、生成中のものは
   エンジンがスロットの数まで並べる。
 - `lib/opokay/gen.rb`: 1 文書の問い合わせ (システムプロンプトの状態の使い回し、ログ、メモ)。

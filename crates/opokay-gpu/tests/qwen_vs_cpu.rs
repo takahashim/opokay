@@ -214,6 +214,40 @@ fn long_context_decode_matches_cpu() {
     }
 }
 
+/// A pass of several rows after a long prompt (as a verification of drafts: the rows share
+/// the attention's loads of the keys, in groups) gives each row what it gets alone, one pass
+/// per row: with the tuned (integer) kernels the same bits, else within rounding.
+#[test]
+#[ignore]
+fn rows_of_a_pass_match_one_at_a_time() {
+    let Some((mut g, _, _)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let ids = prompt(1500);
+    let more = prompt(1506)[1500..].to_vec();
+    let mut sa = g.new_state().unwrap();
+    g.forward(&mut sa, &ids, false, false).unwrap();
+    let all = g.forward(&mut sa, &more, true, false).unwrap().logits;
+    g.free_state(sa);
+    let mut sb = g.new_state().unwrap();
+    g.forward(&mut sb, &ids, false, false).unwrap();
+    let v = all.len() / more.len();
+    for (i, &t) in more.iter().enumerate() {
+        let one = g.forward(&mut sb, &[t], false, false).unwrap().logits;
+        let row = &all[i * v..(i + 1) * v];
+        let same = one.iter().zip(row).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+        let e = rel(row, &one);
+        eprintln!("row {i}: {same} of {v} logits the same bits, rel err {e:.2e}");
+        if tuned() {
+            assert_eq!(same, v, "row {i} of the pass differs from it alone");
+        } else {
+            assert!(e < 1e-5, "row {i}: {e:.2e}");
+        }
+    }
+    g.free_state(sb);
+}
+
 /// A prompt resumed from a snapshot gives what it gives from the start, on the GPU and on
 /// the CPU; the snapshot outlives the sequence it was taken from.
 #[test]
@@ -540,4 +574,41 @@ fn coop_attention_matches_the_other_kernels() {
     }
     eprintln!("median row's rel err by layer:{line}");
     assert!(worst < 5e-2, "median row {worst:.2e}");
+}
+
+/// Qwen2.5-0.5B on the GPU as it runs by default (the checkpoint's bf16 as Q8, the integer kernels,
+/// f16 KV) against HF's logits for real text (`tests/golden/qwen2.5-0.5b.forward.json`, torobi's oracle):
+/// the same next token, and the top 10's logits within the quantization's error. (The random-token
+/// prompts of the tests above are a harsher input for a model this small: flat logits, and
+/// `OPOKAY_GPU_TUNED=1` moves them by a few percent.)
+#[test]
+#[ignore]
+fn qwen2_default_gpu_matches_hf() {
+    let Some(dir) =
+        opokay_core::hub::snapshot("Qwen/Qwen2.5-0.5B").ok().filter(|d| d.join("model.safetensors").exists())
+    else {
+        eprintln!("no Qwen/Qwen2.5-0.5B (with its weights); skipping");
+        return;
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/qwen2.5-0.5b.forward.json");
+    let oracle: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut backend = QwenGpu::new(GpuBackend::new().unwrap(), Quant::Auto);
+    backend.kv_f16 = true;
+    let mut model = Model::load(&dir, backend, Options { kv_tokens: 2048, slots: 2, snapshots: 0 }).unwrap();
+    eprintln!("Qwen2.5-0.5B on {}", model.backend.name());
+    for c in oracle["cases"].as_array().unwrap() {
+        let ids: Vec<u32> = c["input_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let mut st = model.new_state().unwrap();
+        let logits = model.forward(&mut st, &ids, false, false).unwrap().logits;
+        model.free_state(st);
+        let top = c["top_logits"].as_array().unwrap();
+        assert_eq!(argmax(&logits) as u64, top[0]["id"].as_u64().unwrap(), "{}: the next token", c["text"]);
+        let mut worst = 0f64;
+        for t in top {
+            let (id, v) = (t["id"].as_u64().unwrap() as usize, t["value"].as_f64().unwrap());
+            worst = worst.max((logits[id] as f64 - v).abs());
+        }
+        eprintln!("{}: worst error of the top 10 logits {worst:.3} (the top one {})", c["text"], top[0]["value"]);
+        assert!(worst < 0.5, "{}: {worst}", c["text"]);
+    }
 }

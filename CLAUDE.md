@@ -38,6 +38,8 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
   任意のプロンプトで読ませる `opokay review` (8.35、既定はユーザーの技術記事の下読みのプロンプト)。
 - Gemma 4 26B-A4B (google の QAT Q4_0) も CPU と GPU で動く (HISTORY 8.38、8.39): greedy が llama.cpp と一字一句同じ、
   デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 582 / 519 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.47。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
+- Qwen2.5 (`qwen2`、HF のディレクトリ、確かめたのは Qwen2.5-0.5B) も読める (HISTORY 8.80): CPU が HF と一致、GPU が CPU と一致。
+  torobi が merge した HF の配置を読むため (issue #2)。Mac (Metal) の `qwen_vs_cpu` は未確認。
 - 手元の書籍 6 ファイルでの試行 (HISTORY 8.55): 1 冊あたり summarize は 35B / Gemma で約 2.5 分、review は Gemma 5.5 分、35B 11 分、27B (`--mtp`) 24 分。27B の review は `--mtp --parallel 2 --kv-tokens 49152` で 2 冊 29 分 (HISTORY 8.56)。
 - review の `--part-tokens` は既定 `auto` (64,000 トークンまで 1 回で読む、HISTORY 8.67)。summarize と review は `--kv-tokens` を渡さなければ文書から KV の大きさを決める。
 - エンジンはプリフィルの一片を生成中の系列のパスに入れる (HISTORY 8.63、27B で重なる間が約 3% 速い)。
@@ -73,6 +75,7 @@ cargo test --release -p opokay-gpu -- --ignored --test-threads 1   # GPU のテ�
 OPOKAY_QWEN35=MODEL cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture
 cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
 cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
+cargo run --release -p opokay-gpu --example attn_bench -- [KEYS,..] [ROWS,..]   # デコードと検証の attention だけの時間 (27B の形、CUT=v/k で V か K のループを外す、WGS=N で分割)
 cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
 cargo check --target wasm32-unknown-unknown -p opokay-gpu   # WebGPU の経路が壊れていないか
 OPOKAY_DEVICE=metal cargo test --release -p opokay-gpu --test kernels -- --ignored --test-threads 1   # Mac: wgpu を通さない Metal で (付けなければ wgpu の Metal)

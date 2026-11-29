@@ -6,7 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
-pub(crate) mod shaders;
+pub mod shaders;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use gpu::{QwenGpu, QwenStore};

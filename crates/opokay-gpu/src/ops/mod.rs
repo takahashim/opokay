@@ -231,6 +231,20 @@ impl Gpu {
         self.dispatch(KernelId::Add, &[&ab, &bb], &[total as u32], grid(total.div_ceil(256) as u32));
     }
 
+    /// `x += b` on every row (`b`: a vector of `x`'s width).
+    pub(crate) fn add_bias(&mut self, x: &mut Tensor, b: &Weight) {
+        let total = x.rows * x.cols;
+        let (xb, bb) = (
+            x.buf().clone(),
+            match b {
+                Weight::Vector(v) => v.clone(),
+                _ => panic!("expected a vector weight"),
+            },
+        );
+        assert_eq!(bb.size() as usize, x.cols * 4, "a bias of the tensor's width");
+        self.dispatch(KernelId::Add, &[&xb, &bb], &[total as u32, x.cols as u32], grid(total.div_ceil(256) as u32));
+    }
+
     /// `x *= s`.
     pub(crate) fn scale(&mut self, x: &mut Tensor, s: f32) {
         let total = x.rows * x.cols;

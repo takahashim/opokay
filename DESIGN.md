@@ -70,6 +70,10 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
   スカラー、埋め込みに `sqrt(2816)`、logits に `30 tanh(x/30)`、出力行列は埋め込み (Q6_K) と共有。トークナイザは
   SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`opokay-model` の `Model` が層を持つ
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
+- **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
+  64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm
+  なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。
+  HF のディレクトリからだけ読む (sliding window は断る)。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 
@@ -108,7 +112,7 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 - `QwenOps` (`backend.rs`) は forward に要る演算の trait: 重みの読み込み (`load_matrix`、`load_stacked`、`load_output`、
   `load_embedding`、`load_vector`)、状態の置き場 (`new_store`、`clear_slot`、`copy_slot`、`restore_checkpoint`、`copy_kv_page`)、
   パス (`begin_pass`、`embed`、`rmsnorm`、`add_rmsnorm`、`matmul`、`matmul_glu`、`select_rows`、`deltanet`、
-  `gated_attention`、`moe`、`to_host`)。テンソルは行優先の f32。
+  `gated_attention` (q の幅でゲートの有無、q / k の norm は `Option`)、`add_bias`、`moe`、`to_host`)。テンソルは行優先の f32。
 - `Model<B>` (`model.rs`) が重みを持ち層を回す。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
   連結して 1 本の行列にする (ファイルの型のまま)。MoE の層 (`Ffn::Moe`、`MoeWeights`) は、ルーターと共有エキスパートのゲートを
   `[experts + 1, hidden]` に、エキスパートの gate と up をエキスパートごとに `[gate_e; up_e]` と並べた 1 本の行列
@@ -190,7 +194,7 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 - トークナイザ (`tokenizer.rs`): 追加トークンを最左最長で切り出し、NFC、`tokenizer.json` と同じ正規表現で分割、GPT-2 のバイト表で
   BPE。HF の 3.5 と 3.8 のトークナイザ、GGUF の語彙と一致する (36 のテキスト、ランダムな Unicode 40,000 件、実ファイル 372 断片。
   例外は U+05C8 と U+05C9 で、新しい Unicode に従う)。`StreamDecoder` は文字の途中を出さない。
-- チャットテンプレート (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を移したもの。`enable_thinking`、`reasoning_effort`、
+- チャットテンプレート (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を移したもの (Qwen2.5 の ChatML は `render_qwen2`)。`enable_thinking`、`reasoning_effort`、
   `preserve_thinking` を扱い、16 の会話で HF と文字列で一致する。ツールと画像は未対応。thinking を有効にすると生成は `<think>\n` の
   後から始まり、`</think>` までが推論。
 - サンプラー (`sampler.rs`): 繰り返し・presence のペナルティ、温度、top-k、top-p、min-p。既定は Qwen の `generation_config.json`
@@ -239,7 +243,7 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 | `qw_recurrence` | delta rule。(V ヘッド, run, 状態の列のブロック) ごとに 1 ワークグループ、128×128 の状態をレジスタに持ち run の行を順に処理。列は互いに独立で、ブロックは 780M では 128 列 (ヘッドに 1 つ)、Apple GPU では 32 列 (ヘッドに 4 つ、HISTORY 8.78)。デバイスで 1 つに決め、パスの大きさでは変えない (行の状態がパスによらない)。レジスタ配列の添字を定数にするためループは展開 (HISTORY 8.1 の 2)。検証のパスでは行ごとの状態を控える |
 | `qw_gated_norm` | ゲート付き RMSNorm |
 | `qw_qk_prep` | q/k の RMSNorm、部分 RoPE、K と V を KV の slot に書く (KV を読み書きする 3 つは f16 の KV 用の `_kvh` 版もある) |
-| `qw_attention_g{G}_d256` + `qw_attn_combine` | 16 行以下のパス (デコード、検証): (行, KV ヘッド) ごとに G 個の q ヘッドをまとめ、キーを 256 以上ずつワークグループに分けて (約 256 ワークグループになるまで) 後で合わせる |
+| `qw_attention_g{G}_d256_r{R}[_sg]` + `qw_attn_combine` | 16 行以下のパス (デコード、検証): (KV ヘッド, 系列の R 行 (最大 4、行数で均等に)) ごとに G 個の q ヘッドをまとめて K と V を 1 回だけ読み、キーを 256 以上ずつワークグループに分けて後で合わせる。subgroup のある GPU (`_sg`) はキーの 8 レーンの内積と softmax の最大と和を shuffle で取り、V はレーンが 2 次元ずつ偶数と奇数のキーを分けて読み、分割は約 96 ワークグループ (`SG_WGS`)、ないときは約 256 (HISTORY 8.79) |
 | `qw_attn_coop` + `qw_v_tail` | 17 行以上のパスで 16x16 の行列コアがあり KV が f16 のとき (780M の既定、HISTORY 8.33): (32 行のタイル, q ヘッド) ごとに `S = Q Kᵀ` と `O += P V` を行列コアで 32 キーずつ。キーは 1 回なめ、ブロックごとに行の最大値を更新する。O の累積はレジスタにあり行ごとに掛け直せないので、最大値が e^8 倍を超えて増えた行があるブロックだけ、O をワークグループのメモリに書き出して行ごとに掛けて読み戻す (ほぼ最初のブロックだけ)。それ以外は古い最大値に対して `P = exp(S - max)` (e^8 まで、f16 に収まる。前は最大値を求める 1 パス目があり S を 2 回計算していた、HISTORY 8.47)。Q は f16 にして作業用バッファから、K と V は arena から直接行列として読み、S と P はワークグループのメモリを通す。律速は行列の読み込みで、読んだ行列を 2 回の積に使う。行列コアは 0 との積でも B の値で丸めが変わるので、`qw_v_tail` が系列の末尾から 32 の倍数までと MTP の位置 0 の V を 0 にしてから読む (`OPOKAY_ATTN_COOP=0` で次の行のカーネル) |
 | `gm_prep`、`gm_attention_g{G}_d{256,512}` + `gm_attn_combine` | Gemma 4: q/k/v の RMSNorm と 2 種類の RoPE、KV への書き込み (全文の層は k を v にも)。attention はデコード型の分割で窓つき。プリフィルは `qw_attn_coop` (局所の層) と `qw_attn_coop_d512` (全文の層) に窓を渡し出力ゲートを切って使う |
 | `qw_attn_tile_d256` | 17 行以上のパス (プリフィル) で行列コアを使わないとき: (最大 32 行のタイル, q ヘッド) ごとに、K を 32 キーずつワークグループのメモリに載せてタイルの全行で使う。部分の内積は同じ行の 8 レーンで subgroup のシャッフルで足し、V は arena から読む。レーンは 8 vec4 おきに受け持つ (連続させると 8 重のバンク衝突、HISTORY 8.19)。subgroup が無ければ前の行のカーネル |
@@ -332,7 +336,8 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - `opokay worker MODEL [読み込みのオプション]` (`worker.rs`、HISTORY 8.72): 別の言語のプログラム (`ruby/`) がプロンプトと出力を
   書き、重い処理だけを任せるための子プロセス。標準入力に 1 行 1 要求の JSON、標準出力に 1 行 1 応答の JSON (メモは stderr)、
   要求の `id` を応答が返す。最初はトークナイザだけを読み、`extract` (文書の書名と章・ページ、書名がなければ尋ねるプロンプト)、
-  `count` (トークン数)、`split` (summarize の部分の分け方)、`render` (チャットテンプレート) に答える。`load` (KV の大きさ、
+  `count` (トークン数)、`tokenize` (トークン列。`count` と同じ encode)、`split` (summarize の部分の分け方)、`render` (チャット
+  テンプレート。`generation_prompt: false` で assistant の始まりを付けない) に答える (HISTORY 8.81。`protocol` は 2)。`load` (KV の大きさ、
   スロット、スナップショット) でモデルを 1 度だけ読み、`generate` (`messages` か描画済みの `prompt`、`max_new`、`think`、
   `effort`、`temp`、`top_p`、`top_k`、`seed`、`keep: "system"` か トークン数、`stream`) は `delta` (生成中の文字) と `done`
   (本文、thinking、止まった理由、プロンプト・使い回し・出力のトークン数、最初のトークンまでと全体の秒数) を返す。生成中の要求は
@@ -374,7 +379,9 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   `decode_rows` (デコードの行の logits が単独と他の系列とのパスでビット単位で同じか、`--prefill` で合間に他のプロンプト)、
   `prefill_again` (他のプロンプトの後に読み直しても同じか)、`engine_rows` (エンジンで単独と他の要求と一緒のトークン)。
 - 行の結果をパスの組み方によらなくするための決め事 (HISTORY 8.54): デコードの分割 attention はキーの分割の幅を行ごとに自分の
-  キーの数から決める (`row_span`、ディスパッチの分割数はパスで一番長い行の分、短い行の余りは空)。MoE のルーター (bf16) は 16 行
+  キーの数から決める (`row_span`、ディスパッチの分割数はパスで一番長い行の分、短い行の余りは空)。行をまとめて読むときは
+  まとめた行のキーの和集合を一人のときと同じ 32 キーの区切りで進め、行の範囲の外は 0 の重みにする (どの行と組んでも同じビット、
+  HISTORY 8.79)。MoE のルーター (bf16) は 16 行
   までどの行数でも同じ順で足す `gemv_f32` の GEMV (`matmul_rows_alone`、他の f32 の GEMV は行数で足し方が変わる)。行列コアの
   プリフィルの attention は V に加えて K の末尾も 0 にしてから読む (前の系列の残りが丸めに漏れる)。整数の GEMV は前から行に
   よらない (`integer_rows_do_not_depend_on_the_pass`)。
@@ -388,6 +395,8 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 | 27B プリフィル 512 / 4,096 / 16,384 | 86.6 / 83.6 / 76.9 | 107.3 / 106.4 / 99.2 |
 | 27B デコード (文脈 512 / 4k / 16k) | 4.53 / 4.58 / 4.36 | 4.7 / 4.6 / 4.1 |
 | 27B、MTP の投機、greedy (日本語 / コード、200 トークン) | 6.3 / 10.7 | 8.4〜8.7 / 14.2 |
+| 27B の 1 パス、文脈 49,152 (1 / 2 / 4 / 8 行、ms) | | 262 / 258 / 304 / 407 (8.79 の前は 279 / 343 / 478 / 754) |
+| 27B の review の生成 (坊っちゃん 5.7 万トークン、`--mtp`、greedy) | | 5.7 tok/s (8.79 の前は 3.7) |
 | 9B、MTP の投機、greedy (日本語 / コード) | (GGUF に MTP 層が無い) | 21.2 / 33.7 (2 段の出力つき) |
 | 35B-A3B (MoE) Q4_K_M プリフィル 512 / 4,096 / 12,288 | 388.5 / 372.2 / 338.8 | 490.1 / 560.4 / 506.5 |
 | 35B-A3B デコード (文脈 512 / 4k / 12k) | 23.3 / 22.9 / 21.6 | 25.3 / 24.6 / 21.9 (2 段の出力で 512 は 26.5) |
@@ -420,15 +429,16 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - さらに速くする案 (HISTORY 8.23。デコードは機械の上限にほぼ達している): Q3_K 級の量子化、thinking の量の制御。下書きの写しと
   2 段の出力 (8.24)、下書きのサンプリング (8.25)、文脈からの下書き (8.26) は済。
 - 部分のメモを速いモデル (MoE) で取り、全体だけ 27B で書く review (将来の課題、ユーザーの判断 2026-11-19。精度の確認が要る)。
-- 長い文脈 (5.6 万トークン) の生成が 27B で 3.9 tok/s と短い文脈の約 5 分の 1 (HISTORY 8.67)。review の時間を数分縮めるだけで
-  質は変わらないので、いまは手を付けない (ユーザーの判断 2026-11-20: 質が良くならないなら少し速くなってもうれしくない)。
+- 長い文脈の生成: 検証の行で K と V の読み込みを分け合うようにして、27B の 5.7 万トークンの review の生成が 3.7 → 5.7 tok/s
+  (HISTORY 8.79)。attention は 1 行で 4.8 万キーを 1 層 3.7 ms (約 52 GB/s、読み出しの上限 80 GB/s の 3 分の 2) で、まだ
+  詰める余地がある。
 - 4 系列以上が並んで生成するときの投機 (3 系列までは済、HISTORY 8.56。プリフィルとデコードを同じパスに混ぜることも済、8.63)。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K と IQ4_XS の MSL (Metal) の読み方。
 - Mac (HISTORY 8.77): 9B Q4_K_S での確認と計測、llama.cpp の Metal との比較、Apple 向けの `Tuning` の値 (780M のまま)。
   長いプリフィルの attention のタイル版 (`qw_attn_tile_d256`) が Apple の 32 KiB を 128 バイト (`slots`) 超えて使えない。
   `scripts/docs.sh` は macOS の bash 3.2 と `flock`、`bwrap` が無いので動かない。
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、
-  8.47)。KV ヘッドを共有する q ヘッドで K と V の読み込みを分け合う余地がある。
+  8.47)。KV ヘッドを共有する q ヘッドで K と V の読み込みを分け合う余地がある (プリフィルの話。デコードと検証は 8.79 で分け合う)。
   35B-A3B の MTP 層。
   Gemma 4 の画像入力。Gemma 4 では `qwen_vs_cpu` が許容を超える (丸めの違いが層ごとに広がる、HISTORY 8.39、8.40)。
 - IQ4_XS のプリフィルの GEMM と複数行の GEMV が Q4_K より遅い (HISTORY 8.27。llama.cpp では IQ4_XS のほうが速い)。

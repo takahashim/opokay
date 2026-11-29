@@ -86,7 +86,11 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
         model.load_mtp_as(mtp, a.mtp_q4k.then_some(opokay_core::ggml::GgmlType::Q4K))?;
     }
     if !a.cpu && !a.exact_head {
-        model.enable_two_stage_head()?;
+        if model.two_stage_head_fits() {
+            model.enable_two_stage_head()?;
+        } else {
+            eprintln!("[the output matrix's rows are not whole blocks of 256: exact logits (as --exact-head)]");
+        }
     }
     eprintln!(
         "[{} loaded in {:.1} s{}]",

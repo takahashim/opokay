@@ -2203,3 +2203,122 @@ Metal の推奨の作業領域 (16 GB 機で約 3 分の 2) に載らないの�
 
 **残り**: 長いプリフィルの attention (16k で 396 tok/s。行ごとのカーネルが K/V を行ごとに読み直す)。780M で `qw_recurrence` の列の
 分け方を測る (27B は V ヘッド 48 個、9B は 32 個)。
+
+### 8.79 デコードと検証の attention: 系列の行で K と V を 1 回だけ読む (2026-11-22)
+
+XeFlash (Intel Arc B60 の Qwen3.8-27B のエンジン) の長い文脈の attention (複数の行で K/V の読み込みを共有) を参考に、
+長い文脈での 27B の生成の遅さ (8.67: 5.6 万トークンで 3.9 tok/s) に手を付けた。
+
+- 27B の 1 パスの時間 (`qwen_timing --rows`、ms): 文脈 512 で 1 / 2 / 4 行 210 / 210 / 216 に対し、16,384 で 236 / 257 / 307 /
+  430 (8 行)、49,152 で 279 / 343 / 478 / 754。MTP の検証の行がそれぞれ同じ KV (4.8 万で 1 ステップ約 3 GB: 16 層 x 4 KV
+  ヘッド x 256 x K と V x f16) を読み直していた。
+- `qw_attention` を (KV ヘッド, 系列の R 行) ごとのワークグループにした (`QwRuns` の run を R 行ずつ、`cpr` 個。R は最大 4 で
+  行数から均等に、`attention_rows`)。まとめた行のキーの和集合を、一人のときと同じ 32 キーの区切り (分割 0 は `first`、その後は 32
+  の倍数) で進め、行の範囲の外は重み 0 にする。範囲の外の区切りでは max も和も出力も変わらないので、行の結果はどの行と組んでも
+  同じビット (テスト `rows_of_a_pass_match_one_at_a_time`: 1,500 トークンの後の 6 行のパスの各行が、1 行ずつと全 logits で同じ。
+  f32 と整数のカーネルの両方)。
+- カーネルだけの時間 (新しい example `attn_bench`、27B の形、f16 の KV、16 層分の ms) で詰めた。最初の形 (行をまとめただけ、
+  内積の部分和を workgroup メモリで足す) は 4 行で 255 → 242、2 行では悪化 (workgroup メモリ 52 KB)。採ったもの:
+  - subgroup のある GPU (`_sg`): キーの 8 レーンの内積を shuffle で足し、softmax は (行, ヘッド) ごとに 32 レーン (キーごと) で
+    最大と和を shuffle で取る (6 レーンが 32 キーを順に回していた)。
+  - V はレーンが 2 次元 (u32 1 つ) ずつ、前半 128 レーンが偶数のキー、後半が奇数のキーを読み、最後に足す (2 レーンが同じ u32 を
+    読んでいた)。
+  - キーの分割を約 96 ワークグループに (`SG_WGS`。256 より速い: 4.8 万の 1 行で 75 → 61。32〜768 で試し、12 CU の倍数あたりが
+    よかった)。
+  - 試して採らなかったもの: K を 16 バイトずつ (遅くなる)、V のループの 4 キーずつの展開 (変わらない)、1 区切り 64 キー (変わらないか
+    遅い)。
+- カーネルの時間 (16 層分、ms、4.8 万キー): 1 行 85 → 59、2 行 139 → 79、4 行 255 → 126、8 行 500 → 204。1 行でも K と V で
+  約 3.7 ms / 層 (約 52 GB/s) で、読み出しの上限 (80 GB/s) にはまだ届かない。K だけ、V だけにするとどちらも約 2 ms で、足し算に
+  なっている (重ならない)。
+- 27B の 1 パス (ms): 16,384 で 227 / 225 / 244 / 292 (1 / 2 / 4 / 8 行)、49,152 で 262 / 258 / 304 / 407。プリフィルは変わらない。
+- 27B の review (青空文庫の坊っちゃんの EPUB、56,776 トークン、`--mtp`、`--temp 0`、1 回ずつ): 変更前 1,173 s (読み込み 766 s、
+  生成 1,513 トークン 3.7 tok/s)、変更後 990 s (読み込み 762 s、生成 1,300 トークン 5.7 tok/s)。
+- 出力は変更前と同じではない (同じ greedy で 1,215 バイト目から分かれた)。足す順が変わった (部分和の木、softmax の和、V の
+  半分ずつ) ので丸めが変わり、近い候補で別の方を選ぶことがある。CPU との差 (`long_context_decode_matches_cpu`、0.8B、1,500 トークン
+  の後) は変更前と同じ 1.5〜1.8e-6。
+- 最初の比較では `opokay` を作り直し忘れ (examples とテストだけ作っていた)、変更前どうしを比べていた。
+
+### 8.80 Qwen2.5 (architecture `qwen2`) を読む (2026-11-29、issue #2)
+
+Ruby の LoRA fine-tuning を Python なしで動かすため、torobi (MLX) が merge して書く HF の配置 (`model.safetensors`、
+`config.json`、`tokenizer.json`) の Qwen2.5-Coder-0.5B を opokay で生成できるようにした。確かめたのは Qwen/Qwen2.5-0.5B (base)。
+Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、sliding window、速さの詰めはやっていない。
+
+- 設定 (`Config::from_hf_qwen2`、`Config::qwen2`): `model_type: "qwen2"`。層はすべて attention (`LayerKind::Full`)、`head_dim` は
+  `hidden_size / heads` (あれば `head_dim`)、RoPE は head 全体 (`rotary_dim = head_dim`)、`rope_theta` はトップか `rope_parameters`。
+  `use_sliding_window: true`、`hidden_act` が silu でないもの、`rope_scaling` が default でないものは断る。
+- モデル: qwen35 の full attention 層との違いは、q / k / v に bias がある (o にはない)、q / k の norm がない、出力のゲートがない、
+  norm の重みが `1 + w` ではなく `w` そのもの (HF の Qwen2RMSNorm)。`Mixer::Full` に `bias` を足し、q / k の norm は `Option`
+  に (`QwenOps::gated_attention` の `q_norm` / `k_norm` が `Option`、ゲートの有無は q の幅が `heads * 2 * head_dim` かで決める)。
+  bias は新しい演算 `QwenOps::add_bias` で行列積の後に足す。norm は `Source::plain_norm` で読み込み時に 1 を引き、既存の
+  `rmsnorm` (`1 + w`) をそのまま使う。`tie_word_embeddings: true` は埋め込みの表をそのまま出力行列に使う (qwen35 の 0.8B と同じ)。
+  テンソル名は `model.layers.N...` (qwen35 の `model.language_model.layers.N...` と違う)。
+- チャット (`Format::Qwen2`、`render_qwen2`): ChatML、`<think>` なし、停止は `<|im_end|>` と `<|endoftext|>`。system がなければ既定の
+  `You are Qwen, created by Alibaba Cloud. You are a helpful assistant.` を入れ、内容は trim しない。HF の Qwen2.5-0.5B-Instruct の
+  テンプレートの出力と文字列とトークンで一致 (11 の会話、`tests/golden/qwen2_chat.jsonl`、生成は `gen_chat_qwen2.py`)。
+  サーバは思考の終わりがないモデルでは返答を推論に回さない (`Splitter`)。
+- GPU: bias は `Add` カーネルに周期 (`period`) を足して (`a[i] += b[i % period]`)。`qw_qk_prep` は q / k の norm を飛ばせて (`plain`)、
+  q の行の幅を取る (`qw`)。`qw_attention` と `qw_attn_combine` はゲートを `gated` で切る (ゲートありのときの式は同じ)。
+  prefill のタイル版 (`attn_tile`、HD 256 固定) と行列コア版は `gated` かつ `hd == 256` でだけ通る。
+- head_dim 64 で見つけた不具合: subgroup 版の `qw_attention` (`_sg`) は V の 256 次元を 128 レーンが 2 次元ずつ受け持つ前提で、
+  head_dim が 256 より小さいと `dl >= HD` のレーンが `o` の他のヘッドの出力と workgroup メモリの `qs` の外に書いていた (qwen35 は
+  head_dim 256 しかなく、これまで通らなかった)。`dl < HD` のレーンだけが V を足し、書くように直した (256 では何も変わらない)。
+  `qwen_kernels_parse_and_validate` に head_dim 64 と 128 を足した。
+- 2 段の出力 (`--exact-head` の逆) は Q2_K で行が 256 の倍数でなければ作れず (hidden 896 は 3.5 ブロック)、`opokay chat` が
+  「Q2K needs rows of whole blocks of 256」で止まった。`Model::two_stage_head_fits` で、合わなければ厳密な logits にする (メッセージを 1 行)。
+
+確認 (この機械、Radeon 780M、Vulkan):
+
+- CPU の f32 が HF と一致 (`tests/qwen2.rs`、torobi の `test/oracle/qwen2.5-0.5b.forward.json` を `tests/golden/` に写した。
+  transformers 5.16.1、f32、CPU): 最終 norm 後の隠れ状態の最大誤差 (最大値に対して) 1.4e-5 と 1.1e-5、上位 10 の logits の誤差
+  7.3e-5、次のトークンも同じ。oracle の `input_ids` は 8 トークンで切れている (日本語の入力は HF でも 11 トークン)。テストは
+  oracle の ids が encode の先頭と一致することを見る。
+- GPU と CPU (`OPOKAY_QWEN35=<Qwen2.5-0.5B のディレクトリ> cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored
+  --test-threads 1`): f32 のカーネルで `gpu_matches_cpu` (40 行の隠れ状態の層ごとの誤差 2.5e-6 以下、logits 4.3e-6、全位置の argmax
+  と greedy 16 トークンが同じ、130 行をまたぐ分割とデコード 1〜2e-6)、`long_context_decode_matches_cpu` (1,500 トークンの後 1〜2e-6)、
+  `chunked_prefill`、`two_sequences_in_one_pass`、`rows_of_a_pass_match_one_at_a_time` (全 logits が同じビット)、`resumed_from_a_snapshot`、
+  `rollback` が通る。`OPOKAY_KV_F16=1` では 1e-3 前後 (f16 の KV の丸め)。`OPOKAY_GPU_TUNED=1` (既定の経路) は random の
+  トークン列で logits が 6.6e-2 (qwen35 0.8B は 3.0e-2) と、テストの許容 5e-2 を超える。f32 の経路が 1e-6 で合うので量子化の
+  誤差と読み、実文の確認は新しいテスト `qwen2_default_gpu_matches_hf` (既定の経路を HF の oracle と比べる): 次のトークンが
+  同じで、上位 10 の logits の誤差は 0.09 と 0.25 (最大の logit は 15.7 と 19.2)。
+- qwen35 0.8B の `qwen_vs_cpu` (6 テスト) と `opokay-model` の golden は変わらず通る。
+- `opokay chat` (greedy、`<|im_start|>` の後に base モデル): CPU は HF の greedy と同じ (`Assistant` の繰り返し)、GPU は別の語から
+  始まる。HF の上位 2 つの logits が 13.828 (`Assistant`) と 13.819 (`You`) と僅差で、量子化で入れ替わっただけ。GPU は
+  チャットで約 100 tok/s、CPU は約 48 tok/s (どちらも 40 トークンの 1 回きり)。`opokay serve` は返答を content に返す。
+- 未確認: Mac (Metal) の `qwen_vs_cpu` (wgpu の Metal と `OPOKAY_DEVICE=metal`)。この機械は Linux だけで、Apple の行列積
+  (`msl::gemv2`、`msl::gemm`) と `Add` / prep / attention の WGSL の Metal への変換は通していない (naga の検証と wasm の
+  `cargo check` は通る)。Mac で上の `qwen_vs_cpu` を 2 通り (wgpu の Metal と `OPOKAY_DEVICE=metal`) 動かす必要がある。
+- Qwen2.5-0.5B 以外 (1.5B 以上は head_dim 128、hidden が 256 の倍数) は動かしていない。subgroup の f16 のカーネルは head_dim が
+  32 の倍数を前提にする (64 と 128 は通る)。
+
+### 8.81 worker の tokenize と render の generation_prompt (2026-11-29、issue #3)
+
+学習データのトークン化とテンプレートの描画を opokay の worker に任せるため (学習側は torobi でトークナイザを持たない)。
+
+- `{"op":"tokenize","texts":[...]}` → `{"ids":[[...],...]}`: `count` と同じ `Tokenizer::encode` (追加トークンは 1 つの id、BOS / EOS は足さない)。
+- `render` に `"generation_prompt": B` (省略時 true、これまでの動き)。false で assistant の始まりを末尾に付けない。
+  `generate` の経路は変えていない。
+- どちらもモデルを読む前 (`load` の前) に使える。MODEL に HF のディレクトリを渡すと `tokenizer.json` と `config.json` から
+  トークナイザとチャット形式を作る (重みは読まない。Qwen2.5-0.5B で `format: "qwen2"`)。
+- 確認: Qwen2.5 の `tokenizer.json` で HF の `tokenizer(text, add_special_tokens=False)` と同じ ids と decode (36 のテキスト: 日本語、
+  コード、空白と改行の続き、文中の `<|im_start|>` / `<|im_end|>` など、`tests/golden/qwen2_tokenizer.jsonl`、`gen_tokenizer_qwen35.py` で
+  作った。`tests/qwen2.rs::encodes_like_hf`)。worker に直接渡した 3 つのテキストも HF と同じ ids。`generation_prompt: false` の描画は
+  `apply_chat_template(add_generation_prompt=False)` と一致 (8.80 の `qwen2_chat.jsonl` の 3 つの会話、worker の単体テスト
+  `render_without_the_generation_prompt`)。Ruby の `Worker#tokenize` と `render(generation_prompt:)` を足し、`test_worker.rb` で確かめた。
+
+### 8.82 レビューの修正: Qwen2 の既定の system をテンプレートから読む ほか (2026-11-29)
+
+8.80 と 8.81 のレビューで見つかったものを直した。
+
+- Qwen2 の既定の system プロンプトは、チェックポイントの chat template (`tokenizer_config.json` の `chat_template`、または
+  `chat_template.jinja`) から読む (`Config::from_hf_dir`、`chat::qwen2_default_system`、`Format::Qwen2 { system }`)。
+  `'<|im_start|>system\n...<|im_end|>\n'` のうち `+ messages[0]['content']` に続かないものの中身を取る。テンプレートに無ければ system の
+  ターンを付けず、テンプレート自体がないチェックポイント (merge 済みの fine-tune など) は Qwen2.5 の文にする。Qwen2.5-0.5B
+  (base) のテンプレートの既定は `You are a helpful assistant.`、Instruct は `You are Qwen, created by Alibaba Cloud. ...` と違う。
+  golden (`qwen2_chat.jsonl`) は Instruct のディレクトリの設定で一致。`Format` は `Copy` のまま (文はプロセスの間 leak して持つ)。
+- Qwen2 は `split_reasoning` で分けない (返答に `</think>` という文字列が出ても本文のまま)。
+- GPU は head_dim が 32 の倍数でなければ断る (f16 の subgroup カーネルの K のループは 32 次元ずつ)。q と k の norm は両方あるか両方
+  ないか。`attention_bytes` が subgroup 版の `pw` を少なく数えていたのを直した。
+- worker の `PROTOCOL` を 2 に (Rust と Ruby)。`ready` の `format` は `Format::name`。
+- `from_hf_qwen2` は `head_dim` があれば hidden / heads の割り切れを見ない。`attn_bench` の `CUT=v` と `WGS=N` を subgroup 版にも効かせ、
+  何にも当たらなければ止める (まだ動かしていない)。`qwen2_default_gpu_matches_hf` は重みがなければ skip。DESIGN の worker の説明を更新。

@@ -39,6 +39,9 @@ pub use ops::MoeArgs;
 mod plan;
 mod profile;
 mod qwen;
+/// (for the benchmarks: the qwen35 kernels' sources)
+#[doc(hidden)]
+pub use qwen::shaders as qwen_shaders;
 mod shaders;
 mod steps;
 #[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
@@ -526,6 +529,10 @@ impl GpuBackend {
     /// `gelu(gate) * up` of rows `[gate | up]`.
     pub fn gelu_glu(&mut self, x: &Tensor) -> Tensor {
         self.g().gelu_glu(x)
+    }
+    /// `x += b` on every row.
+    pub fn add_bias(&mut self, x: &mut Tensor, b: &Weight) {
+        self.g().add_bias(x, b)
     }
     /// `x *= s`.
     pub fn scale(&mut self, x: &mut Tensor, s: f32) {

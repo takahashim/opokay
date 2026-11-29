@@ -16,7 +16,7 @@ module Opokay
   #     r.text
   #   end
   class Worker
-    PROTOCOL = 1
+    PROTOCOL = 2
 
     # What a reply gave (the worker's `done`).
     Result = Data.define(:text, :reasoning, :stop, :prompt_tokens, :reused_tokens, :output_tokens,
@@ -103,12 +103,18 @@ module Opokay
     # The token counts of `texts`.
     def count(texts) = call(op: "count", texts:)["counts"]
 
+    # The token ids of each of `texts` (what `count` counts: added tokens such as `<|im_start|>` are
+    # recognised, no BOS or EOS is added).
+    def tokenize(texts) = call(op: "tokenize", texts:)["ids"]
+
     # `sections` ({title:, text:}) in parts of at most `limit` tokens, as summarize reads them
     # ({"label", "text", "tokens"}).
     def split(sections, limit) = call(op: "split", sections:, limit:)["parts"]
 
-    # The prompt of `messages` in the model's chat template ({"text", "tokens"}).
-    def render(messages, think: false) = call(op: "render", messages:, think:)
+    # The prompt of `messages` in the model's chat template ({"text", "tokens"}); without
+    # `generation_prompt` it ends with the last message, not with the start of the assistant's turn.
+    def render(messages, think: false, generation_prompt: true) =
+      call(op: "render", messages:, think:, generation_prompt:)
 
     # Loads the model, with a KV cache of `kv_tokens` over `slots` replies at once.
     def load(kv_tokens: nil, slots: nil, snapshots: nil)

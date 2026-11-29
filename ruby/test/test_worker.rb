@@ -22,6 +22,11 @@ class TestWorker < Minitest::Test
     assert_equal [1, 2], @w.count(["こんにちは", "hello world"])
     r = @w.render([{role: "system", content: "S"}, {role: "user", content: "U"}])
     assert r["text"].start_with?("<|im_start|>system\nS<|im_end|>")
+    ids = @w.tokenize(["こんにちは", "hello world", "<|im_start|>", ""])
+    assert_equal [1, 2, 1, 0], ids.map(&:size)
+    plain = @w.render([{role: "user", content: "U"}], generation_prompt: false)
+    assert plain["text"].end_with?("U<|im_end|>\n")
+    refute @w.render([{role: "user", content: "U"}])["text"].end_with?("U<|im_end|>\n")
     parts = @w.split([{title: "一", text: "あ" * 50}, {title: "二", text: "い" * 50}], 1000)
     assert_equal ["一 〜 二"], parts.map { _1["label"] }
     e = assert_raises(Opokay::Error) { @w.generate(messages: [{role: "user", content: "x"}]) }

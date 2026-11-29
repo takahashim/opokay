@@ -164,10 +164,13 @@ pub(crate) enum KernelId {
     QwQkPrep {
         f16: bool,
     },
+    /// (and groups of up to `r` rows of a sequence sharing the loads of the KV)
     QwAttention {
         g: usize,
         hd: usize,
         f16: bool,
+        r: usize,
+        sg: bool,
     },
     QwAttnCombine,
     /// qwen35: the tiled attention of prefill passes, for head size `hd`.
@@ -268,7 +271,9 @@ impl KernelId {
             }
             QwGatedNorm => "qw_gated_norm".into(),
             QwQkPrep { f16 } => format!("qw_qk_prep{}", kv(f16)),
-            QwAttention { g, hd, f16 } => format!("qw_attention_g{g}_d{hd}{}", kv(f16)),
+            QwAttention { g, hd, f16, r, sg } => {
+                format!("qw_attention_g{g}_d{hd}_r{r}{}{}", if sg { "_sg" } else { "" }, kv(f16))
+            }
             QwAttnCombine => "qw_attn_combine".into(),
             QwAttnTile { hd, f16 } => format!("qw_attn_tile_d{hd}{}", kv(f16)),
             QwAttnCoop { hd: 256 } => "qw_attn_coop".into(),
@@ -320,7 +325,7 @@ impl KernelId {
             QwGates | QwGatedNorm => &[false, true, true, true],
             QwRecurrence { .. } => &[false, false, true, true, true, true, false],
             QwQkPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
-            QwAttention { .. } => &[false, true, true, true, true, true, true, false, false],
+            QwAttention { .. } => &[false, true, true, true, true, true, true, false, false, true],
             QwAttnCombine => &[false, true, true, true],
             QwAttnTile { .. } => &[false, true, true, true, true, true, true, true],
             // (and the queries in f16)
@@ -427,7 +432,7 @@ impl KernelId {
             QwRecurrence { cols } => crate::qwen::shaders::recurrence(cols),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
-            QwAttention { g, hd, f16 } => crate::qwen::shaders::attention(g, hd, f16),
+            QwAttention { g, hd, f16, r, sg } => crate::qwen::shaders::attention(g, hd, f16, r, sg),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
             QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
@@ -539,7 +544,12 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
     for f16 in [false, true] {
         out.push(QwQkPrep { f16 });
-        out.extend([4, 6].map(|g| QwAttention { g, hd: 256, f16 }));
+        for g in [4, 6] {
+            let sg = caps.subgroups;
+            for r in 1..=crate::qwen::shaders::attention_rows(g, 256, sg, caps.max_workgroup_storage) {
+                out.push(QwAttention { g, hd: 256, f16, r, sg });
+            }
+        }
         if caps.subgroups && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_TILE_BYTES {
             out.push(QwAttnTile { hd: 256, f16 });
         }
@@ -933,8 +943,17 @@ mod tests {
         let srcs = [
             crate::qwen::shaders::attn_tile(256, false),
             crate::qwen::shaders::attn_tile(256, true),
-            crate::qwen::shaders::attention(6, 256, false),
-            crate::qwen::shaders::attention(6, 256, true),
+            crate::qwen::shaders::attention(6, 256, false, 1, false),
+            crate::qwen::shaders::attention(6, 256, true, 1, false),
+            crate::qwen::shaders::attention(6, 256, true, 4, false),
+            crate::qwen::shaders::attention(6, 256, true, 1, true),
+            crate::qwen::shaders::attention(6, 256, true, 4, true),
+            crate::qwen::shaders::attention(4, 256, false, 4, true),
+            // (Qwen2.5's 64 and 128: head sizes under 256)
+            crate::qwen::shaders::attention(7, 64, false, 4, false),
+            crate::qwen::shaders::attention(7, 64, true, 1, true),
+            crate::qwen::shaders::attention(7, 64, true, 4, true),
+            crate::qwen::shaders::attention(6, 128, true, 2, true),
             crate::qwen::shaders::qk_prep(true),
             crate::qwen::shaders::recurrence(128),
             crate::qwen::shaders::recurrence(64),
