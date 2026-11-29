@@ -320,20 +320,14 @@ impl<B: QwenOps> Model<B> {
         let final_norm = b.load_vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
         let mut layers = Vec::new();
         if let Some(gm) = &cfg.gemma {
-            for i in 0..cfg.num_layers() {
+            for (i, &sliding) in gm.sliding.iter().enumerate().take(cfg.num_layers()) {
                 let g = format!("blk.{i}.");
                 let get = |n: &str| s.get("", &format!("{g}{n}"));
                 let vec = |n: &str| s.vec("", &format!("{g}{n}"));
                 let norm = |n: &str| s.norm("", &format!("{g}{n}"));
                 let (kv_heads, head_dim, window) = cfg.attention_of(i);
-                let spec = AttnSpec {
-                    heads: cfg.num_heads,
-                    kv_heads,
-                    head_dim,
-                    window,
-                    global_rope: !gm.sliding[i],
-                    scale: 1.0,
-                };
+                let spec =
+                    AttnSpec { heads: cfg.num_heads, kv_heads, head_dim, window, global_rope: !sliding, scale: 1.0 };
                 let v = match s.map.get(&format!("{g}attn_v.weight")) {
                     Some(t) => Some(mat(&mut b, t)?),
                     None => None,
