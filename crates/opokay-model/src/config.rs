@@ -83,6 +83,10 @@ pub struct Config {
     pub moe: Option<Moe>,
     /// The architecture is Gemma 4's.
     pub gemma: Option<Gemma4>,
+    /// The architecture is Qwen2's (`model_type: "qwen2"`): every layer is a plain attention layer
+    /// (no output gate, no q/k norms, a bias on q, k and v) and an MLP, with the norms' weights
+    /// used as they are (not as `1 + w`).
+    pub qwen2: bool,
 }
 
 impl Config {
@@ -118,6 +122,9 @@ impl Config {
     /// text-only config).
     pub fn from_hf_json(text: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(text).context("parsing config.json")?;
+        if root.get("model_type").and_then(Value::as_str) == Some("qwen2") {
+            return Self::from_hf_qwen2(&root);
+        }
         let t = root.get("text_config").unwrap_or(&root);
         let u = |k: &str| -> Result<usize> {
             t.get(k).and_then(Value::as_u64).map(|v| v as usize).with_context(|| format!("config.json: {k} missing"))
@@ -165,6 +172,62 @@ impl Config {
             v_order: VOrder::Grouped,
             moe,
             gemma: None,
+            qwen2: false,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// From the `config.json` of a `Qwen2ForCausalLM` (Qwen2.5): GQA attention with a bias on
+    /// q, k and v, RoPE over the whole head, SwiGLU. Sliding-window attention is refused.
+    fn from_hf_qwen2(t: &Value) -> Result<Self> {
+        let u = |k: &str| -> Result<usize> {
+            t.get(k).and_then(Value::as_u64).map(|v| v as usize).with_context(|| format!("config.json: {k} missing"))
+        };
+        ensure!(
+            !t.get("use_sliding_window").and_then(Value::as_bool).unwrap_or(false),
+            "Qwen2 with use_sliding_window is not supported"
+        );
+        if let Some(act) = t.get("hidden_act").and_then(Value::as_str) {
+            ensure!(act == "silu", "hidden_act {act:?} is not supported (expected silu)");
+        }
+        let rope_scaling = t.get("rope_scaling").filter(|v| !v.is_null());
+        let rope_params = t.get("rope_parameters").filter(|v| !v.is_null());
+        for r in rope_scaling.into_iter().chain(rope_params) {
+            let kind = r.get("rope_type").or_else(|| r.get("type")).and_then(Value::as_str).unwrap_or("default");
+            ensure!(kind == "default", "rope scaling {kind:?} is not supported");
+        }
+        let rope_theta = t
+            .get("rope_theta")
+            .or_else(|| rope_params.and_then(|r| r.get("rope_theta")))
+            .and_then(Value::as_f64)
+            .context("config.json: rope_theta missing")?;
+        let heads = u("num_attention_heads")?;
+        let hidden = u("hidden_size")?;
+        ensure!(hidden.is_multiple_of(heads), "hidden_size is not a multiple of the heads");
+        let head_dim = t.get("head_dim").and_then(Value::as_u64).map_or(hidden / heads, |v| v as usize);
+        let cfg = Config {
+            hidden_size: hidden,
+            intermediate_size: u("intermediate_size")?,
+            vocab_size: u("vocab_size")?,
+            rms_norm_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
+            layers: vec![LayerKind::Full; u("num_hidden_layers")?],
+            num_heads: heads,
+            num_kv_heads: u("num_key_value_heads")?,
+            head_dim,
+            rotary_dim: head_dim,
+            rope_theta,
+            // (no Gated DeltaNet layers; values the checks accept)
+            lin_k_heads: 1,
+            lin_v_heads: 1,
+            lin_k_dim: 128,
+            lin_v_dim: 128,
+            conv_kernel: 1,
+            tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
+            v_order: VOrder::Grouped,
+            moe: None,
+            gemma: None,
+            qwen2: true,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -226,6 +289,7 @@ impl Config {
             v_order: VOrder::Tiled,
             moe,
             gemma: None,
+            qwen2: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -309,6 +373,7 @@ impl Config {
                 rope_factors,
                 logit_softcap: num("final_logit_softcapping").unwrap_or(0.0) as f32,
             }),
+            qwen2: false,
         };
         cfg.validate()?;
         Ok(cfg)

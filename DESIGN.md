@@ -70,6 +70,10 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
   スカラー、埋め込みに `sqrt(2816)`、logits に `30 tanh(x/30)`、出力行列は埋め込み (Q6_K) と共有。トークナイザは
   SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`opokay-model` の `Model` が層を持つ
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
+- **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.78。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
+  64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm
+  なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。
+  HF のディレクトリからだけ読む (sliding window は断る)。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 
@@ -108,7 +112,7 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 - `QwenOps` (`backend.rs`) は forward に要る演算の trait: 重みの読み込み (`load_matrix`、`load_stacked`、`load_output`、
   `load_embedding`、`load_vector`)、状態の置き場 (`new_store`、`clear_slot`、`copy_slot`、`restore_checkpoint`、`copy_kv_page`)、
   パス (`begin_pass`、`embed`、`rmsnorm`、`add_rmsnorm`、`matmul`、`matmul_glu`、`select_rows`、`deltanet`、
-  `gated_attention`、`moe`、`to_host`)。テンソルは行優先の f32。
+  `gated_attention` (q の幅でゲートの有無、q / k の norm は `Option`)、`add_bias`、`moe`、`to_host`)。テンソルは行優先の f32。
 - `Model<B>` (`model.rs`) が重みを持ち層を回す。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
   連結して 1 本の行列にする (ファイルの型のまま)。MoE の層 (`Ffn::Moe`、`MoeWeights`) は、ルーターと共有エキスパートのゲートを
   `[experts + 1, hidden]` に、エキスパートの gate と up をエキスパートごとに `[gate_e; up_e]` と並べた 1 本の行列
@@ -190,7 +194,7 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 - トークナイザ (`tokenizer.rs`): 追加トークンを最左最長で切り出し、NFC、`tokenizer.json` と同じ正規表現で分割、GPT-2 のバイト表で
   BPE。HF の 3.5 と 3.8 のトークナイザ、GGUF の語彙と一致する (36 のテキスト、ランダムな Unicode 40,000 件、実ファイル 372 断片。
   例外は U+05C8 と U+05C9 で、新しい Unicode に従う)。`StreamDecoder` は文字の途中を出さない。
-- チャットテンプレート (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を移したもの。`enable_thinking`、`reasoning_effort`、
+- チャットテンプレート (`chat.rs`): Qwen3.8-27B の `chat_template.jinja` を移したもの (Qwen2.5 の ChatML は `render_qwen2`)。`enable_thinking`、`reasoning_effort`、
   `preserve_thinking` を扱い、16 の会話で HF と文字列で一致する。ツールと画像は未対応。thinking を有効にすると生成は `<think>\n` の
   後から始まり、`</think>` までが推論。
 - サンプラー (`sampler.rs`): 繰り返し・presence のペナルティ、温度、top-k、top-p、min-p。既定は Qwen の `generation_config.json`

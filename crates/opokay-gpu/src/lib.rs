@@ -530,6 +530,10 @@ impl GpuBackend {
     pub fn gelu_glu(&mut self, x: &Tensor) -> Tensor {
         self.g().gelu_glu(x)
     }
+    /// `x += b` on every row.
+    pub fn add_bias(&mut self, x: &mut Tensor, b: &Weight) {
+        self.g().add_bias(x, b)
+    }
     /// `x *= s`.
     pub fn scale(&mut self, x: &mut Tensor, s: f32) {
         self.g().scale(x, s)

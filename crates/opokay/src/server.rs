@@ -98,6 +98,8 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
     let stops = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
     let (think_end, think_start) = match format {
         Format::Qwen => (tok.token_id("</think>"), None),
+        // (no thinking)
+        Format::Qwen2 => (None, None),
         Format::Gemma4 => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
     };
     let app =
@@ -243,7 +245,8 @@ impl Splitter {
             think_end: app.think_end,
             think_start: app.think_start,
             think_word: if app.format == Format::Gemma4 { "thought" } else { "" },
-            reasoning: thinking,
+            // (a model with no end of thinking has none)
+            reasoning: thinking && app.think_end.is_some(),
             dec: StreamDecoder::new(),
             lead: true,
         }

@@ -423,6 +423,10 @@ impl QwenOps for QwenGpu {
         }
     }
 
+    fn add_bias(&mut self, x: &mut Tensor, b: &Weight) {
+        self.gpu.add_bias(x, b)
+    }
+
     fn scale(&mut self, x: &mut Tensor, s: f32) {
         self.gpu.scale(x, s)
     }
@@ -606,11 +610,14 @@ impl QwenOps for QwenGpu {
         q: &Tensor,
         k: &Tensor,
         v: &Tensor,
-        q_norm: &Weight,
-        k_norm: &Weight,
+        q_norm: Option<&Weight>,
+        k_norm: Option<&Weight>,
     ) -> Tensor {
         let c = &store.cfg;
         let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
+        // (each head's query and gate, or the query alone: Qwen2's, with no q / k norms)
+        let gated = q.cols == nh * 2 * hd;
+        let plain = q_norm.is_none() || k_norm.is_none();
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
         let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
@@ -618,7 +625,18 @@ impl QwenOps for QwenGpu {
         let qo = g.tensor(t, nh * hd);
         g.dispatch(
             KernelId::QwQkPrep { f16: store.kv.f16 },
-            &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.buf(), vector(q_norm), vector(k_norm), &store.rope, &rows],
+            &[
+                qo.buf(),
+                &kc,
+                &vc,
+                q.buf(),
+                k.buf(),
+                v.buf(),
+                q_norm.map_or(q.buf(), vector),
+                k_norm.map_or(q.buf(), vector),
+                &store.rope,
+                &rows,
+            ],
             &[
                 nh as u32,
                 nkv as u32,
@@ -626,6 +644,8 @@ impl QwenOps for QwenGpu {
                 c.rms_norm_eps.to_bits(),
                 (c.rotary_dim / 2) as u32,
                 store.max_pos as u32,
+                plain as u32,
+                if gated { 2 } else { 1 },
             ],
             ((nh + nkv) as u32, t as u32),
         );
@@ -635,6 +655,7 @@ impl QwenOps for QwenGpu {
         // there are 16x16 ones and the KV is f16 (`OPOKAY_ATTN_COOP=0`: the f32 tile kernel).
         if t > TILE_MIN_ROWS
             && hd == 256
+            && gated
             && g.caps.subgroups
             && store.kv.f16
             && self.coop_attention
@@ -662,7 +683,12 @@ impl QwenOps for QwenGpu {
             );
             return o;
         }
-        if t > TILE_MIN_ROWS && hd == 256 && g.caps.subgroups && g.caps.max_workgroup_storage >= ATTN_TILE_BYTES {
+        if t > TILE_MIN_ROWS
+            && hd == 256
+            && gated
+            && g.caps.subgroups
+            && g.caps.max_workgroup_storage >= ATTN_TILE_BYTES
+        {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             g.dispatch(
                 KernelId::QwAttnTile { hd, f16: store.kv.f16 },
@@ -695,14 +721,23 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             KernelId::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
             &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf(), &runs],
-            &[nh as u32, nkv as u32, nsplit as u32, scale.to_bits(), span as u32, first_key as u32, cpr as u32],
+            &[
+                nh as u32,
+                nkv as u32,
+                nsplit as u32,
+                scale.to_bits(),
+                span as u32,
+                first_key as u32,
+                cpr as u32,
+                gated as u32,
+            ],
             ((nkv * nsplit) as u32, (self.runs * cpr) as u32),
         );
         if nsplit > 1 {
             g.dispatch(
                 KernelId::QwAttnCombine,
                 &[o.buf(), po.buf(), pml.buf(), q.buf()],
-                &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
+                &[nh as u32, nkv as u32, nsplit as u32, hd as u32, gated as u32],
                 (nh as u32, t as u32),
             );
         }

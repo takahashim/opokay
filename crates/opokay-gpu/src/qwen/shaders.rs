@@ -289,7 +289,9 @@ pub fn recurrence(cols: usize) -> String {
 /// row's K and V to its KV slot. One workgroup per (head, row), `head_dim <= 256`. The RoPE
 /// table is `[cos | sin][max_pos][half]`. See [`qk_prep`] for the KV in f16.
 const QK_PREP: &str = r#"
-struct P { nh: u32, nkv: u32, hd: u32, eps: f32, half: u32, max_pos: u32, _a: u32, _b: u32 }
+// `plain` 1: no q / k norm (Qwen2); `qw`: the width of a head's row of q in head sizes (2: query and
+// gate, 1: the query alone).
+struct P { nh: u32, nkv: u32, hd: u32, eps: f32, half: u32, max_pos: u32, plain: u32, qw: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> qo: array<f32>;
 @group(0) @binding(1) var<storage, read_write> kc: array<f32>;
@@ -313,7 +315,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let is_q = hh < p.nh;
     let kh = hh - select(p.nh, 0u, is_q);
     var src: u32;
-    if (is_q) { src = (r * p.nh + hh) * 2u * p.hd; } else { src = (r * p.nkv + kh) * p.hd; }
+    if (is_q) { src = (r * p.nh + hh) * p.qw * p.hd; } else { src = (r * p.nkv + kh) * p.hd; }
     var s = 0.0;
     for (var i = li; i < p.hd; i += 256u) {
         var v: f32;
@@ -328,10 +330,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         workgroupBarrier();
     }
     let rr = 1.0 / sqrt(red[0] / f32(p.hd) + p.eps);
-    for (var i = li; i < p.hd; i += 256u) {
-        var w: f32;
-        if (is_q) { w = qn[i]; } else { w = kn[i]; }
-        row[i] = row[i] * rr * (1.0 + w);
+    if (p.plain == 0u) {
+        for (var i = li; i < p.hd; i += 256u) {
+            var w: f32;
+            if (is_q) { w = qn[i]; } else { w = kn[i]; }
+            row[i] = row[i] * rr * (1.0 + w);
+        }
     }
     workgroupBarrier();
     let tab = m.x * p.half;
@@ -403,7 +407,7 @@ pub fn qk_prep(f16: bool) -> String {
 /// range masked: a chunk with none of a row's keys leaves its sums as they were, so that a row
 /// comes out the same, bit for bit, whatever rows it is grouped with.
 const ATTENTION: &str = r#"
-struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, first: u32, cpr: u32, _c: u32 }
+struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, first: u32, cpr: u32, gated: u32 }
 var<immediate> p: P;
 const G: u32 = {G}u;
 const R: u32 = {R}u;
@@ -707,7 +711,7 @@ pub fn attn_tile(hd: usize, f16: bool) -> String {
 /// Merges the `nsplit` partial attentions of each (head, row) of [`ATTENTION`], then the
 /// output gate. One workgroup per (head, row), lane `li` = output dimension.
 pub const ATTN_COMBINE: &str = r#"
-struct P { nh: u32, nkv: u32, nsplit: u32, hd: u32 }
+struct P { nh: u32, nkv: u32, nsplit: u32, hd: u32, gated: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read> po: array<f32>;
@@ -732,8 +736,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         l += pml[at * 2u + 1u] * c;
         acc += po[at * p.hd + li] * c;
     }
-    let gt = qa[(r * p.nh + h) * 2u * p.hd + p.hd + li];
-    o[(r * p.nh + h) * p.hd + li] = acc / l * (1.0 / (1.0 + exp(-gt)));
+    var gate = 1.0;
+    if (p.gated != 0u) { gate = 1.0 / (1.0 + exp(-qa[(r * p.nh + h) * 2u * p.hd + p.hd + li])); }
+    o[(r * p.nh + h) * p.hd + li] = acc / l * gate;
 }
 "#;
 
@@ -742,7 +747,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// on a 32-lane block per (row, head), a lane per key, its maximum and sum by shuffles. The
 /// same groups of rows, the same masking.
 const ATTENTION_SG: &str = r#"
-struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, first: u32, cpr: u32, _c: u32 }
+struct P { nh: u32, nkv: u32, nsplit: u32, scale: f32, span: u32, first: u32, cpr: u32, gated: u32 }
 var<immediate> p: P;
 const G: u32 = {G}u;
 const R: u32 = {R}u;
@@ -884,28 +889,31 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             // are summed at the end)
             ACC_SCALE
             let cnt = min(KC, g1 - c0);
-            for (var k = half; k < cnt; k += 2u) {
-                let vi = slots[k] * kvd + koff + dl;
-                let vv = VREAD2;
-                ACC_ADD
+            // (the lanes past a head size under 256 have no dimensions)
+            if (dl < HD) {
+                for (var k = half; k < cnt; k += 2u) {
+                    let vi = slots[k] * kvd + koff + dl;
+                    let vv = VREAD2;
+                    ACC_ADD
+                }
             }
         }
         workgroupBarrier();
     }
     // (the odd keys' sums to the even keys' lanes, through `qs`)
-    if (half == 1u) {
+    if (half == 1u && dl < HD) {
         HALF_STORE
     }
     workgroupBarrier();
-    if (half == 0u) {
+    if (half == 0u && dl < HD) {
         HALF_ADD
     }
     if (p.nsplit == 1u) {
-        if (half == 0u) {
+        if (half == 0u && dl < HD) {
             OUT
         }
     } else {
-        if (half == 0u) {
+        if (half == 0u && dl < HD) {
             PARTIAL
         }
         if (li < GR) {
@@ -1002,9 +1010,10 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
                 &|j| {
                     let (ri, h) = (j / g, j % g);
                     format!(
-                        "if ({ri}u < nr) {{ let rr = r0 + {ri}u; let hh = h0 + {h}u; let inv = 1.0 / lst[{j}u]; \
-                         for (var t = 0u; t < 2u; t++) {{ let gt = qa[(rr * p.nh + hh) * 2u * HD + HD + dl + t]; \
-                         o[(rr * p.nh + hh) * HD + dl + t] = acc{j}[t] / lst[{j}u] * (1.0 / (1.0 + exp(-gt))); }} }}"
+                        "if ({ri}u < nr) {{ let rr = r0 + {ri}u; let hh = h0 + {h}u; \
+                         for (var t = 0u; t < 2u; t++) {{ var gate = 1.0; \
+                         if (p.gated != 0u) {{ gate = 1.0 / (1.0 + exp(-qa[(rr * p.nh + hh) * 2u * HD + HD + dl + t])); }} \
+                         o[(rr * p.nh + hh) * HD + dl + t] = acc{j}[t] / lst[{j}u] * gate; }} }}"
                     )
                 },
                 "\n            ",
@@ -1112,9 +1121,9 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
                 &|j| {
                     let (ri, h) = (j / g, j % g);
                     format!(
-                        "if ({ri}u < nr) {{ let rr = r0 + {ri}u; let hh = h0 + {h}u; \
-                         let gt = qa[(rr * p.nh + hh) * 2u * HD + HD + li]; \
-                         o[(rr * p.nh + hh) * HD + li] = acc{j} / lst[{j}u] * (1.0 / (1.0 + exp(-gt))); }}"
+                        "if ({ri}u < nr) {{ let rr = r0 + {ri}u; let hh = h0 + {h}u; var gate = 1.0; \
+                         if (p.gated != 0u) {{ gate = 1.0 / (1.0 + exp(-qa[(rr * p.nh + hh) * 2u * HD + HD + li])); }} \
+                         o[(rr * p.nh + hh) * HD + li] = acc{j} / lst[{j}u] * gate; }}"
                     )
                 },
                 "\n        ",

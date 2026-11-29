@@ -620,8 +620,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// `a += b`, or with `period` > 0 (a bias) `a[i] += b[i % period]`.
 pub const ADD: &str = r#"
-struct P { total: u32, _a: u32, _b: u32, _c: u32 }
+struct P { total: u32, period: u32, _b: u32, _c: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> a: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
@@ -629,7 +630,11 @@ var<immediate> p: P;
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let idx = gid.y * nw.x * 256u + gid.x;
-    if (idx < p.total) { a[idx] += b[idx]; }
+    if (idx < p.total) {
+        var j = idx;
+        if (p.period > 0u) { j = idx % p.period; }
+        a[idx] += b[j];
+    }
 }
 "#;
 

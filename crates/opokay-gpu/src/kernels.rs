@@ -949,6 +949,11 @@ mod tests {
             crate::qwen::shaders::attention(6, 256, true, 1, true),
             crate::qwen::shaders::attention(6, 256, true, 4, true),
             crate::qwen::shaders::attention(4, 256, false, 4, true),
+            // (Qwen2.5's 64 and 128: head sizes under 256)
+            crate::qwen::shaders::attention(7, 64, false, 4, false),
+            crate::qwen::shaders::attention(7, 64, true, 1, true),
+            crate::qwen::shaders::attention(7, 64, true, 4, true),
+            crate::qwen::shaders::attention(6, 128, true, 2, true),
             crate::qwen::shaders::qk_prep(true),
             crate::qwen::shaders::recurrence(128),
             crate::qwen::shaders::recurrence(64),

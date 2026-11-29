@@ -68,18 +68,26 @@ pub enum Format {
     Qwen,
     /// Gemma 4 (`<|turn>`, `<|channel>thought`).
     Gemma4,
+    /// Qwen2 / Qwen2.5 (ChatML, no `<think>`; a default system prompt when there is none).
+    Qwen2,
 }
 
 impl Format {
     /// The format of the model `cfg` describes.
     pub fn of(cfg: &crate::Config) -> Self {
-        if cfg.gemma.is_some() { Format::Gemma4 } else { Format::Qwen }
+        if cfg.gemma.is_some() {
+            Format::Gemma4
+        } else if cfg.qwen2 {
+            Format::Qwen2
+        } else {
+            Format::Qwen
+        }
     }
 
     /// The tokens that end a reply.
     pub fn stop_tokens(self) -> &'static [&'static str] {
         match self {
-            Format::Qwen => &["<|im_end|>", "<|endoftext|>"],
+            Format::Qwen | Format::Qwen2 => &["<|im_end|>", "<|endoftext|>"],
             Format::Gemma4 => &["<turn|>", "<eos>"],
         }
     }
@@ -87,7 +95,7 @@ impl Format {
     /// A reply's thinking (if it has one) and answer, both trimmed.
     pub fn split_reasoning(self, text: &str) -> (Option<String>, String) {
         let end = match self {
-            Format::Qwen => "</think>",
+            Format::Qwen | Format::Qwen2 => "</think>",
             Format::Gemma4 => "<channel|>",
         };
         match text.split_once(end) {
@@ -138,8 +146,10 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     if messages.is_empty() {
         bail!("No messages provided.");
     }
-    if opts.format == Format::Gemma4 {
-        return render_gemma4(messages, opts);
+    match opts.format {
+        Format::Gemma4 => return render_gemma4(messages, opts),
+        Format::Qwen2 => return Ok(render_qwen2(messages, opts)),
+        Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
         (true, Effort::XHigh) => XHIGH,
@@ -200,6 +210,38 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
         out += if opts.enable_thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" };
     }
     Ok(out)
+}
+
+/// The system prompt Qwen2.5's template puts first when the conversation has none.
+const QWEN2_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// Qwen2.5's template (its `chat_template` without tools): ChatML, a system turn first (the
+/// default one when there is no system message), every message as it is (not trimmed), no
+/// thinking. A system message after the first is a turn like the others.
+fn render_qwen2(messages: &[Message], opts: &ChatOptions) -> String {
+    let mut out = String::new();
+    let rest = match messages.split_first() {
+        Some((m, rest)) if m.role == Role::System => {
+            out += &format!("<|im_start|>system\n{}<|im_end|>\n", m.content);
+            rest
+        }
+        _ => {
+            out += &format!("<|im_start|>system\n{QWEN2_SYSTEM}<|im_end|>\n");
+            messages
+        }
+    };
+    for m in rest {
+        let role = match m.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        out += &format!("<|im_start|>{role}\n{}<|im_end|>\n", m.content);
+    }
+    if opts.add_generation_prompt {
+        out += "<|im_start|>assistant\n";
+    }
+    out
 }
 
 /// Gemma 4's template (its `chat_template` without tools and media): `<bos>`, a system turn
@@ -275,6 +317,23 @@ mod tests {
         assert_eq!(
             Format::Gemma4.split_reasoning("<|channel>thought\nhmm\n<channel|>Yes."),
             (Some("hmm".to_string()), "Yes.".to_string())
+        );
+    }
+
+    #[test]
+    fn qwen2_turns() {
+        let opts = ChatOptions { format: Format::Qwen2, ..Default::default() };
+        assert_eq!(
+            render(&[Message::user("Hi ")], &opts).unwrap(),
+            format!(
+                "<|im_start|>system\n{QWEN2_SYSTEM}<|im_end|>\n<|im_start|>user\nHi <|im_end|>\n<|im_start|>assistant\n"
+            )
+        );
+        let m = [Message::system("Be brief."), Message::user("Hi"), Message::assistant("Hello"), Message::user("Bye")];
+        assert_eq!(
+            render(&m, &ChatOptions { add_generation_prompt: false, ..opts }).unwrap(),
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nHello<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n"
         );
     }
 

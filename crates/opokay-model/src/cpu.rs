@@ -246,6 +246,12 @@ impl QwenOps for Cpu {
         tensor(x.rows, inter, y)
     }
 
+    fn add_bias(&mut self, x: &mut Tensor, b: &Weight) {
+        let b = b.vec();
+        assert_eq!(x.cols, b.len());
+        x.data.chunks_mut(x.cols).for_each(|row| row.iter_mut().zip(b).for_each(|(a, &b)| *a += b));
+    }
+
     fn scale(&mut self, x: &mut Tensor, s: f32) {
         x.data.iter_mut().for_each(|v| *v *= s);
     }
@@ -335,13 +341,16 @@ impl QwenOps for Cpu {
         q_all: &Tensor,
         k_all: &Tensor,
         v_all: &Tensor,
-        q_norm: &Weight,
-        k_norm: &Weight,
+        q_norm: Option<&Weight>,
+        k_norm: Option<&Weight>,
     ) -> Tensor {
         let c = &store.cfg;
         let (nh, nkv, hd, eps) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rms_norm_eps);
         let (t, kv_dim, meta) = (q_all.rows, nkv * hd, &self.pass.meta);
-        let (q_norm, k_norm) = (q_norm.vec(), k_norm.vec());
+        let (q_norm, k_norm) = (q_norm.map(Weight::vec), k_norm.map(Weight::vec));
+        // (a gate after each head's query, or none)
+        let gated = q_all.cols == nh * 2 * hd;
+        let qw = if gated { 2 * hd } else { hd };
 
         let half = c.rotary_dim / 2;
         let rope = |row: &mut [f32], cos: &[f32], sin: &[f32]| {
@@ -355,7 +364,7 @@ impl QwenOps for Cpu {
         ensure_len(&mut store.k[full], need, store.kv_pages * PAGE * kv_dim);
         ensure_len(&mut store.v[full], need, store.kv_pages * PAGE * kv_dim);
         let mut q = vec![0f32; t * nh * hd];
-        let mut gate = vec![0f32; t * nh * hd];
+        let mut gate = vec![0f32; if gated { t * nh * hd } else { 0 }];
         for ti in 0..t {
             let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
             for (i, &f) in store.inv_freq.iter().enumerate() {
@@ -363,17 +372,25 @@ impl QwenOps for Cpu {
                 (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
             }
             for hh in 0..nh {
-                let src = &q_all.data[(ti * nh + hh) * 2 * hd..(ti * nh + hh + 1) * 2 * hd];
+                let src = &q_all.data[(ti * nh + hh) * qw..(ti * nh + hh + 1) * qw];
                 let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
-                rmsnorm_row(&src[..hd], q_norm, 1.0, eps, dst);
+                match q_norm {
+                    Some(w) => rmsnorm_row(&src[..hd], w, 1.0, eps, dst),
+                    None => dst.copy_from_slice(&src[..hd]),
+                }
                 rope(dst, &cos, &sin);
-                gate[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd].copy_from_slice(&src[hd..]);
+                if gated {
+                    gate[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd].copy_from_slice(&src[hd..]);
+                }
             }
             let at = meta.kv_slot[ti] as usize * kv_dim;
             for hh in 0..nkv {
                 let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
                 let dst = &mut store.k[full][at + hh * hd..at + (hh + 1) * hd];
-                rmsnorm_row(src, k_norm, 1.0, eps, dst);
+                match k_norm {
+                    Some(w) => rmsnorm_row(src, w, 1.0, eps, dst),
+                    None => dst.copy_from_slice(src),
+                }
                 rope(dst, &cos, &sin);
             }
             store.v[full][at..at + kv_dim].copy_from_slice(&v_all.data[ti * kv_dim..(ti + 1) * kv_dim]);
@@ -404,8 +421,10 @@ impl QwenOps for Cpu {
                         *ov += w / sum * vv;
                     }
                 }
-                let g = &gate[idx * hd..(idx + 1) * hd];
-                o.iter_mut().zip(g).for_each(|(ov, &gv)| *ov *= sigmoid(gv));
+                if gated {
+                    let g = &gate[idx * hd..(idx + 1) * hd];
+                    o.iter_mut().zip(g).for_each(|(ov, &gv)| *ov *= sigmoid(gv));
+                }
                 o
             })
             .collect();

@@ -575,3 +575,38 @@ fn coop_attention_matches_the_other_kernels() {
     eprintln!("median row's rel err by layer:{line}");
     assert!(worst < 5e-2, "median row {worst:.2e}");
 }
+
+/// Qwen2.5-0.5B on the GPU as it runs by default (the checkpoint's bf16 as Q8, the integer kernels,
+/// f16 KV) against HF's logits for real text (`tests/golden/qwen2.5-0.5b.forward.json`, torobi's oracle):
+/// the same next token, and the top 10's logits within the quantization's error. (The random-token
+/// prompts of the tests above are a harsher input for a model this small: flat logits, and
+/// `OPOKAY_GPU_TUNED=1` moves them by a few percent.)
+#[test]
+#[ignore]
+fn qwen2_default_gpu_matches_hf() {
+    let Ok(dir) = opokay_core::hub::snapshot("Qwen/Qwen2.5-0.5B") else {
+        eprintln!("no Qwen/Qwen2.5-0.5B; skipping");
+        return;
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/qwen2.5-0.5b.forward.json");
+    let oracle: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut backend = QwenGpu::new(GpuBackend::new().unwrap(), Quant::Auto);
+    backend.kv_f16 = true;
+    let mut model = Model::load(&dir, backend, Options { kv_tokens: 2048, slots: 2, snapshots: 0 }).unwrap();
+    eprintln!("Qwen2.5-0.5B on {}", model.backend.name());
+    for c in oracle["cases"].as_array().unwrap() {
+        let ids: Vec<u32> = c["input_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let mut st = model.new_state().unwrap();
+        let logits = model.forward(&mut st, &ids, false, false).unwrap().logits;
+        model.free_state(st);
+        let top = c["top_logits"].as_array().unwrap();
+        assert_eq!(argmax(&logits) as u64, top[0]["id"].as_u64().unwrap(), "{}: the next token", c["text"]);
+        let mut worst = 0f64;
+        for t in top {
+            let (id, v) = (t["id"].as_u64().unwrap() as usize, t["value"].as_f64().unwrap());
+            worst = worst.max((logits[id] as f64 - v).abs());
+        }
+        eprintln!("{}: worst error of the top 10 logits {worst:.3} (the top one {})", c["text"], top[0]["value"]);
+        assert!(worst < 0.5, "{}: {worst}", c["text"]);
+    }
+}

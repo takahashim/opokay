@@ -208,6 +208,8 @@ pub trait QwenOps {
     fn matmul_glu(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// [`QwenOps::matmul_glu`] with the activation `act`.
     fn matmul_glu_act(&mut self, x: &Self::Tensor, w: &Self::Weight, act: Act) -> Self::Tensor;
+    /// `x += b` on every row (`b`: a vector of `x`'s width).
+    fn add_bias(&mut self, x: &mut Self::Tensor, b: &Self::Weight);
     /// `x *= s`.
     fn scale(&mut self, x: &mut Self::Tensor, s: f32);
     /// The given rows of `x`.
@@ -242,12 +244,14 @@ pub trait QwenOps {
         w: &DeltaNetWeights<Self::Weight>,
     ) -> Self::Tensor;
 
-    /// Gated attention layer `full` (counting full-attention layers only) from its
-    /// projections: `q` `[rows, heads * 2 * head_dim]` (per head the query, then its gate),
-    /// `k` and `v` `[rows, kv_heads * head_dim]`. Normalises and rotates q and k, writes the
-    /// rows' K and V to the arena, attends causally to the keys at positions `first_key..`,
-    /// and returns the gated output `[rows, heads * head_dim]`, the input of the output
-    /// projection. (`first_key` is 0 but for the MTP head, which has no key at position 0.)
+    /// Attention layer `full` (counting full-attention layers only) from its projections: `q`
+    /// `[rows, heads * 2 * head_dim]` (per head the query, then its gate; qwen35) or, without a
+    /// gate, `[rows, heads * head_dim]` (Qwen2), `k` and `v` `[rows, kv_heads * head_dim]`.
+    /// Normalises q and k with their weights (`None`: left as they are), rotates them, writes
+    /// the rows' K and V to the arena, attends causally to the keys at positions `first_key..`,
+    /// and returns the output (times `sigmoid(gate)` with a gate) `[rows, heads * head_dim]`,
+    /// the input of the output projection. (`first_key` is 0 but for the MTP head, which has no
+    /// key at position 0.)
     #[allow(clippy::too_many_arguments)]
     fn gated_attention(
         &mut self,
@@ -257,8 +261,8 @@ pub trait QwenOps {
         q: &Self::Tensor,
         k: &Self::Tensor,
         v: &Self::Tensor,
-        q_norm: &Self::Weight,
-        k_norm: &Self::Weight,
+        q_norm: Option<&Self::Weight>,
+        k_norm: Option<&Self::Weight>,
     ) -> Self::Tensor;
 
     /// Attention layer `layer` (counting attention layers) of `spec` from its projections: `q`

@@ -29,25 +29,21 @@ enum Mixer<W> {
         out: W,
         small: DeltaNetWeights<W>,
     },
+    /// Qwen3.5's gated attention (`q` holds each head's query and gate) and, with `bias` and no
+    /// norms, Qwen2's plain attention.
     Full {
         q: W,
         k: W,
         v: W,
         o: W,
-        q_norm: W,
-        k_norm: W,
+        q_norm: Option<W>,
+        k_norm: Option<W>,
+        /// Qwen2's biases of q, k and v.
+        bias: Option<[W; 3]>,
     },
     /// Gemma 4's attention (`QwenOps::attention`): no output gate; `v` absent in its global
     /// layers (the keys' projection serves).
-    Attn {
-        spec: AttnSpec,
-        q: W,
-        k: W,
-        v: Option<W>,
-        o: W,
-        q_norm: W,
-        k_norm: W,
-    },
+    Attn { spec: AttnSpec, q: W, k: W, v: Option<W>, o: W, q_norm: W, k_norm: W },
 }
 
 /// The MTP head (multi-token prediction): one more decoder layer that predicts the token
@@ -257,6 +253,8 @@ impl<T> Pending<T> {
 struct Source {
     map: HashMap<String, TensorRef>,
     gguf: bool,
+    /// The HF checkpoint's norm weights are used as they are (Qwen2's `w * x`), not as `1 + w`.
+    plain_norm: bool,
 }
 
 impl Source {
@@ -270,10 +268,11 @@ impl Source {
     }
 
     /// An RMSNorm weight as the HF checkpoint has it (the layer computes `1 + w`); llama.cpp's
-    /// converter adds the 1 to the stored weight, so it is taken off again.
+    /// converter adds the 1 to the stored weight, and Qwen2's weight is the factor itself, so
+    /// the 1 is taken off again.
     fn norm(&self, hf: &str, gg: &str) -> Result<Vec<f32>> {
         let mut v = self.vec(hf, gg)?;
-        if self.gguf {
+        if self.gguf || self.plain_norm {
             v.iter_mut().for_each(|x| *x -= 1.0);
         }
         Ok(v)
@@ -294,11 +293,13 @@ impl<B: QwenOps> Model<B> {
             let cfg = Config::from_hf_json(&std::fs::read_to_string(path.join("config.json"))?)?;
             let w = Weights::open(path)?;
             let map = w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
-            Self::build(cfg, Source { map, gguf: false }, backend, opts)
+            let plain_norm = cfg.qwen2;
+            Self::build(cfg, Source { map, gguf: false, plain_norm }, backend, opts)
         } else {
             let g = Gguf::open(path)?;
             let cfg = Config::from_gguf(&g)?;
-            Self::build(cfg, Source { map: g.tensors.into_iter().collect(), gguf: true }, backend, opts)
+            let map = g.tensors.into_iter().collect();
+            Self::build(cfg, Source { map, gguf: true, plain_norm: false }, backend, opts)
         }
     }
 
@@ -309,7 +310,7 @@ impl<B: QwenOps> Model<B> {
             count(t);
             b.load_matrix(t)
         };
-        let hf = "model.language_model.";
+        let hf = if cfg.qwen2 { "model." } else { "model.language_model." };
         let embed_t = s.get(&format!("{hf}embed_tokens.weight"), "token_embd.weight")?;
         ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
         let embed = b.load_embedding(embed_t)?;
@@ -438,13 +439,23 @@ impl<B: QwenOps> Model<B> {
                         m(&mut b, "self_attn.v_proj.weight", "attn_v.weight")?,
                         m(&mut b, "self_attn.o_proj.weight", "attn_output.weight")?,
                     );
-                    Mixer::Full {
-                        q,
-                        k,
-                        v,
-                        o,
-                        q_norm: b.load_vector(&norm("self_attn.q_norm.weight", "attn_q_norm.weight")?)?,
-                        k_norm: b.load_vector(&norm("self_attn.k_norm.weight", "attn_k_norm.weight")?)?,
+                    if cfg.qwen2 {
+                        let bias = [
+                            b.load_vector(&vec("self_attn.q_proj.bias", "")?)?,
+                            b.load_vector(&vec("self_attn.k_proj.bias", "")?)?,
+                            b.load_vector(&vec("self_attn.v_proj.bias", "")?)?,
+                        ];
+                        Mixer::Full { q, k, v, o, q_norm: None, k_norm: None, bias: Some(bias) }
+                    } else {
+                        Mixer::Full {
+                            q,
+                            k,
+                            v,
+                            o,
+                            q_norm: Some(b.load_vector(&norm("self_attn.q_norm.weight", "attn_q_norm.weight")?)?),
+                            k_norm: Some(b.load_vector(&norm("self_attn.k_norm.weight", "attn_k_norm.weight")?)?),
+                            bias: None,
+                        }
                     }
                 }
             };
@@ -589,7 +600,7 @@ impl<B: QwenOps> Model<B> {
             let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
             w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect()
         };
-        let src = Source { map, gguf };
+        let src = Source { map, gguf, plain_norm: false };
         let (p, g) = ("mtp.layers.0.".to_string(), format!("blk.{}.", self.cfg.num_layers()));
         let get = |hf: &str, gg: &str| src.get(hf, gg);
         let layer = |hf: &str, gg: &str| src.get(&format!("{p}{hf}"), &format!("{g}{gg}"));
@@ -771,7 +782,7 @@ impl<B: QwenOps> Model<B> {
         b.add_assign(&mut y, &yh);
         let n1 = b.rmsnorm(&y, &m.in_norm, eps);
         let (q, k, v) = (b.matmul(&n1, &m.q), b.matmul(&n1, &m.k), b.matmul(&n1, &m.v));
-        let att = b.gated_attention(&mut self.store, self.mtp_full, 1, &q, &k, &v, &m.q_norm, &m.k_norm);
+        let att = b.gated_attention(&mut self.store, self.mtp_full, 1, &q, &k, &v, Some(&m.q_norm), Some(&m.k_norm));
         let a = b.matmul(&att, &m.o);
         let n2 = b.add_rmsnorm(&mut y, &a, &m.post_norm, eps);
         let act = b.matmul_glu(&n2, &m.gate_up);
@@ -795,10 +806,17 @@ impl<B: QwenOps> Model<B> {
     /// 64; see [`CANDIDATES`]). Every row's full logits (perplexity, comparisons) need
     /// [`Model::set_two_stage_head`]`(false)`.
     pub fn enable_two_stage_head(&mut self) -> Result<()> {
+        ensure!(self.two_stage_head_fits(), "the two-stage head needs a hidden size that is a multiple of 256");
         let t = self.head_t.requantize(opokay_core::ggml::GgmlType::Q2K)?;
         self.coarse_head = Some(self.backend.load_matrix(&t)?);
         self.two_stage = true;
         Ok(())
+    }
+
+    /// Whether the output matrix can have a coarse (Q2_K) copy: its rows must be whole blocks of 256
+    /// (Qwen2.5-0.5B's hidden size, 896, is not).
+    pub fn two_stage_head_fits(&self) -> bool {
+        self.head_t.shape[1].is_multiple_of(256)
     }
 
     /// Whether the logits are computed in two stages (the coarse copy stays for the drafts).
@@ -1256,9 +1274,15 @@ impl<B: QwenOps> Model<B> {
                         lin += 1;
                         b.matmul(&core, out)
                     }
-                    Mixer::Full { q, k, v, o, q_norm, k_norm } => {
-                        let (q, k, v) = (b.matmul(&n, q), b.matmul(&n, k), b.matmul(&n, v));
-                        let att = b.gated_attention(&mut self.store, full, 0, &q, &k, &v, q_norm, k_norm);
+                    Mixer::Full { q, k, v, o, q_norm, k_norm, bias } => {
+                        let (mut q, mut k, mut v) = (b.matmul(&n, q), b.matmul(&n, k), b.matmul(&n, v));
+                        if let Some([qb, kb, vb]) = bias {
+                            b.add_bias(&mut q, qb);
+                            b.add_bias(&mut k, kb);
+                            b.add_bias(&mut v, vb);
+                        }
+                        let att =
+                            b.gated_attention(&mut self.store, full, 0, &q, &k, &v, q_norm.as_ref(), k_norm.as_ref());
                         full += 1;
                         b.matmul(&att, o)
                     }

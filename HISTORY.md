@@ -2237,3 +2237,56 @@ XeFlash (Intel Arc B60 の Qwen3.8-27B のエンジン) の長い文脈の atten
   半分ずつ) ので丸めが変わり、近い候補で別の方を選ぶことがある。CPU との差 (`long_context_decode_matches_cpu`、0.8B、1,500 トークン
   の後) は変更前と同じ 1.5〜1.8e-6。
 - 最初の比較では `opokay` を作り直し忘れ (examples とテストだけ作っていた)、変更前どうしを比べていた。
+
+### 8.78 Qwen2.5 (architecture `qwen2`) を読む (2026-11-29、issue #2)
+
+Ruby の LoRA fine-tuning を Python なしで動かすため、torobi (MLX) が merge して書く HF の配置 (`model.safetensors`、
+`config.json`、`tokenizer.json`) の Qwen2.5-Coder-0.5B を opokay で生成できるようにした。確かめたのは Qwen/Qwen2.5-0.5B (base)。
+Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、sliding window、速さの詰めはやっていない。
+
+- 設定 (`Config::from_hf_qwen2`、`Config::qwen2`): `model_type: "qwen2"`。層はすべて attention (`LayerKind::Full`)、`head_dim` は
+  `hidden_size / heads` (あれば `head_dim`)、RoPE は head 全体 (`rotary_dim = head_dim`)、`rope_theta` はトップか `rope_parameters`。
+  `use_sliding_window: true`、`hidden_act` が silu でないもの、`rope_scaling` が default でないものは断る。
+- モデル: qwen35 の full attention 層との違いは、q / k / v に bias がある (o にはない)、q / k の norm がない、出力のゲートがない、
+  norm の重みが `1 + w` ではなく `w` そのもの (HF の Qwen2RMSNorm)。`Mixer::Full` に `bias` を足し、q / k の norm は `Option`
+  に (`QwenOps::gated_attention` の `q_norm` / `k_norm` が `Option`、ゲートの有無は q の幅が `heads * 2 * head_dim` かで決める)。
+  bias は新しい演算 `QwenOps::add_bias` で行列積の後に足す。norm は `Source::plain_norm` で読み込み時に 1 を引き、既存の
+  `rmsnorm` (`1 + w`) をそのまま使う。`tie_word_embeddings: true` は埋め込みの表をそのまま出力行列に使う (qwen35 の 0.8B と同じ)。
+  テンソル名は `model.layers.N...` (qwen35 の `model.language_model.layers.N...` と違う)。
+- チャット (`Format::Qwen2`、`render_qwen2`): ChatML、`<think>` なし、停止は `<|im_end|>` と `<|endoftext|>`。system がなければ既定の
+  `You are Qwen, created by Alibaba Cloud. You are a helpful assistant.` を入れ、内容は trim しない。HF の Qwen2.5-0.5B-Instruct の
+  テンプレートの出力と文字列とトークンで一致 (11 の会話、`tests/golden/qwen2_chat.jsonl`、生成は `gen_chat_qwen2.py`)。
+  サーバは思考の終わりがないモデルでは返答を推論に回さない (`Splitter`)。
+- GPU: bias は `Add` カーネルに周期 (`period`) を足して (`a[i] += b[i % period]`)。`qw_qk_prep` は q / k の norm を飛ばせて (`plain`)、
+  q の行の幅を取る (`qw`)。`qw_attention` と `qw_attn_combine` はゲートを `gated` で切る (ゲートありのときの式は同じ)。
+  prefill のタイル版 (`attn_tile`、HD 256 固定) と行列コア版は `gated` かつ `hd == 256` でだけ通る。
+- head_dim 64 で見つけた不具合: subgroup 版の `qw_attention` (`_sg`) は V の 256 次元を 128 レーンが 2 次元ずつ受け持つ前提で、
+  head_dim が 256 より小さいと `dl >= HD` のレーンが `o` の他のヘッドの出力と workgroup メモリの `qs` の外に書いていた (qwen35 は
+  head_dim 256 しかなく、これまで通らなかった)。`dl < HD` のレーンだけが V を足し、書くように直した (256 では何も変わらない)。
+  `qwen_kernels_parse_and_validate` に head_dim 64 と 128 を足した。
+- 2 段の出力 (`--exact-head` の逆) は Q2_K で行が 256 の倍数でなければ作れず (hidden 896 は 3.5 ブロック)、`opokay chat` が
+  「Q2K needs rows of whole blocks of 256」で止まった。`Model::two_stage_head_fits` で、合わなければ厳密な logits にする (メッセージを 1 行)。
+
+確認 (この機械、Radeon 780M、Vulkan):
+
+- CPU の f32 が HF と一致 (`tests/qwen2.rs`、torobi の `test/oracle/qwen2.5-0.5b.forward.json` を `tests/golden/` に写した。
+  transformers 5.16.1、f32、CPU): 最終 norm 後の隠れ状態の最大誤差 (最大値に対して) 1.4e-5 と 1.1e-5、上位 10 の logits の誤差
+  7.3e-5、次のトークンも同じ。oracle の `input_ids` は 8 トークンで切れている (日本語の入力は HF でも 11 トークン)。テストは
+  oracle の ids が encode の先頭と一致することを見る。
+- GPU と CPU (`OPOKAY_QWEN35=<Qwen2.5-0.5B のディレクトリ> cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored
+  --test-threads 1`): f32 のカーネルで `gpu_matches_cpu` (40 行の隠れ状態の層ごとの誤差 2.5e-6 以下、logits 4.3e-6、全位置の argmax
+  と greedy 16 トークンが同じ、130 行をまたぐ分割とデコード 1〜2e-6)、`long_context_decode_matches_cpu` (1,500 トークンの後 1〜2e-6)、
+  `chunked_prefill`、`two_sequences_in_one_pass`、`rows_of_a_pass_match_one_at_a_time` (全 logits が同じビット)、`resumed_from_a_snapshot`、
+  `rollback` が通る。`OPOKAY_KV_F16=1` では 1e-3 前後 (f16 の KV の丸め)。`OPOKAY_GPU_TUNED=1` (既定の経路) は random の
+  トークン列で logits が 6.6e-2 (qwen35 0.8B は 3.0e-2) と、テストの許容 5e-2 を超える。f32 の経路が 1e-6 で合うので量子化の
+  誤差と読み、実文の確認は新しいテスト `qwen2_default_gpu_matches_hf` (既定の経路を HF の oracle と比べる): 次のトークンが
+  同じで、上位 10 の logits の誤差は 0.09 と 0.25 (最大の logit は 15.7 と 19.2)。
+- qwen35 0.8B の `qwen_vs_cpu` (6 テスト) と `opokay-model` の golden は変わらず通る。
+- `opokay chat` (greedy、`<|im_start|>` の後に base モデル): CPU は HF の greedy と同じ (`Assistant` の繰り返し)、GPU は別の語から
+  始まる。HF の上位 2 つの logits が 13.828 (`Assistant`) と 13.819 (`You`) と僅差で、量子化で入れ替わっただけ。GPU は
+  チャットで約 100 tok/s、CPU は約 48 tok/s (どちらも 40 トークンの 1 回きり)。`opokay serve` は返答を content に返す。
+- 未確認: Mac (Metal) の `qwen_vs_cpu` (wgpu の Metal と `OPOKAY_DEVICE=metal`)。この機械は Linux だけで、Apple の行列積
+  (`msl::gemv2`、`msl::gemm`) と `Add` / prep / attention の WGSL の Metal への変換は通していない (naga の検証と wasm の
+  `cargo check` は通る)。Mac で上の `qwen_vs_cpu` を 2 通り (wgpu の Metal と `OPOKAY_DEVICE=metal`) 動かす必要がある。
+- Qwen2.5-0.5B 以外 (1.5B 以上は head_dim 128、hidden が 256 の倍数) は動かしていない。subgroup の f16 のカーネルは head_dim が
+  32 の倍数を前提にする (64 と 128 は通る)。
