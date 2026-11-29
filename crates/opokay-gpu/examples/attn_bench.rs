@@ -21,9 +21,13 @@ fn main() {
     // (`CUT=v`: without the V loop, `k`: without the K loop, to see what each takes)
     let cut = std::env::var("CUT").unwrap_or_default();
     let edit = |s: String| {
+        let before = s.clone();
         let mut s = s;
         if cut.contains('v') {
-            s = s.replace("for (var k = 0u; k < cnt; k++) {", "for (var k = 0u; k < 0u; k++) {");
+            // (the subgroup kernel's V loop takes every other key)
+            s = s
+                .replace("for (var k = 0u; k < cnt; k++) {", "for (var k = 0u; k < 0u; k++) {")
+                .replace("for (var k = half; k < cnt; k += 2u) {", "for (var k = half; k < 0u; k += 2u) {");
         }
         if cut.contains('u') {
             s = s.replace("k + 4u <= cnt", "k + 4u <= 0u");
@@ -39,8 +43,12 @@ fn main() {
         }
         // (`WGS=N`: about N workgroups' splits instead of 256)
         if let Ok(n) = std::env::var("WGS") {
-            s = s.replace("min((256u + nkv - 1u) / nkv", &format!("min(({n}u + nkv - 1u) / nkv"));
+            s = s
+                .replace("min((256u + nkv - 1u) / nkv", &format!("min(({n}u + nkv - 1u) / nkv"))
+                .replace("min((SG_WGS + nkv - 1u) / nkv", &format!("min(({n}u + nkv - 1u) / nkv"));
         }
+        // (a knob that matched nothing would only look like a result)
+        assert!(cut.is_empty() && std::env::var("WGS").is_err() || s != before, "CUT / WGS matched nothing");
         s
     };
     let wgs: usize =

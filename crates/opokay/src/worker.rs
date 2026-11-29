@@ -46,7 +46,9 @@ use crate::doc::{self, Section};
 use crate::load::{OnModel, with_model};
 
 /// The version of the requests and answers.
-const PROTOCOL: u32 = 1;
+///
+/// 2: the `tokenize` op, and `generation_prompt` of `render`.
+const PROTOCOL: u32 = 2;
 
 /// Writes a line of JSON to stdout.
 fn emit(v: Value) {
@@ -65,7 +67,7 @@ type Line = std::result::Result<Value, String>;
 /// The model's chat format, from its configuration (without the weights).
 fn format_of(model: &Path) -> Result<Format> {
     let cfg = if model.is_dir() {
-        Config::from_hf_json(&std::fs::read_to_string(model.join("config.json")).context("reading config.json")?)?
+        Config::from_hf_dir(model)?
     } else {
         Config::from_gguf(&opokay_core::gguf::Gguf::open(model)?)?
     };
@@ -78,9 +80,7 @@ pub fn run(load: &LoadArgs) -> Result<()> {
     let (tx, rx) = channel::<Line>();
     std::thread::spawn(move || read_stdin(tx));
     let name = load.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-    emit(
-        json!({"event": "ready", "protocol": PROTOCOL, "model": name, "format": format!("{format:?}").to_lowercase()}),
-    );
+    emit(json!({"event": "ready", "protocol": PROTOCOL, "model": name, "format": format.name()}));
     let ctx = Ctx { tok, format };
     // Before the model: what needs only the tokenizer, until `load`.
     while let Ok(line) = rx.recv() {
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn tokenize_is_encode() {
         let Some(ctx) = qwen2() else { return eprintln!("skipped: no Qwen/Qwen2.5-0.5B in the HF cache") };
-        assert_eq!(ctx.format, Format::Qwen2);
+        assert!(matches!(ctx.format, Format::Qwen2 { system: Some(_) }), "{:?}", ctx.format);
         let texts = ["", "こんにちは", "<|im_start|>user\nhi<|im_end|>", "a  \n\n b"];
         let got = ctx.tokenize(&json!({"texts": texts})).unwrap();
         let want: Vec<Vec<u32>> = texts.iter().map(|t| ctx.tok.encode(t)).collect();

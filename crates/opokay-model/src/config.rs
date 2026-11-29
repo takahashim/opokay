@@ -1,5 +1,7 @@
 //! The `qwen35` configuration, from an HF `config.json` or from GGUF metadata.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail, ensure};
 use opokay_core::gguf::{Gguf, Value as Meta};
 use serde_json::Value;
@@ -87,6 +89,9 @@ pub struct Config {
     /// (no output gate, no q/k norms, a bias on q, k and v) and an MLP, with the norms' weights
     /// used as they are (not as `1 + w`).
     pub qwen2: bool,
+    /// Qwen2: what the chat template puts in a system turn when the conversation has none
+    /// ([`Config::from_hf_dir`] reads it from the checkpoint's template; leaked, once per load).
+    pub qwen2_system: Option<&'static str>,
 }
 
 impl Config {
@@ -116,6 +121,34 @@ impl Config {
             ensure!(m.used >= 1 && m.used <= m.experts, "bad expert counts {m:?}");
         }
         Ok(())
+    }
+
+    /// From an HF checkpoint's directory: its `config.json`, and for Qwen2 the default system prompt
+    /// of its chat template (`tokenizer_config.json`'s `chat_template`, or `chat_template.jinja`;
+    /// a template with none gives no system turn, and a checkpoint with no template, such as a
+    /// merged fine-tune, Qwen2.5's).
+    pub fn from_hf_dir(dir: &Path) -> Result<Self> {
+        let mut cfg =
+            Self::from_hf_json(&std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?)?;
+        if cfg.qwen2 {
+            let from_config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| match v.get("chat_template")? {
+                    Value::String(s) => Some(s.clone()),
+                    // (named templates: the default one)
+                    Value::Array(l) => l
+                        .iter()
+                        .find(|t| t.get("name").and_then(Value::as_str) == Some("default"))
+                        .and_then(|t| t.get("template")?.as_str().map(str::to_string)),
+                    _ => None,
+                });
+            let template = from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok());
+            if let Some(t) = template {
+                cfg.qwen2_system = crate::chat::qwen2_default_system(&t).map(|s| &*Box::leak(s.into_boxed_str()));
+            }
+        }
+        Ok(cfg)
     }
 
     /// From an HF `config.json` (`text_config` of a `Qwen3_5ForConditionalGeneration`, or a
@@ -173,6 +206,7 @@ impl Config {
             moe,
             gemma: None,
             qwen2: false,
+            qwen2_system: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -204,8 +238,13 @@ impl Config {
             .context("config.json: rope_theta missing")?;
         let heads = u("num_attention_heads")?;
         let hidden = u("hidden_size")?;
-        ensure!(hidden.is_multiple_of(heads), "hidden_size is not a multiple of the heads");
-        let head_dim = t.get("head_dim").and_then(Value::as_u64).map_or(hidden / heads, |v| v as usize);
+        let head_dim = match t.get("head_dim").and_then(Value::as_u64) {
+            Some(d) => d as usize,
+            None => {
+                ensure!(hidden.is_multiple_of(heads), "hidden_size is not a multiple of the heads");
+                hidden / heads
+            }
+        };
         let cfg = Config {
             hidden_size: hidden,
             intermediate_size: u("intermediate_size")?,
@@ -228,6 +267,7 @@ impl Config {
             moe: None,
             gemma: None,
             qwen2: true,
+            qwen2_system: Some(crate::chat::QWEN2_SYSTEM),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -290,6 +330,7 @@ impl Config {
             moe,
             gemma: None,
             qwen2: false,
+            qwen2_system: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -374,6 +415,7 @@ impl Config {
                 logit_softcap: num("final_logit_softcapping").unwrap_or(0.0) as f32,
             }),
             qwen2: false,
+            qwen2_system: None,
         };
         cfg.validate()?;
         Ok(cfg)

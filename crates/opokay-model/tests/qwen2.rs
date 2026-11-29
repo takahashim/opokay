@@ -35,7 +35,7 @@ fn config_of_qwen2_5_0_5b() {
     assert_eq!((cfg.hidden_size, cfg.num_layers(), cfg.num_heads, cfg.num_kv_heads), (896, 24, 14, 2));
     assert_eq!((cfg.head_dim, cfg.rotary_dim, cfg.intermediate_size, cfg.vocab_size), (64, 64, 4864, 151936));
     assert_eq!((cfg.rope_theta, cfg.rms_norm_eps), (1e6, 1e-6));
-    assert_eq!(Format::of(&cfg), Format::Qwen2);
+    assert!(matches!(Format::of(&cfg), Format::Qwen2 { system: Some(_) }));
 }
 
 #[test]
@@ -110,6 +110,8 @@ fn matches_hf() {
 fn chat_template_matches_hf() {
     let Some(dir) = snapshot("Qwen/Qwen2.5-0.5B-Instruct", "tokenizer.json") else { return };
     let tok = Tokenizer::from_hf_json(&std::fs::read_to_string(dir.join("tokenizer.json")).unwrap()).unwrap();
+    // (the default system prompt comes from the checkpoint's own template)
+    let cfg = Config::from_hf_dir(&dir).unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/qwen2_chat.jsonl");
     let mut n = 0;
     for line in std::fs::read_to_string(path).unwrap().lines() {
@@ -128,7 +130,7 @@ fn chat_template_matches_hf() {
             })
             .collect();
         let opts = opokay_model::ChatOptions {
-            format: Format::Qwen2,
+            format: Format::of(&cfg),
             add_generation_prompt: c["add_generation_prompt"].as_bool().unwrap(),
             ..Default::default()
         };

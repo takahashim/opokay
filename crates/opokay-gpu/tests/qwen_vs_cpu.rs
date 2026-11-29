@@ -584,8 +584,10 @@ fn coop_attention_matches_the_other_kernels() {
 #[test]
 #[ignore]
 fn qwen2_default_gpu_matches_hf() {
-    let Ok(dir) = opokay_core::hub::snapshot("Qwen/Qwen2.5-0.5B") else {
-        eprintln!("no Qwen/Qwen2.5-0.5B; skipping");
+    let Some(dir) =
+        opokay_core::hub::snapshot("Qwen/Qwen2.5-0.5B").ok().filter(|d| d.join("model.safetensors").exists())
+    else {
+        eprintln!("no Qwen/Qwen2.5-0.5B (with its weights); skipping");
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/qwen2.5-0.5b.forward.json");

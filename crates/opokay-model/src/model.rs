@@ -290,7 +290,7 @@ impl<B: QwenOps> Model<B> {
     /// A model from an HF checkpoint directory (`config.json` and safetensors) or a GGUF file.
     pub fn load(path: &Path, backend: B, opts: Options) -> Result<Self> {
         if path.is_dir() {
-            let cfg = Config::from_hf_json(&std::fs::read_to_string(path.join("config.json"))?)?;
+            let cfg = Config::from_hf_dir(path)?;
             let w = Weights::open(path)?;
             let map = w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
             let plain_norm = cfg.qwen2;

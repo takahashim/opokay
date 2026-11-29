@@ -68,8 +68,10 @@ pub enum Format {
     Qwen,
     /// Gemma 4 (`<|turn>`, `<|channel>thought`).
     Gemma4,
-    /// Qwen2 / Qwen2.5 (ChatML, no `<think>`; a default system prompt when there is none).
-    Qwen2,
+    /// Qwen2 / Qwen2.5 (ChatML, no `<think>`). `system` is what the template puts in a system turn
+    /// when the conversation has none (`None`: no system turn); it is read from the checkpoint's
+    /// template once and kept for the life of the process (`Config::from_hf_dir`).
+    Qwen2 { system: Option<&'static str> },
 }
 
 impl Format {
@@ -78,16 +80,25 @@ impl Format {
         if cfg.gemma.is_some() {
             Format::Gemma4
         } else if cfg.qwen2 {
-            Format::Qwen2
+            Format::Qwen2 { system: cfg.qwen2_system }
         } else {
             Format::Qwen
+        }
+    }
+
+    /// Its name, as a program reading the worker's `ready` sees it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Qwen => "qwen",
+            Format::Gemma4 => "gemma4",
+            Format::Qwen2 { .. } => "qwen2",
         }
     }
 
     /// The tokens that end a reply.
     pub fn stop_tokens(self) -> &'static [&'static str] {
         match self {
-            Format::Qwen | Format::Qwen2 => &["<|im_end|>", "<|endoftext|>"],
+            Format::Qwen | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
             Format::Gemma4 => &["<turn|>", "<eos>"],
         }
     }
@@ -95,7 +106,9 @@ impl Format {
     /// A reply's thinking (if it has one) and answer, both trimmed.
     pub fn split_reasoning(self, text: &str) -> (Option<String>, String) {
         let end = match self {
-            Format::Qwen | Format::Qwen2 => "</think>",
+            // (no thinking: a `</think>` in the text is the text's)
+            Format::Qwen2 { .. } => return (None, text.trim().to_string()),
+            Format::Qwen => "</think>",
             Format::Gemma4 => "<channel|>",
         };
         match text.split_once(end) {
@@ -148,7 +161,7 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     }
     match opts.format {
         Format::Gemma4 => return render_gemma4(messages, opts),
-        Format::Qwen2 => return Ok(render_qwen2(messages, opts)),
+        Format::Qwen2 { system } => return Ok(render_qwen2(messages, opts, system)),
         Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
@@ -212,13 +225,28 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     Ok(out)
 }
 
-/// The system prompt Qwen2.5's template puts first when the conversation has none.
-const QWEN2_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+/// The system prompt Qwen2.5's template puts first when the conversation has none (what a
+/// checkpoint with no template of its own, such as a merged fine-tune, gets).
+pub const QWEN2_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
 
-/// Qwen2.5's template (its `chat_template` without tools): ChatML, a system turn first (the
-/// default one when there is no system message), every message as it is (not trimmed), no
+/// The system prompt a Qwen2-family `chat_template` puts first when the conversation has none: the
+/// text of a `'<|im_start|>system\n...<|im_end|>\n'` literal (not the one that continues with the
+/// message's content). `None` when the template has no such literal.
+pub fn qwen2_default_system(template: &str) -> Option<String> {
+    const OPEN: &str = "<|im_start|>system\\n";
+    const CLOSE: &str = "<|im_end|>\\n";
+    template.match_indices(OPEN).find_map(|(at, _)| {
+        let rest = &template[at + OPEN.len()..];
+        let text = &rest[..rest.find(CLOSE)?];
+        // (a quote ends the literal: that one goes on with `+ messages[0]['content']`)
+        (!text.contains(['\'', '"'])).then(|| text.replace("\\n", "\n"))
+    })
+}
+
+/// A Qwen2-family template (its `chat_template` without tools): ChatML, a system turn first (the
+/// `default` one when there is no system message), every message as it is (not trimmed), no
 /// thinking. A system message after the first is a turn like the others.
-fn render_qwen2(messages: &[Message], opts: &ChatOptions) -> String {
+fn render_qwen2(messages: &[Message], opts: &ChatOptions, default: Option<&str>) -> String {
     let mut out = String::new();
     let rest = match messages.split_first() {
         Some((m, rest)) if m.role == Role::System => {
@@ -226,7 +254,9 @@ fn render_qwen2(messages: &[Message], opts: &ChatOptions) -> String {
             rest
         }
         _ => {
-            out += &format!("<|im_start|>system\n{QWEN2_SYSTEM}<|im_end|>\n");
+            if let Some(s) = default {
+                out += &format!("<|im_start|>system\n{s}<|im_end|>\n");
+            }
             messages
         }
     };
@@ -322,7 +352,7 @@ mod tests {
 
     #[test]
     fn qwen2_turns() {
-        let opts = ChatOptions { format: Format::Qwen2, ..Default::default() };
+        let opts = ChatOptions { format: Format::Qwen2 { system: Some(QWEN2_SYSTEM) }, ..Default::default() };
         assert_eq!(
             render(&[Message::user("Hi ")], &opts).unwrap(),
             format!(
@@ -335,6 +365,26 @@ mod tests {
             "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
              <|im_start|>assistant\nHello<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n"
         );
+    }
+
+    #[test]
+    fn qwen2_without_a_default_system_or_thinking() {
+        let opts = ChatOptions { format: Format::Qwen2 { system: None }, ..Default::default() };
+        assert_eq!(
+            render(&[Message::user("Hi")], &opts).unwrap(),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(opts.format.split_reasoning("a </think> b"), (None, "a </think> b".to_string()));
+    }
+
+    #[test]
+    fn default_system_of_a_template() {
+        let qwen25 = r#"{%- else %}{{- '<|im_start|>system\nYou are Qwen. Be kind.<|im_end|>\n' }}{%- endif %}"#;
+        let with_content = r#"{{- '<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n' }}"#;
+        assert_eq!(qwen2_default_system(qwen25).as_deref(), Some("You are Qwen. Be kind."));
+        assert_eq!(qwen2_default_system(&format!("{with_content}{qwen25}")).as_deref(), Some("You are Qwen. Be kind."));
+        assert_eq!(qwen2_default_system(with_content), None);
+        assert_eq!(qwen2_default_system(""), None);
     }
 
     #[test]

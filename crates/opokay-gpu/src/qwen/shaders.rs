@@ -936,7 +936,9 @@ pub const SG_WGS: usize = 96;
 pub fn attention_bytes(g: usize, hd: usize, r: usize, sg: bool) -> u32 {
     let gr = g * r;
     let part = if sg { gr * 32 } else { gr * 256 };
-    ((gr * hd + part + gr * 32 + 3 * gr + 2 * r + 32) * 4) as u32
+    // (the weights of a chunk's 32 keys: with subgroups, `GR` rounded up to a multiple of 4 each)
+    let pw = if sg { gr.div_ceil(4) * 4 * 32 } else { gr * 32 };
+    ((gr * hd + part + pw + 3 * gr + 2 * r + 32) * 4) as u32
 }
 
 /// The rows a group of [`attention`] takes (4, or fewer where the workgroup memory is less).
@@ -949,6 +951,8 @@ pub fn attention_rows(g: usize, hd: usize, sg: bool, max_workgroup_storage: u32)
 /// KV arena in f32 or f16 pairs.
 pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
     assert!(hd <= 256 && hd.is_multiple_of(8) && r >= 1);
+    // (the f16 subgroup kernel's K loop takes 32 dimensions a step)
+    assert!(!(sg && f16) || hd.is_multiple_of(32), "head size {hd} with f16 KV and subgroups: a multiple of 32");
     let gr = g * r;
     let (decl, vread) =
         if f16 { ("array<u32>", "unpack2x16float(vc[vi / 2u])[vi & 1u]") } else { ("array<f32>", "vc[vi]") };

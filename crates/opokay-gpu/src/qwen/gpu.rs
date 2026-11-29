@@ -233,8 +233,8 @@ impl QwenOps for QwenGpu {
         // (the attention and DeltaNet kernels are compiled here, not on first use: Gemma 4's
         // took 38 ms of its first prefill of 4,096 rows, HISTORY 8.45)
         ensure!(
-            cfg.head_dim <= 256 && cfg.head_dim.is_multiple_of(8),
-            "head_dim {} (at most 256, a multiple of 8)",
+            cfg.head_dim <= 256 && cfg.head_dim.is_multiple_of(32),
+            "head_dim {} (at most 256, a multiple of 32: the f16 subgroup kernel reads 32 dimensions a step)",
             cfg.head_dim
         );
         ensure!(cfg.lin_k_dim == 128 && cfg.lin_v_dim == 128, "the recurrence is written for 128x128 states");
@@ -617,7 +617,8 @@ impl QwenOps for QwenGpu {
         let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
         // (each head's query and gate, or the query alone: Qwen2's, with no q / k norms)
         let gated = q.cols == nh * 2 * hd;
-        let plain = q_norm.is_none() || k_norm.is_none();
+        assert_eq!(q_norm.is_some(), k_norm.is_some(), "q and k are normed both or neither");
+        let plain = q_norm.is_none();
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
         let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));

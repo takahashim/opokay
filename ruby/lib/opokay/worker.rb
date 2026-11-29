@@ -16,7 +16,7 @@ module Opokay
   #     r.text
   #   end
   class Worker
-    PROTOCOL = 1
+    PROTOCOL = 2
 
     # What a reply gave (the worker's `done`).
     Result = Data.define(:text, :reasoning, :stop, :prompt_tokens, :reused_tokens, :output_tokens,

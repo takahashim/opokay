@@ -2305,3 +2305,20 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
   作った。`tests/qwen2.rs::encodes_like_hf`)。worker に直接渡した 3 つのテキストも HF と同じ ids。`generation_prompt: false` の描画は
   `apply_chat_template(add_generation_prompt=False)` と一致 (8.78 の `qwen2_chat.jsonl` の 3 つの会話、worker の単体テスト
   `render_without_the_generation_prompt`)。Ruby の `Worker#tokenize` と `render(generation_prompt:)` を足し、`test_worker.rb` で確かめた。
+
+### 8.80 レビューの修正: Qwen2 の既定の system をテンプレートから読む ほか (2026-11-29)
+
+8.78 と 8.79 のレビューで見つかったものを直した。
+
+- Qwen2 の既定の system プロンプトは、チェックポイントの chat template (`tokenizer_config.json` の `chat_template`、または
+  `chat_template.jinja`) から読む (`Config::from_hf_dir`、`chat::qwen2_default_system`、`Format::Qwen2 { system }`)。
+  `'<|im_start|>system\n...<|im_end|>\n'` のうち `+ messages[0]['content']` に続かないものの中身を取る。テンプレートに無ければ system の
+  ターンを付けず、テンプレート自体がないチェックポイント (merge 済みの fine-tune など) は Qwen2.5 の文にする。Qwen2.5-0.5B
+  (base) のテンプレートの既定は `You are a helpful assistant.`、Instruct は `You are Qwen, created by Alibaba Cloud. ...` と違う。
+  golden (`qwen2_chat.jsonl`) は Instruct のディレクトリの設定で一致。`Format` は `Copy` のまま (文はプロセスの間 leak して持つ)。
+- Qwen2 は `split_reasoning` で分けない (返答に `</think>` という文字列が出ても本文のまま)。
+- GPU は head_dim が 32 の倍数でなければ断る (f16 の subgroup カーネルの K のループは 32 次元ずつ)。q と k の norm は両方あるか両方
+  ないか。`attention_bytes` が subgroup 版の `pw` を少なく数えていたのを直した。
+- worker の `PROTOCOL` を 2 に (Rust と Ruby)。`ready` の `format` は `Format::name`。
+- `from_hf_qwen2` は `head_dim` があれば hidden / heads の割り切れを見ない。`attn_bench` の `CUT=v` と `WGS=N` を subgroup 版にも効かせ、
+  何にも当たらなければ止める (まだ動かしていない)。`qwen2_default_gpu_matches_hf` は重みがなければ skip。DESIGN の worker の説明を更新。
