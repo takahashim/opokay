@@ -5,7 +5,7 @@
 //! `cargo run --release -p opokay-gpu --example attn_bench -- [KEYS,..] [ROWS,..]`
 
 use opokay_gpu::GpuBackend;
-use opokay_gpu::qwen_shaders::{attention, attention_rows};
+use opokay_gpu::qwen_shaders::{attention_rows, attention_with, scalar_pw};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,7 +53,8 @@ fn main() {
     };
     let wgs: usize =
         std::env::var("WGS").map_or(if sg { opokay_gpu::qwen_shaders::SG_WGS } else { 256 }, |v| v.parse().unwrap());
-    let srcs: Vec<(usize, String)> = (1..=rmax).map(|r| (r, edit(attention(gh, hd, true, r, sg)))).collect();
+    let srcs: Vec<(usize, String)> =
+        (1..=rmax).map(|r| (r, edit(attention_with(gh, hd, true, r, sg, scalar_pw(&gpu.caps()))))).collect();
     let bytes = |v: &[u32]| bytemuck::cast_slice::<u32, u8>(v).to_vec();
     let fbytes = |v: &[f32]| bytemuck::cast_slice::<f32, u8>(v).to_vec();
     for &keys in &keys_list {

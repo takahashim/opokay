@@ -5,7 +5,7 @@
 //! `OPOKAY_DEVICE=metal cargo run --release -p opokay-gpu --example attn_check`
 
 use opokay_gpu::GpuBackend;
-use opokay_gpu::qwen_shaders::attention;
+use opokay_gpu::qwen_shaders::{attention_with, scalar_pw};
 
 fn rnd(seed: &mut u64) -> f32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -14,6 +14,8 @@ fn rnd(seed: &mut u64) -> f32 {
 
 fn main() {
     let mut gpu = GpuBackend::new().unwrap();
+    // (what the device runs; `SCALAR_PW=0` / `1` the other)
+    let scalar = std::env::var("SCALAR_PW").map_or(scalar_pw(&gpu.caps()), |v| v == "1");
     println!("device: {}, subgroups {}", gpu.caps().name, gpu.caps().subgroups);
     let bytes = |v: &[u32]| bytemuck::cast_slice::<u32, u8>(v).to_vec();
     let fbytes = |v: &[f32]| bytemuck::cast_slice::<f32, u8>(v).to_vec();
@@ -34,7 +36,7 @@ fn main() {
                     let runs = vec![0u32, rows as u32, 0, 0];
                     let scale = 1.0 / (hd as f32).sqrt();
                     let r = rows;
-                    let src = attention(g, hd, false, r, sg);
+                    let src = attention_with(g, hd, false, r, sg, scalar);
                     let data = vec![
                         fbytes(&vec![f32::NAN; rows * nh * hd]),
                         fbytes(&q),

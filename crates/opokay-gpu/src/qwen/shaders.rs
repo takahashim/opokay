@@ -951,10 +951,28 @@ pub fn attention_rows(g: usize, hd: usize, sg: bool, max_workgroup_storage: u32)
     [4, 2, 1].into_iter().find(|&r| attention_bytes(g, hd, r, sg) <= max_workgroup_storage).unwrap_or(1)
 }
 
+/// [`attention_with`] with the weights `pw` as scalars (what any device runs).
+pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
+    attention_with(g, hd, f16, r, sg, true)
+}
+
+/// Whether a device's attention reads the weights `pw` as scalars (see [`attention_with`]):
+/// Apple's compilers (`Vendor::Apple`, Metal through wgpu or directly) need them.
+pub fn scalar_pw(caps: &crate::device::DeviceCaps) -> bool {
+    caps.vendor == crate::device::Vendor::Apple
+}
+
 /// [`ATTENTION`] for `g` query heads per KV head, head size `hd` (a multiple of 8, at most
 /// 256) and groups of up to `r` rows, the loops over the rows and heads written out, with the
 /// KV arena in f32 or f16 pairs.
-pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
+///
+/// With `sg`, `scalar_pw` says how the weights of a chunk's keys are held in workgroup memory:
+/// as `f32`s (read 4 at a time as scalars), or as `vec4`s that the lanes write a component of
+/// each. Apple's compiler writes one component as a read-modify-write of the whole vector, so
+/// two lanes writing components of one vec4 lose each other's: it needs the scalars. Elsewhere
+/// the vec4s read faster (one 16-byte load in place of four: 0.2% against 1.7% slower than
+/// that, on a Radeon 780M, HISTORY 8.85).
+pub fn attention_with(g: usize, hd: usize, f16: bool, r: usize, sg: bool, scalar_pw: bool) -> String {
     assert!(hd <= 256 && hd.is_multiple_of(8) && r >= 1);
     // (the f16 subgroup kernel's K loop takes 32 dimensions a step)
     assert!(!(sg && f16) || hd.is_multiple_of(32), "head size {hd} with f16 KV and subgroups: a multiple of 32");
@@ -1068,13 +1086,17 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
         };
         let mut add = vec![];
         for q4 in 0..gr4 / 4 {
-            add.push(format!(
-                "let w{q4} = vec4<f32>(pw[k * GR4 + {a}u], pw[k * GR4 + {b}u], pw[k * GR4 + {c}u], pw[k * GR4 + {d}u]);",
-                a = q4 * 4,
-                b = q4 * 4 + 1,
-                c = q4 * 4 + 2,
-                d = q4 * 4 + 3
-            ));
+            add.push(if scalar_pw {
+                format!(
+                    "let w{q4} = vec4<f32>(pw[k * GR4 + {a}u], pw[k * GR4 + {b}u], pw[k * GR4 + {c}u], pw[k * GR4 + {d}u]);",
+                    a = q4 * 4,
+                    b = q4 * 4 + 1,
+                    c = q4 * 4 + 2,
+                    d = q4 * 4 + 3
+                )
+            } else {
+                format!("let w{q4} = pw[k * (GR4 / 4u) + {q4}u];")
+            });
             // (vv: the key's 2 values, a vec2)
             for c in 0..4 {
                 let j = q4 * 4 + c;
@@ -1097,6 +1119,11 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
     let kdecl = if sg && f16 { "array<vec2<u32>>" } else { decl };
     let vread2 = if f16 { "unpack2x16float(vc[vi / 2u])" } else { "vec2<f32>(vc[vi], vc[vi + 1u])" };
     let mut src = src.to_string();
+    if sg && !scalar_pw {
+        src = src
+            .replace("var<workgroup> pw: array<f32, {PW}>;", "var<workgroup> pw: array<vec4<f32>, {PW4}>;")
+            .replace("pw[pi] = ev;", "pw[pi / 4u][pi % 4u] = ev;");
+    }
     for name in ["ACC_DECL", "ACC_SCALE", "HALF_NB", "HALF_STORE", "HALF_ADD", "PARTIAL", "OUT"] {
         if let Some(v) = sgv(name) {
             src = src.replace(name, &v);
@@ -1108,6 +1135,7 @@ pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
         .replace("VREAD", vread)
         .replace("{GRHD4}", &(gr * hd / 4).to_string())
         .replace("{GRHD}", &(gr * hd).to_string())
+        .replace("{PW4}", &(32 * gr4 / 4).to_string())
         .replace("{PW}", &(32 * gr4).to_string())
         .replace("{GR4}", &gr4.to_string())
         .replace("{GR256}", &(gr * 256).to_string())
