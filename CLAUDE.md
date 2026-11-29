@@ -68,6 +68,7 @@ scripts/docs.sh status DIR   # 文書 x 出力の表 (字数と時間、DIR/out/
 ruby/exe/opokay-summarize MODEL FILE... [opokay summarize と同じオプション]   # Ruby 版 (モデルは opokay worker、ruby/README.md)
 ruby/exe/opokay-review MODEL FILE... [opokay review と同じオプション]   # (scripts/docs.sh run ... --ruby でも)
 ruby -Iruby/lib ruby/test/test_worker.rb   # worker の要求のテスト (0.8B、CPU)
+ruby -Iruby/lib ruby/test/test_bin.rb      # 本体の探し方と require "opokay" の範囲 (モデル不要)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 OPOKAY_REQUIRE_GOLDEN=1 cargo test --release -p opokay-model --test tokenizer
