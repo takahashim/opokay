@@ -11,7 +11,9 @@ class TestWorker < Minitest::Test
 
   def setup
     skip "no Qwen3.5-0.8B in the HF cache" unless MODEL
-    skip "no release build (cargo build --release -p opokay)" unless File.executable?(Opokay::Worker.bin)
+    # (not any `opokay` on PATH: an installed one may be older than this checkout)
+    bin = Opokay::Worker.bin
+    skip "no release build (cargo build --release -p opokay) or OPOKAY_BIN" unless ENV["OPOKAY_BIN"] || bin == Opokay::Worker::BUILT && File.executable?(bin)
     @w = Opokay::Worker.new(MODEL, "--cpu", log: nil)
   end
 

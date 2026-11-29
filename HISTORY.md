@@ -2325,7 +2325,7 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
 
 ### 8.83 Ruby の gem: `require "opokay"` は worker だけ、本体は PATH からも (2026-11-29)
 
-他のアプリケーションから `Opokay::Worker` を使うため。その backend は学習側のトークン化と、生成をworker に任せる (8.81)。
+他のアプリケーションから `Opokay::Worker` を使うため。そのアプリケーションは、学習側のトークン化と生成を worker に任せる (8.81)。
 
 - `require "opokay"` は `Opokay::Worker` だけを読む。文書のコマンド (`Gen`、`Command`、`Summarize`、`Review` ほか) は
   `require "opokay/commands"` (`ruby/lib/opokay/commands.rb`)。`exe/` の 2 つはこちらを読む。読む順はこれまでと同じ。

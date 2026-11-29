@@ -100,7 +100,7 @@ module Opokay
       @info = @events.pop
       unless @info["event"] == "ready" && @info["protocol"] == PROTOCOL
         close
-        raise Error, "the worker did not start: #{@info}"
+        raise Error, "the worker did not start (#{bin}; one that is older than this gem has another protocol): #{@info}"
       end
     end
 
