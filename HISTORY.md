@@ -2290,3 +2290,18 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
   `cargo check` は通る)。Mac で上の `qwen_vs_cpu` を 2 通り (wgpu の Metal と `OPOKAY_DEVICE=metal`) 動かす必要がある。
 - Qwen2.5-0.5B 以外 (1.5B 以上は head_dim 128、hidden が 256 の倍数) は動かしていない。subgroup の f16 のカーネルは head_dim が
   32 の倍数を前提にする (64 と 128 は通る)。
+
+### 8.79 worker の tokenize と render の generation_prompt (2026-11-29、issue #3)
+
+学習データのトークン化とテンプレートの描画を opokay の worker に任せるため (学習側は torobi でトークナイザを持たない)。
+
+- `{"op":"tokenize","texts":[...]}` → `{"ids":[[...],...]}`: `count` と同じ `Tokenizer::encode` (追加トークンは 1 つの id、BOS / EOS は足さない)。
+- `render` に `"generation_prompt": B` (省略時 true、これまでの動き)。false で assistant の始まりを末尾に付けない。
+  `generate` の経路は変えていない。
+- どちらもモデルを読む前 (`load` の前) に使える。MODEL に HF のディレクトリを渡すと `tokenizer.json` と `config.json` から
+  トークナイザとチャット形式を作る (重みは読まない。Qwen2.5-0.5B で `format: "qwen2"`)。
+- 確認: Qwen2.5 の `tokenizer.json` で HF の `tokenizer(text, add_special_tokens=False)` と同じ ids と decode (36 のテキスト: 日本語、
+  コード、空白と改行の続き、文中の `<|im_start|>` / `<|im_end|>` など、`tests/golden/qwen2_tokenizer.jsonl`、`gen_tokenizer_qwen35.py` で
+  作った。`tests/qwen2.rs::encodes_like_hf`)。worker に直接渡した 3 つのテキストも HF と同じ ids。`generation_prompt: false` の描画は
+  `apply_chat_template(add_generation_prompt=False)` と一致 (8.78 の `qwen2_chat.jsonl` の 3 つの会話、worker の単体テスト
+  `render_without_the_generation_prompt`)。Ruby の `Worker#tokenize` と `render(generation_prompt:)` を足し、`test_worker.rb` で確かめた。

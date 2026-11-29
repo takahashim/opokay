@@ -140,3 +140,24 @@ fn chat_template_matches_hf() {
     }
     assert!(n >= 6, "{n} conversations");
 }
+
+/// Texts (Japanese, code, runs of spaces and newlines, `<|im_start|>` in the middle, Unicode of
+/// every kind) encode and decode as HF's tokenizers do (`tests/golden/qwen2_tokenizer.jsonl`, made
+/// by `gen_tokenizer_qwen35.py` over Qwen2.5's `tokenizer.json`): the `tokenize` of the worker.
+#[test]
+fn encodes_like_hf() {
+    let Some(dir) = snapshot("Qwen/Qwen2.5-0.5B", "tokenizer.json") else { return };
+    let tok = Tokenizer::from_hf_json(&std::fs::read_to_string(dir.join("tokenizer.json")).unwrap()).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/qwen2_tokenizer.jsonl");
+    let mut n = 0;
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let c: Value = serde_json::from_str(line).unwrap();
+        let text = c["text"].as_str().unwrap();
+        let want: Vec<u32> = c["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let got = tok.encode(text);
+        assert_eq!(got, want, "encode {:?}", &text[..text.len().min(60)]);
+        assert_eq!(tok.decode(&got, false), c["decoded"].as_str().unwrap());
+        n += 1;
+    }
+    assert!(n > 30, "{n} texts");
+}

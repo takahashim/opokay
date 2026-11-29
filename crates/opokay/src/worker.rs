@@ -9,8 +9,12 @@
 //! - `{"op":"extract","path":P}`: a document's title and sections (`doc::open`), and the
 //!   request for its title when it has none of its own (`title_prompt`).
 //! - `{"op":"count","texts":[...]}`: their token counts.
+//! - `{"op":"tokenize","texts":[...]}`: their token ids (`{"ids":[[...],...]}`), as `count` takes
+//!   them: added tokens (`<|im_start|>`) recognised, no BOS or EOS added.
 //! - `{"op":"split","sections":[{"title":T,"text":X}],"limit":N}`: the parts `summarize` reads.
-//! - `{"op":"render","messages":[...],"think":B}`: the prompt as the model's chat template has it.
+//! - `{"op":"render","messages":[...],"think":B,"generation_prompt":B}`: the prompt as the model's chat
+//!   template has it, with the start of the assistant's turn at its end unless `generation_prompt`
+//!   (true if left out) is false.
 //! - `{"op":"load","kv_tokens":N,"slots":N,"snapshots":N}`: the model (once).
 //! - `{"op":"generate","messages":[...] | "prompt":TEXT, "max_new":N, "think":B, "effort":E,
 //!   "temp":T, "top_p":P, "top_k":K, "seed":S, "keep":"system"|N, "stream":B}`: a reply. With
@@ -137,6 +141,7 @@ impl Ctx {
         let r = match v.get("op").and_then(Value::as_str) {
             Some("extract") => self.extract(v),
             Some("count") => self.count(v),
+            Some("tokenize") => self.tokenize(v),
             Some("split") => self.split(v),
             Some("render") => self.render_op(v),
             Some(op) => Err(anyhow!("unknown op {op:?}")),
@@ -169,6 +174,12 @@ impl Ctx {
         Ok(json!({"counts": counts.collect::<Result<Vec<_>>>()?}))
     }
 
+    fn tokenize(&self, v: &Value) -> Result<Value> {
+        let texts = v.get("texts").and_then(Value::as_array).context("tokenize needs \"texts\"")?;
+        let ids = texts.iter().map(|t| t.as_str().map(|s| self.tok.encode(s)).context("texts are strings"));
+        Ok(json!({"ids": ids.collect::<Result<Vec<_>>>()?}))
+    }
+
     fn split(&self, v: &Value) -> Result<Value> {
         let limit = v.get("limit").and_then(Value::as_u64).context("split needs \"limit\"")? as usize;
         let sections = v.get("sections").and_then(Value::as_array).context("split needs \"sections\"")?;
@@ -187,7 +198,8 @@ impl Ctx {
     }
 
     fn render_op(&self, v: &Value) -> Result<Value> {
-        let (messages, opts) = self.chat(v)?;
+        let (messages, mut opts) = self.chat(v)?;
+        opts.add_generation_prompt = v.get("generation_prompt").and_then(Value::as_bool).unwrap_or(true);
         let text = render(&messages, &opts)?;
         let tokens = self.tok.encode(&text).len();
         Ok(json!({"text": text, "tokens": tokens}))
@@ -399,5 +411,45 @@ impl OnModel for Serve {
                 engine.step()?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokenizer and the chat format of Qwen2.5 (the HF cache), without the model's weights.
+    fn qwen2() -> Option<Ctx> {
+        let dir = opokay_core::hub::snapshot("Qwen/Qwen2.5-0.5B").ok().filter(|d| d.join("config.json").exists())?;
+        Some(Ctx { tok: Arc::new(opokay_model::repl::tokenizer(&dir).ok()?), format: format_of(&dir).ok()? })
+    }
+
+    #[test]
+    fn tokenize_is_encode() {
+        let Some(ctx) = qwen2() else { return eprintln!("skipped: no Qwen/Qwen2.5-0.5B in the HF cache") };
+        assert_eq!(ctx.format, Format::Qwen2);
+        let texts = ["", "こんにちは", "<|im_start|>user\nhi<|im_end|>", "a  \n\n b"];
+        let got = ctx.tokenize(&json!({"texts": texts})).unwrap();
+        let want: Vec<Vec<u32>> = texts.iter().map(|t| ctx.tok.encode(t)).collect();
+        assert_eq!(got, json!({"ids": want}));
+        // (the added tokens are single ids, and nothing is added)
+        assert_eq!(got["ids"][2][0], json!(ctx.tok.token_id("<|im_start|>").unwrap()));
+        assert_eq!(got["ids"][0], json!([]));
+        assert!(ctx.tokenize(&json!({"texts": [1]})).is_err());
+        assert!(ctx.tokenize(&json!({})).is_err());
+    }
+
+    #[test]
+    fn render_without_the_generation_prompt() {
+        let Some(ctx) = qwen2() else { return eprintln!("skipped: no Qwen/Qwen2.5-0.5B in the HF cache") };
+        let messages = json!([{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"}]);
+        let with = ctx.render_op(&json!({"messages": messages})).unwrap();
+        let without = ctx.render_op(&json!({"messages": messages, "generation_prompt": false})).unwrap();
+        let (with, without) = (with["text"].as_str().unwrap(), without["text"].as_str().unwrap());
+        assert!(with.ends_with("<|im_start|>assistant\n"), "{with:?}");
+        assert_eq!(with.strip_suffix("<|im_start|>assistant\n"), Some(without));
+        assert!(without.ends_with("<|im_start|>assistant\nA<|im_end|>\n"), "{without:?}");
+        let explicit = ctx.render_op(&json!({"messages": messages, "generation_prompt": true})).unwrap();
+        assert_eq!(explicit["text"].as_str().unwrap(), with);
     }
 }
