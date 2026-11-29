@@ -168,10 +168,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
-/// The delta rule over the rows of each run, one workgroup per (value head, run), the
-/// 128x128 state in registers (lane `li` holds column `li % 128` for key rows
-/// `[r0, r0 + 64)`). `S *= exp(g); delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`.
-/// The loops over a lane's 64 entries are written out (see [`recurrence`]).
+/// The delta rule over the rows of each run, one workgroup per (value head, run, block of
+/// `COLS` state columns), the head's 128x128 state in registers: lane `li` holds column
+/// `li % COLS` of its block for key rows `[r0, r0 + ROWS)`, `r0 = (li / COLS) * ROWS`, so
+/// the `G = 256 / COLS` lanes of a column sum its dot products in workgroup memory (in the
+/// order of the row groups). The columns of a head are independent. `S *= exp(g);
+/// delta = (v - Sᵀk) * beta; S += k deltaᵀ; o = Sᵀq`. The loops over a lane's entries are
+/// written out (see [`recurrence`]).
 const RECURRENCE: &str = r#"
 struct P { nv: u32, nk: u32, tiled: u32, cd: u32, vofs: u32, ckrows: u32, stride: u32, _c: u32 }
 var<immediate> p: P;
@@ -183,20 +186,24 @@ var<immediate> p: P;
 @group(0) @binding(5) var<storage, read> runs: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read_write> ck: array<f32>;
 
+const COLS: u32 = COLSu;
+const ROWS: u32 = ROWSu;
+
 var<workgroup> sk: array<vec4<f32>, 32>;
 var<workgroup> sq: array<vec4<f32>, 32>;
 var<workgroup> part: array<f32, 256>;
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let h = wg.x;
+    let h = wg.x / (128u / COLS);
     let run = runs[wg.y];
     let kh = select(h / (p.nv / p.nk), h % p.nk, p.tiled != 0u);
-    let j = li % 128u;
-    let r0 = (li / 128u) * 64u;
+    let lc = li % COLS;
+    let j = (wg.x % (128u / COLS)) * COLS + lc;
+    let r0 = (li / COLS) * ROWS;
     let c0 = r0 / 4u;
     let base = (run.z * p.nv + h) * 16384u;
-    var st: array<f32, 64>;
+    var st: array<f32, ROWS>;
     LOAD
     let n = run.y;
     for (var t = 0u; t < n; t++) {
@@ -215,14 +222,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         DECAY_DOT
         part[li] = acc;
         workgroupBarrier();
-        let delta = (vj - (part[j] + part[j + 128u])) * beta;
+        let delta = (vj - (SUM)) * beta;
         var oa = 0.0;
         UPDATE_OUT
         workgroupBarrier();
         part[li] = oa;
         workgroupBarrier();
-        if (li < 128u) {
-            o[hv * 128u + j] = part[j] + part[j + 128u];
+        if (li < COLS) {
+            o[hv * 128u + j] = SUM;
         }
         // (a checkpoint: the state after this row, `[run][row < stride][nv][128][128]`)
         if (t < p.ckrows) {
@@ -234,12 +241,29 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
-/// [`RECURRENCE`] with the loops over the 64 state entries of a lane written out: indexed by
-/// a loop variable, Mesa turns each access to the register array into a chain of 64
-/// selects (HISTORY 8.1).
-pub fn recurrence() -> String {
-    let lines = |f: &dyn Fn(usize) -> String| (0..64).map(f).collect::<Vec<_>>().join("\n        ");
+/// State columns per workgroup of [`recurrence`]: 32 on Apple GPUs, where a head's 128 in
+/// one workgroup leave most of the GPU idle (0.8B, M2: 100 -> 40 µs a decode step, 1.59 ->
+/// 0.76 ms a 512-row pass; 64 columns 73 µs / 1.00 ms, 16 columns 42 µs / 0.85 ms, HISTORY
+/// 8.78); 128 elsewhere (not measured on the 780M). One width for every pass, so that a row's
+/// state does not depend on the pass (the sums of a column go by the row groups).
+pub fn recurrence_cols(caps: &crate::device::DeviceCaps) -> usize {
+    if caps.vendor == crate::device::Vendor::Apple { 32 } else { 128 }
+}
+
+/// [`RECURRENCE`] with `cols` state columns per workgroup (128, 64 or 32), the loops over a
+/// lane's entries written out: indexed by a loop variable, Mesa turns each access to the
+/// register array into a chain of selects (HISTORY 8.1). With 128 columns, two row groups of
+/// 64 rows (the kernel of HISTORY 8.1).
+pub fn recurrence(cols: usize) -> String {
+    assert!(matches!(cols, 16 | 32 | 64 | 128), "{cols} columns");
+    let groups = 256 / cols;
+    let rows = 128 / groups;
+    let lines = |f: &dyn Fn(usize) -> String| (0..rows).map(f).collect::<Vec<_>>().join("\n        ");
+    let sum = (0..groups).map(|g| format!("part[lc + {}u]", g * cols)).collect::<Vec<_>>().join(" + ");
     RECURRENCE
+        .replace("COLSu", &format!("{cols}u"))
+        .replace("ROWSu", &format!("{rows}u"))
+        .replace("SUM", &sum)
         .replace("LOAD", &lines(&|i| format!("st[{i}] = s[base + (r0 + {i}u) * 128u + j];")))
         .replace(
             "DECAY_DOT",

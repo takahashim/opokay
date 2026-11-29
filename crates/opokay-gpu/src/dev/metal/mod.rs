@@ -176,6 +176,12 @@ unsafe impl Send for MetalDev {}
 
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 
+/// The memory Metal recommends a process keep on the GPU at most (bytes): about two
+/// thirds of the unified memory. `None` without a Metal device.
+pub(crate) fn working_set() -> Option<u64> {
+    MTLCreateSystemDefaultDevice().map(|d| d.recommendedMaxWorkingSetSize())
+}
+
 impl MetalDev {
     pub(crate) fn open(timed: bool) -> Result<(MetalDev, DeviceCaps)> {
         let device = MTLCreateSystemDefaultDevice().context("no Metal device")?;

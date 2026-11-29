@@ -7,7 +7,7 @@ use opokay_model::{
     Act, AttnSpec, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
 };
 
-use super::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES};
+use super::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES, recurrence_cols};
 use crate::kernels::KernelId;
 use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
 
@@ -158,7 +158,7 @@ impl QwenGpu {
                     KernelId::QwConvState,
                     KernelId::QwL2Norm,
                     KernelId::QwGates,
-                    KernelId::QwRecurrence,
+                    KernelId::QwRecurrence { cols: recurrence_cols(&caps) },
                     KernelId::QwGatedNorm,
                 ] {
                     add(id);
@@ -567,11 +567,12 @@ impl QwenOps for QwenGpu {
         );
         let o = g.tensor(t, nv * dv);
         let tiled = (c.v_order == VOrder::Tiled) as u32;
+        let cols = recurrence_cols(&g.caps);
         g.dispatch(
-            KernelId::QwRecurrence,
+            KernelId::QwRecurrence { cols },
             &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
             &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
-            (nv as u32, runs),
+            ((nv * (128 / cols)) as u32, runs),
         );
         let core = g.tensor(t, nv * dv);
         g.dispatch(

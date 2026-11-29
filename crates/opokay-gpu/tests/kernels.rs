@@ -88,6 +88,18 @@ fn gemm_kinds(gpu: &GpuBackend) -> Vec<(GemmKind, f32)> {
 /// The kernels for up to 16 rows (`set_gemv`) and the error each may add.
 const GEMV_KINDS: [(Option<usize>, f32); 3] = [(None, 0.0), (Some(2), 3e-3), (Some(1), 3e-2)];
 
+/// The device for the experts' kernels, which are integer GEMVs on subgroup operations with no
+/// other kernel to fall back on (none on lavapipe, whose subgroups are too narrow): `None`
+/// (the test is skipped) where the device has no subgroups.
+fn moe_gpu() -> Option<GpuBackend> {
+    let gpu = GpuBackend::new().unwrap();
+    if !gpu.caps().subgroups {
+        eprintln!("skipped: {} has no subgroup operations, which the experts' GEMVs need", gpu.caps().name);
+        return None;
+    }
+    Some(gpu)
+}
+
 /// The device the tests run on and what it supports (CI prints it with `--nocapture`).
 /// The other tests skip what the device lacks; `OPOKAY_EXPECT_SUBGROUPS=1` makes their
 /// absence an error instead, so a runner whose device lost them does not pass silently.
@@ -408,7 +420,7 @@ fn embedding_rows_match_the_table() {
 #[test]
 #[ignore]
 fn moe_matches_host() {
-    let mut gpu = GpuBackend::new().unwrap();
+    let Some(mut gpu) = moe_gpu() else { return };
     let (experts, used, h, ff) = (16, 4, 512, 256);
     let silu = |v: f32| v / (1.0 + (-v).exp());
     for (gu_type, down_type) in [(GgmlType::Q4K, GgmlType::Q5K), (GgmlType::Q8_0, GgmlType::Q6K)] {
@@ -470,7 +482,7 @@ fn moe_matches_host() {
 #[test]
 #[ignore]
 fn gemma_moe_matches_host() {
-    let mut gpu = GpuBackend::new().unwrap();
+    let Some(mut gpu) = moe_gpu() else { return };
     let (experts, used, h, ff) = (16, 8, 512, 704);
     let gelu = |x: f32| 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
     let gu = ggml_blocks(GgmlType::Q4_0, experts * 2 * ff, h, 7);
@@ -530,7 +542,7 @@ fn gemma_moe_matches_host() {
 #[test]
 #[ignore]
 fn gemma_moe_timing() {
-    let mut gpu = GpuBackend::new().unwrap();
+    let Some(mut gpu) = moe_gpu() else { return };
     let (experts, used, h, ff, t) = (128, 8, 2816, 704, 512);
     let gu = ggml_blocks(GgmlType::Q4_0, experts * 2 * ff, h, 7);
     let dn = ggml_blocks(GgmlType::Q4_0, experts * h, ff, 8);

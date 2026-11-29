@@ -393,6 +393,15 @@ impl GpuBackend {
     pub fn live_bytes() -> u64 {
         dev::LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// The GPU memory a process should keep within (bytes) where the system says so: on
+    /// macOS, Metal's recommended working set (about two thirds of the unified memory).
+    /// `None` elsewhere.
+    pub fn memory_budget() -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        return dev::metal::working_set();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
     /// Bytes of weights loaded through this handle.
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes

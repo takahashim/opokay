@@ -2120,3 +2120,86 @@ summarize と review の要求は、どれも同じシステムプロンプト (
   新しく読んだのは 21 トークン。
 - tbf21 の 27 冊は 1,356〜88,955 トークン。Gemma 4 は KV 32,768 を超えると何倍も遅くなる (8.55) ので、丸ごと入るのは一部。
   長い本は 35B-A3B で読む。(会話の分 8,192 を残すと Gemma に収まるのは 24,576 トークン以下の 8 冊)
+
+### 8.77 Mac (Apple M2、Metal) で動かす (2026-11-22)
+
+ユーザーの希望: Mac でも動かす。決めた範囲は、0.8B〜9B をまず正しく動かすこと (速さの詰めは後)、検証用のダウンロードは
+Qwen/Qwen3.5-0.8B (safetensors) だけ。機械は M2 (GPU 10 コア、ユニファイドメモリ 16 GB、Rust 1.99)。27B、35B-A3B、Gemma 26B は
+Metal の推奨の作業領域 (16 GB 機で約 3 分の 2) に載らないので対象外。
+
+- **しくみは yaxus から持ってきたもの**: macOS では wgpu の Metal が既定で、`OPOKAY_DEVICE=metal` で wgpu を通さない Metal
+  (`dev::metal`、WGSL を naga で MSL に、fast math なし)。Apple 向けの調整 (`Tuning::for_device`) で行列積は f32
+  (`msl::gemv2`、`msl::gemm`)。フォークの後に足した qwen35 / Gemma / MoE のカーネルは普通の WGSL なので、そのまま通った。
+  行列コアの attention (16x16) は Metal に無く (8x8 だけ)、使われない。
+- **直したもの**: clippy 1.99 の新しい指摘 (`chunks_exact` を `as_chunks` に、`ops::dot`。和の順は同じ)。macOS で GPU の
+  メモリの警告が黙って出なかったので、`GpuBackend::memory_budget` (Metal の `recommendedMaxWorkingSetSize`) を足し、
+  amdgpu の数が無いときはそれと比べる (他のプロセスの分は数えない)。`examples/deltanet_recurrence` が Vulkan 固定だったのを
+  macOS では Metal に。実行時に壊れていたものは無かった。
+- **テスト** (すべて Mac の上で):
+  - `cargo test --workspace`、`RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets` が通る。
+  - HF との一致 (CPU、`opokay-model` の ignored): 通る。隠れ状態の相対誤差 1e-6 以下、argmax の違い 0 (Linux と同じ程度)。
+  - GPU のカーネルテスト (`tests/kernels.rs`): wgpu の Metal で 13 本すべて (28 分。初回のシェーダのコンパイルと時間を測る 2 本で
+    ほとんど)、`OPOKAY_DEVICE=metal` で時間を測る 2 本を除く 11 本すべて (8 分)。
+  - `qwen_vs_cpu` (0.8B、wgpu の Metal): f32 の経路で 11 本すべて。logits 1.6e-6、argmax 40/40、1,500 トークンの文脈で 9e-6、
+    MTP の下書き 2.0e-6。投機ありと無しで greedy が同じ (1 系列と 3 系列)。wgpu の Metal は fast math でコンパイルするが、
+    崩れなかった。
+  - `qwen_vs_cpu` の既定の経路 (`OPOKAY_GPU_TUNED=1`): logits 1.8e-2、greedy 3/16 は Linux の記録 (8.12 の 0.8B safetensors、
+    1.4e-2、3/16) と同じ程度。`two_stage_head_keeps_the_top` だけ落ちる (3.3e-3、基準 1e-3)。候補の logits を CPU がファイルの
+    bf16 の行から計算し、比べる相手の GPU の出力行列は Q8 に丸め直したものなので、差は丸めの分 (f32 の経路では 1.4e-7)。
+    Metal のせいではなく、bf16 の checkpoint を既定の経路で回したときのテストの前提の問題 (Linux では未確認)。
+- **コマンド**: `opokay chat` (0.8B、greedy) で「東京の特徴を三つ」に 119 トークン、70.2 tok/s。`--mtp` (同じ safetensors) でも
+  同じ 119 トークンだが 59.5 tok/s (下書き 1 個が 1 ステップの 0.26。0.8B では割に合わない)。`opokay serve` の `/v1/models` と
+  `/v1/chat/completions` が答える。
+- **速さ** (`qwen_timing`、0.8B の既定の経路、wgpu の Metal、計測 1〜2 回):
+
+| プリフィル | 512 | 4,096 | 16,384 |
+|---|---|---|---|
+| tok/s | 1,300 | 920 | 396 |
+
+  デコードは 14.2 ms (70 tok/s)。長いプリフィルが落ちるのは attention が行ごとのカーネル (`QwAttention`) だから。タイル版
+  `qw_attn_tile_d256` はワークグループのメモリが 32,896 バイト (K の 32 キー分と `slots` の 128 バイト) で、Apple の 32 KiB を
+  128 バイト超える。`slots` を外せば Apple でも使えるが、Vulkan と共通のカーネルなので 780M での計測と合わせて行う。
+- 残り: 9B Q4_K_S での確認と計測 (ダウンロードはユーザーの判断で後)、llama.cpp の Metal との比較、Q5_K と IQ4_XS の MSL、
+  Apple 向けの `Tuning` の値 (780M のまま)、`scripts/docs.sh` の macOS 対応 (bash 3.2 に無い `mapfile`、`flock`、`bwrap`)。
+
+### 8.78 Mac での高速化の試行 (2026-11-22)
+
+8.77 の続き。0.8B (bf16 → Q8、既定の経路) で、メモリを大きく使わない範囲 (KV は 16k トークンまで) で試した。この Mac は時間帯で
+速さが 2 割ほど揺れる (同じバイナリの chat で 60〜87 tok/s) ので、比べるものはバイナリを分けて交互に測った。
+
+**時間の内訳** (`OPOKAY_PROFILE=2`、4,096 トークンのプリフィル): 行ごとの attention (`qw_attention_g4_d256_kvh`) 36%、
+`qw_recurrence` 15%、行列積 (`gemmf2_q8`) 合わせて 35%。デコード (32 トークン、2 段の出力): GLU の GEMV 16%、`qw_recurrence`
+12% (1 回 119 µs)、粗い出力 (Q2_K) 10%。
+
+**1. attention のタイル版を Apple で (やめた)**: `qw_attn_tile_d256` は workgroup メモリが K の 32 キー分 (32 KiB) と `slots`
+(128 バイト) で、Apple の 32 KiB を超える。`slots` を subgroup のシャッフルで配る変種 (レーン `i` がキー `i % 32` の置き場所を
+引き、使うレーンが `subgroupShuffle` で受け取る。PV の分岐の外で) を書いた。CPU との一致は通ったが、4,096 トークンで 741〜751 tok/s
+と、行ごとのカーネル (910〜920) より 2 割遅い (attention 2,960 ms 対 1,859 ms)。取り消した。
+
+**2. wgpu を通さない Metal**: 512 トークンでプリフィル 1,334〜1,353 tok/s とデコード 15.5〜16.0 ms で、wgpu の Metal (1,258〜1,335、
+13.9〜16.0 ms) と揺れの中で同じ (yaxus の記録と同じ)。
+
+**3. DeltaNet の更新をヘッドあたり複数のワークグループに (取り入れた)**: 状態の列 (V の次元) は互いに独立なので、
+`qw_recurrence` を (V ヘッド, run, 列のブロック) ごとにした。256 レーンが `COLS` 列 × `256 / COLS` 行群を持ち、列の内積は行群の
+順に足す。0.8B は V ヘッドが 16 個で、ヘッドに 1 つでは M2 の GPU が空いていた。
+
+| 列 / ワークグループ | デコード 1 回 | プリフィル 512 行 1 回 |
+|---|---|---|
+| 128 (これまで) | 100 µs | 1,585 µs |
+| 64 | 73 | 996 |
+| 32 | 40 | 775 |
+| 16 | 42 | 849 |
+
+- Apple では 32 列 (`qwen::shaders::recurrence_cols`)、ほかは 128 列のまま (780M では測っていない。128 列のときの式は前と同じ)。
+  パスの大きさでは変えない (変えると検証のパスとデコードで丸めが変わり、投機で greedy が変わる)。
+- 確認: `qwen_vs_cpu` の 11 本が通る (f32 の経路、logits 1.6e-6、投機ありと無しで greedy が同じ)。chat の出力は前と一字一句同じ。
+- 速さ (交互に): `qwen_timing` のデコード 13.98 → 13.03 ms (4 回の平均、7%)、512 トークンのプリフィル 1,380 → 1,580〜1,610 tok/s、
+  4,096 トークン 932〜938 → 1,027〜1,034 tok/s (その後のデコード 14.2 → 12.9 ms)。chat (300 トークン、greedy) 78.4 → 82.9 tok/s
+  (5 回の平均)。
+- 9B は V ヘッドが 32 個なので、効きは 0.8B より小さいはず (見積もり)。
+
+**4. 2 段の出力**: `qwen_timing --two-stage` ではデコードが遅く出た (13.3 → 16.2 ms) が、chat で交互に測ると 2 段のほうが速い
+(84〜87 対 71〜81 tok/s)。Mac でも既定のまま。
+
+**残り**: 長いプリフィルの attention (16k で 396 tok/s。行ごとのカーネルが K/V を行ごとに読み直す)。780M で `qw_recurrence` の列の
+分け方を測る (27B は V ヘッド 48 個、9B は 32 個)。
