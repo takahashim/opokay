@@ -13,8 +13,16 @@ on an integrated GPU (Radeon 780M, 60 GiB shared memory).
 **Status:** Qwen3.5 / Qwen3.8 models run on the GPU and match the f32 CPU reference, which matches HF
 transformers (see [DESIGN.md](DESIGN.md); the record of how it got there is [HISTORY.md](HISTORY.md)). On a Radeon 780M, Qwen3.8-27B at Q4_K_M decodes at
 4.7 tok/s and prefills at 92 tok/s (llama.cpp: 4.53 and 86.6), with the same greedy output and
-perplexity. yaxus's own design notes and measurement log are kept, unedited, in
-[docs/from-yaxus](docs/from-yaxus).
+perplexity. Qwen2 / Qwen2.5 models run on Metal and Vulkan from a Hugging Face directory or a GGUF
+file, and `convert` and `--lora` work on them. yaxus's own design notes and measurement log are
+kept, unedited, in [docs/from-yaxus](docs/from-yaxus).
+
+## Install
+
+A build for Apple Silicon is attached to each [release](https://github.com/takahashim/opokay/releases)
+(`opokay-<version>-aarch64-apple-darwin.tar.gz`, with its `.sha256`). Elsewhere, or for the latest
+`main`, build it: `cargo build --release -p opokay`. The Ruby gem in `ruby/` looks for the binary in
+`$OPOKAY_BIN`, then on `PATH`.
 
 ## Usage
 
