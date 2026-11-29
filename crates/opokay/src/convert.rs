@@ -1,0 +1,776 @@
+//! `opokay convert MODEL_DIR -o OUT.gguf`: a Hugging Face checkpoint (Qwen2 / Qwen2.5) as one
+//! GGUF file for llama.cpp, Ollama and opokay itself, without Python.
+//!
+//! What llama.cpp's `convert_hf_to_gguf.py` writes for these models, written the same way: the
+//! hyperparameters under `qwen2.*`, the tensors under the names llama.cpp reads, 1-d tensors
+//! and norms in f32 and the rest as the output type, and the tokenizer (`gpt2` BPE with the
+//! `qwen2` pre-tokenizer, the vocabulary padded to the model's size, the merges, the special
+//! tokens and the chat template). The bytes of f16, bf16 and Q8_0 are gguf-py's
+//! (`opokay-core::gguf_write`).
+//!
+//! **It refuses what it does not know** rather than writing a file that loads and answers
+//! wrongly: another architecture, a rope scaling, a pre-tokenizer other than Qwen2's, a sliding
+//! window, a tensor it has no name for.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
+use opokay_core::gguf_write::{GgufWriter, Meta, OutType, QUANT_VERSION, encode};
+use opokay_core::weights::Weights;
+use serde_json::Value;
+
+#[derive(Args, Clone)]
+pub struct ConvertArgs {
+    /// The checkpoint directory: config.json, tokenizer.json and the safetensors files.
+    pub model_dir: PathBuf,
+    /// The file to write (it must not exist).
+    #[arg(short, long)]
+    pub out: PathBuf,
+    /// How the weights are stored: f32, f16, bf16 or q8_0 (1-d tensors and norms stay f32).
+    #[arg(long, default_value = "f16")]
+    pub outtype: String,
+    /// The model's name in the file (by default the directory's).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Leave the chat template out, for a model fine-tuned on plain text.
+    #[arg(long)]
+    pub no_chat_template: bool,
+}
+
+pub fn run(args: &ConvertArgs) -> Result<()> {
+    let ty = OutType::parse(&args.outtype)?;
+    let started = std::time::Instant::now();
+    let bytes = convert(&args.model_dir, &args.out, ty, args.name.as_deref(), !args.no_chat_template)?;
+    eprintln!(
+        "[wrote {} ({:.2} GiB) in {:.1} s]",
+        args.out.display(),
+        bytes as f64 / (1u64 << 30) as f64,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Writes the checkpoint in `dir` to `out` as `ty`; returns the file's size.
+pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_template: bool) -> Result<u64> {
+    let config = read_json(&dir.join("config.json"))?;
+    let hp = Hyper::read(&config)?;
+    let weights = Weights::open(dir).with_context(|| format!("reading the weights in {}", dir.display()))?;
+    let plan = plan_tensors(&weights, &hp)?;
+
+    let mut w = GgufWriter::new();
+    let total: usize = plan.iter().map(|t| t.shape.iter().product::<usize>()).sum();
+    let model_name = name.map(str::to_string).unwrap_or_else(|| dir_name(dir));
+    w.add("general.architecture", Meta::Str("qwen2".into()));
+    w.add("general.type", Meta::Str("model".into()));
+    w.add("general.name", Meta::Str(model_name));
+    w.add("general.size_label", Meta::Str(size_label(total)));
+    hp.add_to(&mut w, ty);
+    w.add("general.quantization_version", Meta::U32(QUANT_VERSION));
+    Tokenizer::read(dir, &config, hp.vocab_size, chat_template)?.add_to(&mut w);
+
+    for t in plan {
+        let (name, shape, dtype) = (t.gguf_name.clone(), t.shape.clone(), t.ty(ty));
+        let tensor = weights.get(&t.hf_name)?;
+        w.add_tensor(&name, &shape, dtype, move || encode(dtype, &tensor.to_f32_vec()))?;
+    }
+    w.write(out)?;
+    Ok(std::fs::metadata(out)?.len())
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))
+}
+
+fn dir_name(dir: &Path) -> String {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into())
+}
+
+/// gguf-py's `size_label`: the parameter count in the largest unit, with at least two digits.
+fn size_label(params: usize) -> String {
+    let p = params as f64;
+    let (scaled, suffix) = if p > 1e12 {
+        (p * 1e-12, "T")
+    } else if p > 1e9 {
+        (p * 1e-9, "B")
+    } else if p > 1e6 {
+        (p * 1e-6, "M")
+    } else {
+        (p * 1e-3, "K")
+    };
+    let digits = format!("{}", scaled.round() as u64).trim_start_matches('0').len();
+    format!("{:.*}{suffix}", 2usize.saturating_sub(digits), scaled)
+}
+
+/// The hyperparameters of a Qwen2 `config.json`.
+#[derive(Debug)]
+struct Hyper {
+    layers: usize,
+    context: u64,
+    hidden: usize,
+    ffn: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: Option<usize>,
+    rope_theta: Option<f64>,
+    rms_eps: f64,
+    vocab_size: usize,
+    tied: bool,
+}
+
+impl Hyper {
+    fn read(c: &Value) -> Result<Self> {
+        let model_type = c["model_type"].as_str().unwrap_or("");
+        ensure!(
+            model_type == "qwen2"
+                && c["architectures"]
+                    .as_array()
+                    .is_none_or(|a| a.iter().any(|x| x.as_str() == Some("Qwen2ForCausalLM"))),
+            "this converts Qwen2 / Qwen2.5 checkpoints (model_type qwen2, Qwen2ForCausalLM); this one is {model_type:?} {}",
+            c["architectures"]
+        );
+        ensure!(c["use_sliding_window"].as_bool() != Some(true), "use_sliding_window is true: a window is not written");
+        let uint = |keys: &[&str]| -> Result<usize> {
+            keys.iter()
+                .find_map(|k| c[*k].as_u64())
+                .map(|v| v as usize)
+                .with_context(|| format!("config.json has none of {keys:?}"))
+        };
+        let heads = uint(&["num_attention_heads"])?;
+        // (rope: `rope_parameters` in new configs, the top level and `rope_scaling` in older ones)
+        let rope = c.get("rope_parameters").filter(|v| v.is_object());
+        let scaling = rope.or_else(|| c.get("rope_scaling").filter(|v| v.is_object()));
+        if let Some(kind) = scaling.and_then(|s| s.get("rope_type").or_else(|| s.get("type"))).and_then(Value::as_str) {
+            ensure!(kind == "default", "rope scaling {kind:?} is not written: llama.cpp would need its parameters");
+        }
+        let rope_theta = rope.and_then(|r| r["rope_theta"].as_f64()).or_else(|| c["rope_theta"].as_f64());
+        Ok(Hyper {
+            layers: uint(&["num_hidden_layers"])?,
+            context: uint(&["max_position_embeddings"])? as u64,
+            hidden: uint(&["hidden_size"])?,
+            ffn: uint(&["intermediate_size"])?,
+            heads,
+            kv_heads: c["num_key_value_heads"].as_u64().map_or(heads, |v| v as usize),
+            head_dim: c["head_dim"].as_u64().map(|v| v as usize),
+            rope_theta,
+            rms_eps: c["rms_norm_eps"].as_f64().context("config.json has no rms_norm_eps")?,
+            vocab_size: c["vocab_size"].as_u64().context("config.json has no vocab_size")? as usize,
+            tied: c["tie_word_embeddings"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn head_dim(&self) -> usize {
+        self.head_dim.unwrap_or(self.hidden / self.heads)
+    }
+
+    fn add_to(&self, w: &mut GgufWriter, ty: OutType) {
+        w.add("qwen2.block_count", Meta::U32(self.layers as u32));
+        w.add("qwen2.context_length", Meta::U32(self.context as u32));
+        w.add("qwen2.embedding_length", Meta::U32(self.hidden as u32));
+        w.add("qwen2.feed_forward_length", Meta::U32(self.ffn as u32));
+        w.add("qwen2.attention.head_count", Meta::U32(self.heads as u32));
+        w.add("qwen2.attention.head_count_kv", Meta::U32(self.kv_heads as u32));
+        if let Some(theta) = self.rope_theta {
+            w.add("qwen2.rope.freq_base", Meta::F32(theta as f32));
+        }
+        w.add("qwen2.attention.layer_norm_rms_epsilon", Meta::F32(self.rms_eps as f32));
+        if let Some(d) = self.head_dim {
+            w.add("qwen2.attention.key_length", Meta::U32(d as u32));
+            w.add("qwen2.attention.value_length", Meta::U32(d as u32));
+        }
+        w.add("general.file_type", Meta::U32(ty.file_type()));
+    }
+}
+
+/// A tensor to write: the checkpoint's name and shape, and the name llama.cpp reads it by.
+struct Planned {
+    hf_name: String,
+    gguf_name: String,
+    shape: Vec<usize>,
+}
+
+impl Planned {
+    /// 1-d tensors and norms stay f32, as the converter keeps them; a weight whose rows are
+    /// not whole Q8_0 blocks falls back to f16, as it does.
+    fn ty(&self, out: OutType) -> OutType {
+        if self.shape.len() <= 1 || self.gguf_name.ends_with("_norm.weight") {
+            OutType::F32
+        } else if !out.fits(*self.shape.last().unwrap()) {
+            OutType::F16
+        } else {
+            out
+        }
+    }
+}
+
+/// llama.cpp's name for a checkpoint's tensor, or None for what is left out.
+fn gguf_name(hf: &str) -> Result<Option<String>> {
+    if hf.ends_with(".rotary_emb.inv_freq") || hf.ends_with(".attention.masked_bias") || hf.ends_with(".attention.bias")
+    {
+        return Ok(None);
+    }
+    let fixed = match hf {
+        "model.embed_tokens.weight" => Some("token_embd.weight"),
+        "model.norm.weight" => Some("output_norm.weight"),
+        "lm_head.weight" => Some("output.weight"),
+        _ => None,
+    };
+    if let Some(n) = fixed {
+        return Ok(Some(n.into()));
+    }
+    let rest = hf.strip_prefix("model.layers.").with_context(|| format!("no name for the tensor {hf:?}"))?;
+    let (layer, tail) = rest.split_once('.').with_context(|| format!("no name for the tensor {hf:?}"))?;
+    ensure!(layer.parse::<usize>().is_ok(), "no name for the tensor {hf:?}");
+    let name = match tail {
+        "input_layernorm.weight" => "attn_norm.weight",
+        "post_attention_layernorm.weight" => "ffn_norm.weight",
+        "self_attn.q_proj.weight" => "attn_q.weight",
+        "self_attn.q_proj.bias" => "attn_q.bias",
+        "self_attn.k_proj.weight" => "attn_k.weight",
+        "self_attn.k_proj.bias" => "attn_k.bias",
+        "self_attn.v_proj.weight" => "attn_v.weight",
+        "self_attn.v_proj.bias" => "attn_v.bias",
+        "self_attn.o_proj.weight" => "attn_output.weight",
+        "mlp.gate_proj.weight" => "ffn_gate.weight",
+        "mlp.up_proj.weight" => "ffn_up.weight",
+        "mlp.down_proj.weight" => "ffn_down.weight",
+        _ => bail!("no name for the tensor {hf:?}"),
+    };
+    Ok(Some(format!("blk.{layer}.{name}")))
+}
+
+/// Every tensor of the model, in the order of the file (embeddings, then each block, then the
+/// output), checked against what the config says the model is.
+fn plan_tensors(weights: &Weights, hp: &Hyper) -> Result<Vec<Planned>> {
+    let (hd, h) = (hp.head_dim(), hp.hidden);
+    let mut expected: Vec<(String, Vec<usize>)> = vec![("model.embed_tokens.weight".into(), vec![hp.vocab_size, h])];
+    for i in 0..hp.layers {
+        let l = |n: &str| format!("model.layers.{i}.{n}");
+        expected.extend([
+            (l("input_layernorm.weight"), vec![h]),
+            (l("self_attn.q_proj.weight"), vec![hp.heads * hd, h]),
+            (l("self_attn.q_proj.bias"), vec![hp.heads * hd]),
+            (l("self_attn.k_proj.weight"), vec![hp.kv_heads * hd, h]),
+            (l("self_attn.k_proj.bias"), vec![hp.kv_heads * hd]),
+            (l("self_attn.v_proj.weight"), vec![hp.kv_heads * hd, h]),
+            (l("self_attn.v_proj.bias"), vec![hp.kv_heads * hd]),
+            (l("self_attn.o_proj.weight"), vec![h, hp.heads * hd]),
+            (l("post_attention_layernorm.weight"), vec![h]),
+            (l("mlp.gate_proj.weight"), vec![hp.ffn, h]),
+            (l("mlp.up_proj.weight"), vec![hp.ffn, h]),
+            (l("mlp.down_proj.weight"), vec![h, hp.ffn]),
+        ]);
+    }
+    expected.push(("model.norm.weight".into(), vec![h]));
+    if !hp.tied {
+        expected.push(("lm_head.weight".into(), vec![hp.vocab_size, h]));
+    }
+
+    // what the file holds beyond that must be what the converter leaves out (a tied model's
+    // `lm_head`, rotary tables), or something it has no name for, which is refused
+    let known: std::collections::HashSet<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+    let mut extra: Vec<&str> = weights.names().filter(|n| !known.contains(n)).collect();
+    extra.sort_unstable();
+    for name in extra {
+        if hp.tied && name == "lm_head.weight" {
+            continue;
+        }
+        ensure!(
+            gguf_name(name)?.is_none(),
+            "the checkpoint has {name}, which this model does not (is config.json the one for these weights?)"
+        );
+    }
+
+    let mut out = Vec::with_capacity(expected.len());
+    for (hf_name, shape) in expected {
+        let held = weights.get(&hf_name).with_context(|| "the weights are not the ones config.json describes")?;
+        ensure!(held.shape == shape, "{hf_name}: shape {:?}, and config.json says {shape:?}", held.shape);
+        let gguf_name = gguf_name(&hf_name)?.expect("an expected tensor has a name");
+        out.push(Planned { hf_name, gguf_name, shape });
+    }
+    Ok(out)
+}
+
+/// The tokenizer's part of the file, as gguf-py's `SpecialVocab` and the converter's
+/// `get_vocab_base` make it.
+struct Tokenizer {
+    tokens: Vec<String>,
+    /// `gguf.TokenType`: 1 normal, 3 control, 4 user defined, 5 unused.
+    types: Vec<i32>,
+    merges: Vec<String>,
+    special_ids: BTreeMap<&'static str, u32>,
+    add_special: BTreeMap<&'static str, bool>,
+    chat_template: Option<String>,
+    nfc: bool,
+    clean_spaces: Option<bool>,
+}
+
+/// Qwen2's pre-tokenizer regex. llama.cpp picks its splitting by a name (`pre`), so a
+/// tokenizer that splits otherwise must not be given the name.
+const QWEN2_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*";
+
+impl Tokenizer {
+    fn read(dir: &Path, config: &Value, vocab_size: usize, chat_template: bool) -> Result<Self> {
+        let tj = read_json(&dir.join("tokenizer.json"))?;
+        ensure!(tj["model"]["type"].as_str() == Some("BPE"), "tokenizer.json is not a BPE tokenizer");
+        let pre = serde_json::to_string(&tj["pre_tokenizer"])?;
+        let split = QWEN2_SPLIT.replace('\\', "\\\\");
+        ensure!(
+            pre.contains(&split) && pre.contains("ByteLevel"),
+            "the pre-tokenizer is not Qwen2's, so `tokenizer.ggml.pre = qwen2` would make llama.cpp split text differently"
+        );
+        let tc = if dir.join("tokenizer_config.json").is_file() {
+            read_json(&dir.join("tokenizer_config.json"))?
+        } else {
+            Value::Null
+        };
+
+        // ids to tokens: the base vocabulary, then the added tokens over it
+        let mut by_id: BTreeMap<usize, String> = BTreeMap::new();
+        for (token, id) in tj["model"]["vocab"].as_object().context("tokenizer.json has no vocabulary")? {
+            by_id.insert(id.as_u64().context("a token id is not a number")? as usize, token.clone());
+        }
+        let mut added: BTreeMap<usize, (String, bool)> = BTreeMap::new();
+        for a in tj["added_tokens"].as_array().into_iter().flatten() {
+            let id = a["id"].as_u64().context("an added token has no id")? as usize;
+            let content = a["content"].as_str().context("an added token has no content")?.to_string();
+            by_id.insert(id, content.clone());
+            added.insert(id, (content, a["special"].as_bool().unwrap_or(false)));
+        }
+        if let Some(max) = by_id.keys().next_back() {
+            ensure!(*max < vocab_size, "token id {max} is beyond the model's vocab_size {vocab_size}");
+        }
+
+        let mut tokens = Vec::with_capacity(vocab_size);
+        let mut types = Vec::with_capacity(vocab_size);
+        for i in 0..vocab_size {
+            match by_id.get(&i) {
+                None => {
+                    tokens.push(format!("[PAD{i}]"));
+                    types.push(5);
+                }
+                Some(token) => match added.get(&i) {
+                    Some((_, special)) if *special || looks_special(token) => {
+                        tokens.push(token.clone());
+                        types.push(3);
+                    }
+                    Some(_) => {
+                        // (pre-normalized user-defined spaces)
+                        tokens.push(token.replace('\u{2581}', " "));
+                        types.push(4);
+                    }
+                    None => {
+                        tokens.push(token.clone());
+                        types.push(1);
+                    }
+                },
+            }
+        }
+
+        let merges = merges(&tj["model"]["merges"])?;
+
+        // the special tokens: tokenizer_config.json names them and tokenizer.json's added
+        // tokens give the ids; config.json fills in what is left
+        let mut special_ids: BTreeMap<&'static str, u32> = BTreeMap::new();
+        const TYPES: [&str; 6] = ["bos", "eos", "unk", "sep", "pad", "mask"];
+        for typ in TYPES {
+            let entry = &tc[format!("{typ}_token")];
+            let content = entry.as_str().or_else(|| entry["content"].as_str());
+            if let Some(content) = content
+                && let Some(id) = tj["added_tokens"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|a| a["content"].as_str() == Some(content))
+                    .and_then(|a| a["id"].as_u64())
+            {
+                special_ids.insert(typ, id as u32);
+            }
+        }
+        for typ in TYPES {
+            if !special_ids.contains_key(typ)
+                && let Some(id) = config[format!("{typ}_token_id")].as_u64()
+            {
+                special_ids.insert(typ, id as u32);
+            }
+        }
+
+        let mut add_special: BTreeMap<&'static str, bool> = BTreeMap::new();
+        if let Some(pp) = tj.get("post_processor").filter(|v| !v.is_null()) {
+            ensure!(
+                pp["type"].as_str() == Some("ByteLevel"),
+                "post_processor {} is not read (only ByteLevel, which adds no special tokens)",
+                pp["type"]
+            );
+            add_special.insert("bos", false);
+            add_special.insert("eos", false);
+        }
+        for typ in ["bos", "eos", "sep"] {
+            if let Some(v) = tc[format!("add_{typ}_token")].as_bool() {
+                add_special.entry(typ).or_insert(v);
+            }
+        }
+
+        let template = if !chat_template {
+            None
+        } else if dir.join("chat_template.jinja").is_file() {
+            Some(std::fs::read_to_string(dir.join("chat_template.jinja"))?)
+        } else if dir.join("chat_template.json").is_file() {
+            read_json(&dir.join("chat_template.json"))?["chat_template"].as_str().map(str::to_string)
+        } else {
+            ensure!(
+                !tc["chat_template"].is_array(),
+                "tokenizer_config.json holds several chat templates; this writes one"
+            );
+            tc["chat_template"].as_str().map(str::to_string)
+        };
+
+        Ok(Tokenizer {
+            tokens,
+            types,
+            merges,
+            special_ids,
+            add_special,
+            chat_template: template,
+            nfc: tj["normalizer"]["type"].as_str() == Some("NFC"),
+            clean_spaces: tc["clean_up_tokenization_spaces"].as_bool(),
+        })
+    }
+
+    fn add_to(&self, w: &mut GgufWriter) {
+        w.add("tokenizer.ggml.model", Meta::Str("gpt2".into()));
+        w.add("tokenizer.ggml.pre", Meta::Str("qwen2".into()));
+        w.add("tokenizer.ggml.tokens", Meta::StrArray(self.tokens.clone()));
+        w.add("tokenizer.ggml.token_type", Meta::I32Array(self.types.clone()));
+        w.add("tokenizer.ggml.merges", Meta::StrArray(self.merges.clone()));
+        for (typ, id) in &self.special_ids {
+            let key = match *typ {
+                "bos" => "bos_token_id",
+                "eos" => "eos_token_id",
+                "unk" => "unknown_token_id",
+                "sep" => "seperator_token_id",
+                "pad" => "padding_token_id",
+                _ => "mask_token_id",
+            };
+            w.add(&format!("tokenizer.ggml.{key}"), Meta::U32(*id));
+        }
+        for (typ, value) in &self.add_special {
+            w.add(&format!("tokenizer.ggml.add_{typ}_token"), Meta::Bool(*value));
+        }
+        if let Some(t) = &self.chat_template {
+            w.add("tokenizer.chat_template", Meta::Str(t.clone()));
+        }
+        if self.nfc {
+            w.add("tokenizer.ggml.normalizer.nfc", Meta::Bool(true));
+        }
+        if let Some(v) = self.clean_spaces {
+            w.add("tokenizer.ggml.clean_spaces", Meta::Bool(v));
+        }
+    }
+}
+
+/// The converter's `does_token_look_special`, for an added token not marked special.
+fn looks_special(token: &str) -> bool {
+    matches!(token, "<pad>" | "<mask>" | "<2mass>" | "[@BOS@]")
+        || (token.starts_with("<|") && token.ends_with("|>"))
+        || (token.starts_with("<\u{ff5c}") && token.ends_with("\u{ff5c}>"))
+        || (token.starts_with("<unused") && token.ends_with('>'))
+}
+
+/// The merges as "a b" lines: a list of strings is that already, and a list of pairs (newer
+/// tokenizers, which allow a space in a piece) has the space written as U+0120.
+fn merges(v: &Value) -> Result<Vec<String>> {
+    let list = v.as_array().context("tokenizer.json has no merges")?;
+    ensure!(!list.is_empty(), "tokenizer.json has no merges");
+    list.iter()
+        .map(|m| match m {
+            Value::String(s) => Ok(s.clone()),
+            Value::Array(pair) if pair.len() == 2 => {
+                let part = |p: &Value| -> Result<String> {
+                    Ok(p.as_str()
+                        .context("a merge is not text")?
+                        .chars()
+                        .map(|c| if c == ' ' { '\u{120}' } else { c })
+                        .collect())
+                };
+                Ok(format!("{} {}", part(&pair[0])?, part(&pair[1])?))
+            }
+            other => bail!("unknown merge format: {other}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_what_llama_cpp_reads() {
+        for (hf, gg) in [
+            ("model.embed_tokens.weight", "token_embd.weight"),
+            ("model.norm.weight", "output_norm.weight"),
+            ("lm_head.weight", "output.weight"),
+            ("model.layers.0.input_layernorm.weight", "blk.0.attn_norm.weight"),
+            ("model.layers.12.self_attn.q_proj.bias", "blk.12.attn_q.bias"),
+            ("model.layers.3.self_attn.o_proj.weight", "blk.3.attn_output.weight"),
+            ("model.layers.23.mlp.down_proj.weight", "blk.23.ffn_down.weight"),
+            ("model.layers.2.post_attention_layernorm.weight", "blk.2.ffn_norm.weight"),
+        ] {
+            assert_eq!(gguf_name(hf).unwrap().as_deref(), Some(gg), "{hf}");
+        }
+        assert_eq!(gguf_name("model.layers.0.self_attn.rotary_emb.inv_freq").unwrap(), None);
+        assert!(gguf_name("model.layers.0.mlp.experts.0.up_proj.weight").is_err());
+        assert!(gguf_name("model.mystery.weight").is_err());
+    }
+
+    #[test]
+    fn the_size_label_is_gguf_pys() {
+        assert_eq!(size_label(494_032_768), "494M");
+        // (what `gguf.size_label` answers for the same counts)
+        assert_eq!(size_label(1_543_714_304), "1.5B");
+        assert_eq!(size_label(7_615_616_512), "7.6B");
+        assert_eq!(size_label(32_763_876_352), "33B");
+        assert_eq!(size_label(70_000), "70K");
+        assert_eq!(size_label(135_000_000), "135M");
+        assert_eq!(size_label(999_999_999), "1000M");
+    }
+
+    #[test]
+    fn merges_in_either_format() {
+        let strings: Value = serde_json::json!(["\u{120} t", "h e"]);
+        assert_eq!(merges(&strings).unwrap(), ["\u{120} t", "h e"]);
+        let pairs: Value = serde_json::json!([["a b", "c"], ["x", "y"]]);
+        assert_eq!(merges(&pairs).unwrap(), ["a\u{120}b c", "x y"]);
+        assert!(merges(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn a_q8_0_weight_with_a_short_row_falls_back_to_f16() {
+        let t = |name: &str, shape: &[usize]| Planned {
+            hf_name: String::new(),
+            gguf_name: name.into(),
+            shape: shape.to_vec(),
+        };
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 64]).ty(OutType::Q8_0), OutType::Q8_0);
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 48]).ty(OutType::Q8_0), OutType::F16);
+        assert_eq!(t("blk.0.attn_q.bias", &[48]).ty(OutType::Q8_0), OutType::F32);
+        assert_eq!(t("blk.0.attn_norm.weight", &[64]).ty(OutType::F16), OutType::F32);
+        assert_eq!(t("token_embd.weight", &[10, 64]).ty(OutType::Bf16), OutType::Bf16);
+    }
+
+    #[test]
+    fn what_is_not_qwen2_is_refused() {
+        let cfg = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let base = r#"{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"num_hidden_layers":2,"max_position_embeddings":64,
+            "hidden_size":8,"intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,"rms_norm_eps":1e-6,"vocab_size":10}"#;
+        assert!(Hyper::read(&cfg(base)).is_ok());
+        assert!(Hyper::read(&cfg(&base.replace("qwen2\"", "llama\""))).is_err());
+        assert!(
+            Hyper::read(&cfg(&base.replace("\"vocab_size\":10", "\"vocab_size\":10,\"use_sliding_window\":true")))
+                .is_err()
+        );
+        let scaled = base
+            .replace("\"vocab_size\":10", "\"vocab_size\":10,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0}");
+        assert!(Hyper::read(&cfg(&scaled)).unwrap_err().to_string().contains("yarn"));
+        let plain = base.replace(
+            "\"vocab_size\":10",
+            "\"vocab_size\":10,\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":1000000.0}",
+        );
+        assert_eq!(Hyper::read(&cfg(&plain)).unwrap().rope_theta, Some(1_000_000.0));
+    }
+    /// A model of one layer, as files: enough for the converter, not for a sentence.
+    fn tiny_model(dir: &Path, tied: bool, extra_tensor: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let (h, heads, kv, hd, ffn, vocab) = (32usize, 2usize, 1usize, 16usize, 64usize, 20usize);
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "num_hidden_layers": 1,
+                "max_position_embeddings": 128, "hidden_size": h, "intermediate_size": ffn,
+                "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0, "vocab_size": vocab, "tie_word_embeddings": tied,
+                "bos_token_id": 3, "eos_token_id": 4
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut vocab_map = serde_json::Map::new();
+        for (i, t) in ["a", "b", "c", "\u{120}a", "ab", "\u{120}ab"].iter().enumerate() {
+            vocab_map.insert(t.to_string(), (i as u64).into());
+        }
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::json!({
+                "model": { "type": "BPE", "vocab": vocab_map, "merges": ["a b", "\u{120} ab"] },
+                "pre_tokenizer": { "type": "Sequence", "pretokenizers": [
+                    { "type": "Split", "pattern": { "Regex": QWEN2_SPLIT.to_string() + r"|\s*[\r\n]+|\s+(?!\S)|\s+" } },
+                    { "type": "ByteLevel", "add_prefix_space": false } ] },
+                "post_processor": { "type": "ByteLevel" },
+                "normalizer": { "type": "NFC" },
+                "added_tokens": [
+                    { "id": 6, "content": "<|endoftext|>", "special": true },
+                    { "id": 7, "content": "<|im_start|>", "special": true },
+                    { "id": 8, "content": "<tool>", "special": false } ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"eos_token":"<|endoftext|>","pad_token":"<|endoftext|>","bos_token":null,"add_bos_token":false,"clean_up_tokenization_spaces":false,"chat_template":"{{ messages }}"}"#,
+        )
+        .unwrap();
+
+        let mut tensors: Vec<(String, Vec<usize>)> = vec![("model.embed_tokens.weight".into(), vec![vocab, h])];
+        for (n, shape) in [
+            ("input_layernorm.weight", vec![h]),
+            ("self_attn.q_proj.weight", vec![heads * hd, h]),
+            ("self_attn.q_proj.bias", vec![heads * hd]),
+            ("self_attn.k_proj.weight", vec![kv * hd, h]),
+            ("self_attn.k_proj.bias", vec![kv * hd]),
+            ("self_attn.v_proj.weight", vec![kv * hd, h]),
+            ("self_attn.v_proj.bias", vec![kv * hd]),
+            ("self_attn.o_proj.weight", vec![h, heads * hd]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("mlp.gate_proj.weight", vec![ffn, h]),
+            ("mlp.up_proj.weight", vec![ffn, h]),
+            ("mlp.down_proj.weight", vec![h, ffn]),
+        ] {
+            tensors.push((format!("model.layers.0.{n}"), shape));
+        }
+        tensors.push(("model.norm.weight".into(), vec![h]));
+        if !tied {
+            tensors.push(("lm_head.weight".into(), vec![vocab, h]));
+        }
+        if extra_tensor {
+            tensors.push(("model.layers.0.mlp.experts.0.up_proj.weight".into(), vec![4, 4]));
+        }
+        // (f32 values that are exact in f16 and Q8_0: a step of 1/16)
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (i, (name, shape)) in tensors.iter().enumerate() {
+            let n: usize = shape.iter().product();
+            let start = data.len();
+            for j in 0..n {
+                data.extend_from_slice(&(((i * 7 + j) % 16) as f32 / 16.0).to_le_bytes());
+            }
+            header.insert(
+                name.clone(),
+                serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, data.len()] }),
+            );
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("opokay-convert-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_tiny_model_converts_and_reads_back() {
+        use opokay_core::gguf::Gguf;
+        let dir = scratch("tiny");
+        tiny_model(&dir.join("m"), true, false);
+        let out = dir.join("m.gguf");
+        let size = convert(&dir.join("m"), &out, OutType::Q8_0, Some("tiny"), true).unwrap();
+        assert_eq!(size, std::fs::metadata(&out).unwrap().len());
+
+        let g = Gguf::open(&out).unwrap();
+        let s = |k: &str| g.meta[k].as_str().map(str::to_string);
+        assert_eq!(s("general.architecture").as_deref(), Some("qwen2"));
+        assert_eq!(s("general.name").as_deref(), Some("tiny"));
+        assert_eq!(g.meta["qwen2.attention.head_count"].as_u64(), Some(2));
+        assert_eq!(g.meta["qwen2.attention.key_length"].as_u64(), Some(16));
+        assert_eq!(g.meta["general.file_type"].as_u64(), Some(7));
+        assert_eq!(s("tokenizer.ggml.pre").as_deref(), Some("qwen2"));
+        assert_eq!(s("tokenizer.chat_template").as_deref(), Some("{{ messages }}"));
+        // ids: eos and pad from the config's names, bos from config.json
+        assert_eq!(g.meta["tokenizer.ggml.eos_token_id"].as_u64(), Some(6));
+        assert_eq!(g.meta["tokenizer.ggml.padding_token_id"].as_u64(), Some(6));
+        assert_eq!(g.meta["tokenizer.ggml.bos_token_id"].as_u64(), Some(3));
+        assert!(matches!(g.meta["tokenizer.ggml.add_bos_token"], opokay_core::gguf::Value::Bool(false)));
+        // one layer of 12 tensors, the embeddings and the final norm; tied, so no output
+        assert_eq!(g.tensors.len(), 14);
+        let by: BTreeMap<&str, _> = g.tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        assert!(!by.contains_key("output.weight"));
+        assert_eq!(by["token_embd.weight"].shape, vec![20, 32]);
+        assert_eq!(by["blk.0.attn_q.weight"].shape, vec![32, 32]);
+        // 1-d tensors and norms are f32, the weights Q8_0 (rows of 32 fit)
+        assert_eq!(by["blk.0.attn_q.bias"].dtype, opokay_core::ggml::GgmlType::F32);
+        assert_eq!(by["blk.0.attn_norm.weight"].dtype, opokay_core::ggml::GgmlType::F32);
+        assert_eq!(by["blk.0.attn_q.weight"].dtype, opokay_core::ggml::GgmlType::Q8_0);
+        // the vocabulary is the model's size, the padding marked unused
+        match &g.meta["tokenizer.ggml.tokens"] {
+            opokay_core::gguf::Value::Array(t) => {
+                assert_eq!(t.len(), 20);
+                assert_eq!(t[8].as_str(), Some("<tool>"));
+                assert_eq!(t[9].as_str(), Some("[PAD9]"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match &g.meta["tokenizer.ggml.token_type"] {
+            opokay_core::gguf::Value::Array(t) => {
+                let types: Vec<i128> =
+                    t.iter().map(|v| if let opokay_core::gguf::Value::Int(i) = v { *i } else { -1 }).collect();
+                assert_eq!(&types[..10], [1, 1, 1, 1, 1, 1, 3, 3, 4, 5]);
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_untied_model_has_an_output_and_the_chat_template_can_be_left_out() {
+        use opokay_core::gguf::Gguf;
+        let dir = scratch("untied");
+        tiny_model(&dir.join("m"), false, false);
+        let out = dir.join("m.gguf");
+        convert(&dir.join("m"), &out, OutType::F16, None, false).unwrap();
+        let g = Gguf::open(&out).unwrap();
+        assert_eq!(g.tensors.len(), 15);
+        assert!(g.tensors.iter().any(|(n, _)| n == "output.weight"));
+        assert!(!g.meta.contains_key("tokenizer.chat_template"));
+        assert_eq!(g.meta["general.name"].as_str(), Some("m"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_config_does_not_describe_is_refused_and_leaves_nothing() {
+        let dir = scratch("refused");
+        tiny_model(&dir.join("extra"), true, true);
+        let out = dir.join("extra.gguf");
+        let error = convert(&dir.join("extra"), &out, OutType::F16, None, true).unwrap_err().to_string();
+        assert!(error.contains("experts"), "{error}");
+        assert!(!out.exists());
+
+        // a pre-tokenizer that is not Qwen2's
+        tiny_model(&dir.join("pre"), true, false);
+        let tj = std::fs::read_to_string(dir.join("pre/tokenizer.json")).unwrap();
+        std::fs::write(dir.join("pre/tokenizer.json"), tj.replace("(?i:", "(?:")).unwrap();
+        let error = convert(&dir.join("pre"), &dir.join("pre.gguf"), OutType::F16, None, true).unwrap_err().to_string();
+        assert!(error.contains("pre-tokenizer"), "{error}");
+        assert!(!dir.join("pre.gguf").exists());
+
+        // weights of another shape than config.json says
+        tiny_model(&dir.join("shape"), true, false);
+        let cfg = std::fs::read_to_string(dir.join("shape/config.json")).unwrap();
+        std::fs::write(
+            dir.join("shape/config.json"),
+            cfg.replace("\"intermediate_size\":64", "\"intermediate_size\":96"),
+        )
+        .unwrap();
+        let error =
+            convert(&dir.join("shape"), &dir.join("shape.gguf"), OutType::F16, None, true).unwrap_err().to_string();
+        assert!(error.contains("shape"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
