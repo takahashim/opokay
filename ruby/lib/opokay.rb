@@ -1,15 +1,9 @@
 # frozen_string_literal: true
 
-# opokay from Ruby: the model runs in `opokay worker` (Rust, a child process); the prompts, the
-# parts and the outputs are written here.
+# opokay from Ruby: the model runs in `opokay worker` (Rust, a child process), and
+# `Opokay::Worker` is the requests to it. That is all `require "opokay"` loads, for a program
+# that writes its own prompts; the document commands are `require "opokay/commands"`.
 module Opokay
 end
 
 require_relative "opokay/worker"
-require_relative "opokay/run_log"
-require_relative "opokay/gen"
-require_relative "opokay/documents"
-require_relative "opokay/load_options"
-require_relative "opokay/command"
-require_relative "opokay/summarize"
-require_relative "opokay/review"

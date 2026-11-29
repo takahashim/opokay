@@ -2322,3 +2322,18 @@ Llama (BOS と `rope_scaling` が別)、LoRA を載せたままの生成、slidi
 - worker の `PROTOCOL` を 2 に (Rust と Ruby)。`ready` の `format` は `Format::name`。
 - `from_hf_qwen2` は `head_dim` があれば hidden / heads の割り切れを見ない。`attn_bench` の `CUT=v` と `WGS=N` を subgroup 版にも効かせ、
   何にも当たらなければ止める (まだ動かしていない)。`qwen2_default_gpu_matches_hf` は重みがなければ skip。DESIGN の worker の説明を更新。
+
+### 8.83 Ruby の gem: `require "opokay"` は worker だけ、本体は PATH からも (2026-11-29)
+
+他のアプリケーションから `Opokay::Worker` を使うため。その backend は学習側のトークン化と、生成をworker に任せる (8.81)。
+
+- `require "opokay"` は `Opokay::Worker` だけを読む。文書のコマンド (`Gen`、`Command`、`Summarize`、`Review` ほか) は
+  `require "opokay/commands"` (`ruby/lib/opokay/commands.rb`)。`exe/` の 2 つはこちらを読む。読む順はこれまでと同じ。
+- `Worker.bin` は `OPOKAY_BIN` (空なら無いものとする)、なければリポジトリのリリースビルド、なければ PATH の `opokay`。
+  これまでは前の 2 つだけで、gem として入れるとリポジトリが無いので見つからなかった。チェックアウトではリリースビルドを
+  PATH より先にする (Ruby の側と同じ版の本体)。どれも無ければリリースビルドのパスを返し、エラーはそれと 3 つの手段を言う。
+- gemspec の `summary` を worker と文書のコマンドの両方に。
+- 確認: `ruby/test/test_bin.rb` (モデル不要、4 本): `OPOKAY_BIN`、リリースビルドと PATH の順、PATH だけのとき、
+  `require "opokay"` が `Summarize` を読まないこと (別のプロセスで)。`test_worker.rb` は Mac (M2) で通る。
+  `exe/opokay-summarize`、`opokay-review` の `--help` が出る。
+- 本体を gem に入れること (torobi と同じ platform gem) はまだしない。

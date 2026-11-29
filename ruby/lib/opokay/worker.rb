@@ -55,8 +55,20 @@ module Opokay
       def cancel = @worker.send(:write, op: "cancel", target: @id)
     end
 
-    # The opokay binary: $OPOKAY_BIN, else the repository's release build.
-    def self.bin = ENV["OPOKAY_BIN"] || File.expand_path("../../../target/release/opokay", __dir__)
+    # The repository's release build, for a checkout.
+    BUILT = File.expand_path("../../../target/release/opokay", __dir__)
+
+    # The opokay binary: $OPOKAY_BIN, else the repository's release build (a checkout), else
+    # `opokay` on PATH (an installed gem, which has no repository around it). The release build
+    # when none of them is there, for the error to name.
+    def self.bin(env: ENV, built: BUILT)
+      given = env["OPOKAY_BIN"]
+      return given if given && !given.empty?
+      return built if File.executable?(built)
+
+      dirs = env.fetch("PATH", "").split(File::PATH_SEPARATOR)
+      dirs.map { |d| File.join(d, "opokay") }.find { |p| File.file?(p) && File.executable?(p) } || built
+    end
 
     # A worker on `model` (`args`: opokay's load options, as `"--mtp", path`), closed after
     # the block if one is given. `log` gets the worker's notes (stderr).
@@ -74,7 +86,9 @@ module Opokay
     attr_reader :info
 
     def initialize(model, *args, log: $stderr, bin: Worker.bin)
-      raise Error, "no opokay binary at #{bin} (cargo build --release -p opokay, or set OPOKAY_BIN)" unless File.executable?(bin)
+      unless File.executable?(bin)
+        raise Error, "no opokay binary at #{bin} (cargo build --release -p opokay, opokay on PATH, or set OPOKAY_BIN)"
+      end
 
       @stdin, @stdout, @stderr, @process = Open3.popen3(bin, "worker", model.to_s, *args.map(&:to_s))
       @lock = Mutex.new
