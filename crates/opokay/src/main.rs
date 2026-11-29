@@ -13,6 +13,7 @@
 //! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
 
 mod batch;
+mod convert;
 mod doc;
 mod load;
 mod ocr;
@@ -63,6 +64,12 @@ enum Cmd {
     Ocr {
         #[command(flatten)]
         args: ocr::OcrArgs,
+    },
+    /// A Hugging Face checkpoint (Qwen2 / Qwen2.5) as one GGUF file, for llama.cpp, Ollama and
+    /// opokay, without Python.
+    Convert {
+        #[command(flatten)]
+        args: convert::ConvertArgs,
     },
     /// The model behind a pipe: JSON requests on stdin, JSON answers on stdout (for the Ruby
     /// commands in `ruby/`; see `worker.rs`).
@@ -179,5 +186,6 @@ fn main() -> anyhow::Result<()> {
         Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
         Cmd::Worker { load } => worker::run(&load),
         Cmd::Ocr { args } => ocr::run(&args),
+        Cmd::Convert { args } => convert::run(&args),
     }
 }

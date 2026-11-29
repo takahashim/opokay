@@ -2363,3 +2363,41 @@ Linux (Radeon 780M、Vulkan) では通るので、Apple だけで起きる。
   両方の経路で通る。
 - **未確認**: Linux (Radeon 780M) で、`qwen_vs_cpu` が変わらず通ること、`attn_bench` で速さが落ちていないこと (`pw` の読みが vec4 1 回から
   スカラー 4 回になった)。`opokay chat` と worker での実際の生成を Mac で。
+
+### 8.85 `opokay convert`: Qwen2 / Qwen2.5 の HF のディレクトリを GGUF に (Python 無し、2026-11-29)
+
+rpeft (Ruby の LoRA fine-tuning) の `export_gguf` を Python なしで動かすため。rpeft は llama.cpp の `convert_hf_to_gguf.py` を呼んでいる。
+学習した adapter を merge したモデル (torobi の `export_model!(merge:)`、HF の配置) を、llama.cpp / Ollama / opokay が読める 1 つの
+GGUF にする。`opokay convert HF_DIR -o OUT.gguf [--outtype f32|f16|bf16|q8_0] [--name N] [--no-chat-template]`。
+
+- **仕様は llama.cpp の変換器のソースから** (2026-11-29 の master。変換器は `conversion/` に分かれ、Qwen2 は基底クラスの標準の処理)。
+  - メタデータ: `qwen2.{block_count,context_length,embedding_length,feed_forward_length,attention.head_count,head_count_kv,
+    layer_norm_rms_epsilon,rope.freq_base}` (`head_dim` が config にあれば `key_length` / `value_length`)、`general.*` (`file_type`、
+    `quantization_version` 2、`size_label` は gguf-py の `size_label` と同じ)。
+  - テンソル: `token_embd`、`blk.N.{attn_norm,attn_q,attn_k,attn_v,attn_output,ffn_norm,ffn_gate,ffn_up,ffn_down}`、`output_norm`、
+    tied でなければ `output`。q / k / v の bias あり、q / k の並べ替えなし。1 次元と `*_norm.weight` は f32、残りは出力の型。Q8_0 は行が 32 の倍数でなければ
+    f16 に落とす (変換器と同じ)。
+  - 語彙: `gpt2` BPE、`pre` は `qwen2`。トークンはモデルの `vocab_size` まで並べ、tokenizer.json に無い id は `[PAD<id>]` (型 5)。追加トークンは
+    `special` か `<|...|>` なら CONTROL (3)、他は USER_DEFINED (4)。merges は文字列でも `[a, b]` の対でも (対の中の空白は U+0120)。bos / eos / pad などの id は
+    tokenizer_config.json のトークン名を tokenizer.json の追加トークンから引き、残りは config.json の `*_token_id` (変換器の `SpecialVocab` の順)。
+    `add_bos_token` / `add_eos_token` は post_processor が ByteLevel なら false。chat template は `chat_template.jinja`、`chat_template.json`、
+    tokenizer_config.json の順 (`--no-chat-template` で外す: rpeft の `chat_template: false`、`gguf_new_metadata.py` が要らなくなる)。
+- **知らないものは断る**: model_type が qwen2 以外、`use_sliding_window`、rope scaling (yarn など)、Qwen2 の split の正規表現でない pre-tokenizer
+  (`pre = qwen2` と名乗ると llama.cpp が別の切り方をする)、ByteLevel 以外の post_processor、名前の分からないテンソル、config と形が合わない重み。
+  どれも何も書かずに理由を言う。出力は既存のファイルを置き換えず、失敗してもファイルを残さない (同じディレクトリに書いてからリンクする)。
+- **量子化は gguf-py とビット単位で一致**: `opokay-core::gguf_write` (新) の f16 / bf16 / Q8_0 を、公式の `gguf` パッケージが同じ f32 から作ったバイト列
+  (`tests/golden/gguf_quant.json`、`gen_gguf_quant.py`: 普通の重み、小さい値、大きい値、零のブロック、四捨五入の境界、f16 の範囲外、NaN、inf の 1,760 個) と比べる。
+- **確認** (Qwen2.5-0.5B、この Mac): f16 に 4.7 秒 (994,156,288 バイト)、Q8_0 に 1.8 秒 (531,067,648 バイト)。公式の `GGUFReader` で
+  読める: 290 テンソル (f16 は F16 169 + F32 121、Q8_0 は Q8_0 169 + F32 121)、形は HF の逆順、チェックポイントとの誤差は f16 で 3.6e-7、Q8_0 で 4.0e-3 (最大値に対して)、
+  トークン 151,936 個 (型 1: 151,643、3: 20、4: 2、5: 271) が tokenizer.json の語彙と同じ、merges 151,387 個が同じ。
+- **llama.cpp の変換器と同じファイル** (llama.cpp `918fe46` (2026-11-28) の `convert_hf_to_gguf.py` を隔離した venv で同じチェックポイントに流し、
+  `scripts/diff_gguf.py` で突き合わせた): f32、f16、bf16、Q8_0 のどれも、**290 テンソルの型、形、バイトがすべて一致**。キーと値は 27 個のうち 26 個が
+  同じで、違うのは `general.name` と、公式だけが書く `general.finetune` (どちらもディレクトリ名 = HF のキャッシュのスナップショットのハッシュから決まる。
+  こちらは `--name`)。f16 のファイルの大きさの差 96 バイトはその 1 キー分。
+- **本物の llama.cpp で動く** (同じ `918fe46` を Metal でビルド): `llama-tokenize` が 8 つの文 (日本語、コード、空白の連続、絵文字、`<|im_start|>` などの
+  特殊トークン、CRLF) で HF のトークナイザと同じ ids。`llama-completion` の greedy が、5 つのプロンプトのうち 3 つで opokay (HF の f32、CPU) と全文一致
+  (f16 も Q8_0 も)。残りの 2 つ (コードの補完と「昔々…」) は途中から別の語になる: f32 の GGUF でも同じなので f16 の丸めではなく、上位 2 つが僅差の所で
+  llama.cpp と opokay の数値が分かれた (8.80 の `Assistant` / `You` と同じ現象)。変換のせいではない (テンソルは公式と同じバイト)。
+- 手元の注意: 検証用に GGUF を作ると 1 つで 1〜2 GiB で、f32 の公式と自前の 2 つを並べると 4 GiB。ディスクが満杯になって公式の変換が失敗した。
+- まだしていないこと: Qwen2.5 の他の大きさ (1.5B 以上の head_dim 128、7B の untied な `output.weight`、分割された safetensors)、Instruct (chat template の
+  既定の system)、merge 済みの fine-tune を通した一巡 (torobi の `export_model!(merge:)` → `opokay convert` → llama.cpp)。
