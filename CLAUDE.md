@@ -55,6 +55,7 @@ GitHub にはまだ公開していない (remote なし)。公開はユーザー
 ```sh
 cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
 ./target/release/opokay convert HF_DIR -o MODEL.gguf [--outtype q8_0] [--no-chat-template]   # Qwen2 / Qwen2.5 の HF のディレクトリを GGUF に (Python 無し、HISTORY 8.85)
+./target/release/opokay chat HF_DIR --lora ADAPTER_DIR "..."   # Qwen2 / Qwen2.5 に LoRA の adapter を読み込み時に足す (merge しない、HISTORY 8.86)
 ./target/release/opokay summarize MODEL.gguf BOOK.epub -o SUMMARY.md   # PDF / EPUB / テキストの要約 (--dry-run で分け方だけ)
 ./target/release/opokay review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)
 ./target/release/opokay summarize MODEL.gguf A.epub B.pdf ... --out-dir OUT --parallel 3 --skip-existing   # 多くの文書を並べて

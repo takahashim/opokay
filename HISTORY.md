@@ -2401,3 +2401,22 @@ GGUF にする。`opokay convert HF_DIR -o OUT.gguf [--outtype f32|f16|bf16|q8_0
 - 手元の注意: 検証用に GGUF を作ると 1 つで 1〜2 GiB で、f32 の公式と自前の 2 つを並べると 4 GiB。ディスクが満杯になって公式の変換が失敗した。
 - まだしていないこと: Qwen2.5 の他の大きさ (1.5B 以上の head_dim 128、7B の untied な `output.weight`、分割された safetensors)、Instruct (chat template の
   既定の system)、merge 済みの fine-tune を通した一巡 (torobi の `export_model!(merge:)` → `opokay convert` → llama.cpp)。
+
+### 8.86 `--lora`: LoRA の adapter を、merge せずに読み込み時に重みに足す (2026-11-29)
+
+rpeft の `Adapter#generate` (merge せずに adapter を載せて生成する) のため。これまでは、adapter を base に merge した 1 GB 超のモデルを一度書いてから読んでいた。
+`opokay chat|serve|worker MODEL_DIR --lora ADAPTER_DIR` で、MODEL_DIR は Qwen2 / Qwen2.5 の HF のディレクトリ、ADAPTER_DIR は PEFT の形
+(`adapter_config.json` と `adapter_model.safetensors`。torobi の `export_adapter!` が書くものも、PEFT が書くものも)。
+
+- **`opokay-core::lora`** (新): 重みの表 (`HashMap<String, TensorRef>`) に adapter を適用する。`W = W0 + (alpha / r) B A` を f32 で計算し、**触った重みは f32 で持つ**
+  (bf16 に丸め直すと、adapter の小さな差分が落ちる。増えるのは adapter が触る q / v だけ)。`trainable_token_indices` の行 (`token_adapter.trainable_tokens_delta`、
+  PEFT ではテーブルの行そのもの) は、テーブルの行を置き換える。`Model::load_with(path, backend, opts, lora)` が、表を作った直後、`build` の前に呼ぶ
+  (`Model::load` は `None` で呼ぶだけ)。GGUF には適用しない (量子化済みの重みには足さない)。
+- **知らないものは断る**: `peft_type` が LORA 以外、`use_rslora`、`use_dora`、`bias` が none 以外、`modules_to_save`、層ごとの rank / alpha、`target_modules` が正規表現、
+  名前の分からないテンソル、モデルに無い重み、形が合わない行列、片方しかない lora_A / lora_B。どれも名前を挙げて断る。
+- **確認**: 手計算の 3×2 (`W + 2 B A`)、PEFT の行の置き換え、bf16 の重みに 1.0 + 0.001 の差分 (bf16 では落ちる) が残ること、断る場合 (5 本、`opokay-core`)。
+  実物 (Qwen2.5-0.5B、rpeft-torobi で学習した rank 8 の adapter、greedy 40 トークン、3 つのプロンプト): CPU (f32) は、merge した 2 GB のモデルと base + `--lora` が
+  **3 つとも同じ出力** (adapter なしの base は説明文、あると Ruby のコードだけ)。GPU は 3 つ中 2 つが同じで、1 つは別の書き方 (GPU の経路は重みを Q8 にするので、
+  f32 の和の最後の桁の違いが量子化の境界で効き、上位 2 つが僅差の所で入れ替わる。8.80 の `Assistant` / `You` と同じ現象)。読み込みは CPU で 3.7 秒
+  (merge したモデルは 15.3 秒、merge 自体が別に 10 秒)。
+- まだ: serve / summarize / review での使い方の確認、MoE や Qwen3.5 への適用 (名前の規則が違う)。
