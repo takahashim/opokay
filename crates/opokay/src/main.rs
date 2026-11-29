@@ -13,6 +13,7 @@
 //! runs on the GPU (`--cpu`: the f32 CPU reference, for small models).
 
 mod batch;
+mod convert;
 mod doc;
 mod load;
 mod ocr;
@@ -64,6 +65,12 @@ enum Cmd {
         #[command(flatten)]
         args: ocr::OcrArgs,
     },
+    /// A Hugging Face checkpoint (Qwen2 / Qwen2.5) as one GGUF file, for llama.cpp, Ollama and
+    /// opokay, without Python.
+    Convert {
+        #[command(flatten)]
+        args: convert::ConvertArgs,
+    },
     /// The model behind a pipe: JSON requests on stdin, JSON answers on stdout (for the Ruby
     /// commands in `ruby/`; see `worker.rs`).
     Worker {
@@ -108,6 +115,11 @@ pub struct LoadArgs {
     /// Conversation states kept for reuse by the next turn.
     #[arg(long, default_value_t = 4)]
     pub snapshots: usize,
+    /// A LoRA adapter (PEFT's directory: `adapter_config.json` and `adapter_model.safetensors`),
+    /// applied to the weights as they are read, with no merged model written. For a Qwen2 /
+    /// Qwen2.5 checkpoint directory.
+    #[arg(long)]
+    pub lora: Option<std::path::PathBuf>,
     /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors) for
     /// speculative decoding.
     #[arg(long)]
@@ -179,5 +191,6 @@ fn main() -> anyhow::Result<()> {
         Cmd::Serve { load, addr, name } => server::serve(load, &addr, name),
         Cmd::Worker { load } => worker::run(&load),
         Cmd::Ocr { args } => ocr::run(&args),
+        Cmd::Convert { args } => convert::run(&args),
     }
 }
