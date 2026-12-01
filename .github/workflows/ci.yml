@@ -45,6 +45,19 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+  ruby:
+    # Where the gem finds the binary, and the gems release.yml builds (with a stand-in for
+    # the binary). Needs neither a model nor a build of opokay.
+    name: Ruby gem
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"   # the oldest the gem takes
+      - name: Tests
+        run: ruby -Iruby/lib ruby/test/test_bin.rb
+
   kernels:
     # The GPU kernels against host references, on lavapipe (Mesa's software Vulkan).
     # Its subgroups are narrower than 32 lanes, so this covers the prefill GEMMs (f32 and

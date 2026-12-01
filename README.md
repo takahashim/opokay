@@ -22,8 +22,11 @@ kept, unedited, in [docs/from-yaxus](docs/from-yaxus).
 Builds for Apple Silicon (`opokay-<version>-aarch64-apple-darwin.tar.gz`) and for x86_64 Linux
 (`opokay-<version>-x86_64-unknown-linux-gnu.tar.gz`), each with its `.sha256`, are attached to each
 [release](https://github.com/takahashim/opokay/releases). Elsewhere, or for the latest `main`,
-build it: `cargo build --release -p opokay`. The Ruby gem in `ruby/` looks for the binary in
-`$OPOKAY_BIN`, then on `PATH`.
+build it: `cargo build --release -p opokay`.
+
+From Ruby, `gem "opokay"` (the gem in `ruby/`): on Apple Silicon and x86_64 Linux it carries the
+binary of its own version, so nothing else is installed. Elsewhere the gem has no binary, and
+looks for one in `$OPOKAY_BIN`, then on `PATH`; `$OPOKAY_BIN` also overrides the one carried.
 
 The Linux build needs a CPU with AVX2, FMA and F16C (Intel since Haswell, AMD since Zen), a
 glibc of 2.35 or later, and a Vulkan 1.3 driver (Mesa's RADV on Radeon). It runs on any Vulkan
