@@ -1,8 +1,9 @@
 name: release
 
-# Build the `opokay` binary for Apple Silicon when a version tag is pushed, and attach it to
-# the GitHub Release with its checksum. The binary links only macOS's own frameworks (Metal,
-# Foundation, ...); its shaders are WGSL inside it, so there is nothing to ship beside it.
+# Build the `opokay` binary for Apple Silicon and for x86_64 Linux when a version tag is
+# pushed, and attach each to the GitHub Release with its checksum. The shaders are WGSL
+# inside the binary, so there is nothing to ship beside it: on macOS it links only the
+# system frameworks (Metal, Foundation, ...), on Linux it opens the Vulkan loader at run time.
 on:
   push:
     tags: ["v*"]
@@ -53,7 +54,56 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
-          fi
+          # The two jobs run at once: whichever is second finds the release already made.
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes \
+            || gh release view "${GITHUB_REF_NAME}" >/dev/null
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+
+  linux-x86_64:
+    name: opokay for x86_64-unknown-linux-gnu
+    # An old glibc (2.35), so that the binary runs on older distributions too. The GPU
+    # driver is not linked: wgpu opens libvulkan.so.1 when the program starts.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      # x86-64-v3 (AVX2, FMA, F16C: Intel since Haswell, AMD since Zen) rather than the
+      # runner's chip, which `target-cpu=native` would pick.
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p opokay
+      - name: Smoke test
+        run: |
+          target/release/opokay --help
+          ldd target/release/opokay
+          ldd --version | head -1
+      - name: Package
+        id: package
+        run: |
+          version="${GITHUB_REF_NAME:-dev}"
+          name="opokay-${version}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${name}"
+          cp target/release/opokay LICENSE-MIT LICENSE-APACHE README.md "dist/${name}/"
+          strip "dist/${name}/opokay"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The two jobs run at once: whichever is second finds the release already made.
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes \
+            || gh release view "${GITHUB_REF_NAME}" >/dev/null
           gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber

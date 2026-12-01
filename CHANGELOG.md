@@ -4,6 +4,11 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- Releases also carry a Linux build (x86_64, glibc 2.35 or later, built for x86-64-v3 CPUs).
+  It runs on Vulkan; only the Radeon 780M (RADV) has been checked.
+- The line printed when a model loads now lists which of f16, subgroups and matrix cores the GPU
+  offers, so a report of a slow run says which kernels it took.
+
 ## 0.1.0 - 2026-11-30
 
 The first release: a small LLM inference engine in Rust, with its own model code, tokenizer and
@@ -34,6 +39,6 @@ GPU kernels (WGSL through wgpu, on Metal and Vulkan). It uses neither llama.cpp 
 
 ### Known limitations
 
-- Binaries are built for Apple Silicon only. Linux builds from source.
+- Binaries are built for Apple Silicon only (0.1.0). Linux builds from source.
 - On GitHub's macOS runners the GPU is a virtual one that cannot run some kernels, so Metal is
   tested there only in part.
