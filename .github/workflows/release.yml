@@ -224,7 +224,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Configure RubyGems credentials
-        uses: rubygems/configure-rubygems-credentials@762a4b77c3300434bb57c7ce80b20e36231927aa # v2.0.0
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          # The account's ID (on its Pending Trusted Publishers page): a gem that is not on
+          # RubyGems yet is created by the first push only when the workflow names its owner.
+          owner: ${{ vars.RUBYGEMS_OWNER_ID }}
       - name: gem push
         run: |
           # The gem without a binary last, so that no platform falls back on it while its own
