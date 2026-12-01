@@ -25,8 +25,23 @@ pub(crate) const ARGMAX_ROWS: usize = 512;
 pub(crate) const ADD_NORM_SG_MAX_COLS: usize = 16 * 256;
 
 impl Gpu {
+    /// The API, the device and what the kernels could use of it (a report of a slow run
+    /// then says which paths it took).
     pub(crate) fn name(&self) -> String {
-        format!("{}: {}", self.caps.api, self.caps.name)
+        let c = &self.caps;
+        let mut features = Vec::new();
+        if c.f16 {
+            features.push("f16".to_string());
+        }
+        if c.subgroups {
+            features.push("subgroups".to_string());
+        }
+        if c.coop {
+            features.push(format!("matrix cores {0}x{0}", c.coop_size));
+        }
+        let features =
+            if features.is_empty() { "none of f16, subgroups, matrix cores".to_string() } else { features.join(", ") };
+        format!("{}: {} ({features})", c.api, c.name)
     }
 
     pub(crate) fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize, f16: bool) -> Result<Kv> {

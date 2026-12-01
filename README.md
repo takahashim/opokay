@@ -19,10 +19,19 @@ kept, unedited, in [docs/from-yaxus](docs/from-yaxus).
 
 ## Install
 
-A build for Apple Silicon is attached to each [release](https://github.com/takahashim/opokay/releases)
-(`opokay-<version>-aarch64-apple-darwin.tar.gz`, with its `.sha256`). Elsewhere, or for the latest
-`main`, build it: `cargo build --release -p opokay`. The Ruby gem in `ruby/` looks for the binary in
+Builds for Apple Silicon (`opokay-<version>-aarch64-apple-darwin.tar.gz`) and for x86_64 Linux
+(`opokay-<version>-x86_64-unknown-linux-gnu.tar.gz`), each with its `.sha256`, are attached to each
+[release](https://github.com/takahashim/opokay/releases). Elsewhere, or for the latest `main`,
+build it: `cargo build --release -p opokay`. The Ruby gem in `ruby/` looks for the binary in
 `$OPOKAY_BIN`, then on `PATH`.
+
+The Linux build needs a CPU with AVX2, FMA and F16C (Intel since Haswell, AMD since Zen), a
+glibc of 2.35 or later, and a Vulkan 1.3 driver (Mesa's RADV on Radeon). It runs on any Vulkan
+GPU, but it has been checked only on a Radeon 780M (RADV); NVIDIA and Intel GPUs are untested, and
+a GPU without subgroups of 32 lanes or matrix cores takes slower kernels. The line printed when a
+model loads says which the GPU has, e.g. `Vulkan: AMD Radeon 780M Graphics (RADV PHOENIX) (f16,
+subgroups, matrix cores 16x16)`. A software adapter such as llvmpipe is refused unless
+`OPOKAY_SOFTWARE_GPU=1`.
 
 ## Usage
 
