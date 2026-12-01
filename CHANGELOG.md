@@ -4,6 +4,10 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- The Ruby gem is released with the binaries: `gem "opokay"` installs a gem that carries the
+  `opokay` binary of the same version on Apple Silicon (`arm64-darwin`) and x86_64 Linux
+  (`x86_64-linux-gnu`), and a gem without it elsewhere. `Opokay::Worker.bin` takes the one the
+  gem carries before `opokay` on `PATH`; `OPOKAY_BIN` still comes first. `Opokay::VERSION`.
 - Releases also carry a Linux build (x86_64, glibc 2.35 or later, built for x86-64-v3 CPUs).
   It runs on Vulkan; only the Radeon 780M (RADV) has been checked.
 - The line printed when a model loads now lists which of f16, subgroups and matrix cores the GPU

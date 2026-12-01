@@ -1,2 +1,4 @@
 /target
 /web/local/pkg/
+/ruby/libexec/
+/ruby/*.gem

@@ -58,16 +58,32 @@ module Opokay
     # The repository's release build, for a checkout.
     BUILT = File.expand_path("../../../target/release/opokay", __dir__)
 
-    # The opokay binary: $OPOKAY_BIN, else the repository's release build (a checkout), else
-    # `opokay` on PATH (an installed gem, which has no repository around it). The release build
-    # when none of them is there, for the error to name.
-    def self.bin(env: ENV, built: BUILT)
+    # The binary a platform gem carries (script/build_gem.rb), of this gem's version.
+    BUNDLED = File.expand_path("../../libexec/opokay", __dir__)
+
+    # The opokay binary: $OPOKAY_BIN, else the repository's release build (a checkout), else the
+    # one this gem carries (a platform gem), else `opokay` on PATH. The one carried comes before
+    # PATH because it is the version this gem was released with (a newer `opokay` on PATH is
+    # used by setting OPOKAY_BIN). It is skipped when it does not run here (a CPU without AVX2,
+    # an older glibc), so that PATH still gets its turn. The release build when none of them is
+    # there, for the error to name.
+    def self.bin(env: ENV, built: BUILT, bundled: BUNDLED)
       given = env["OPOKAY_BIN"]
       return given if given && !given.empty?
       return built if File.executable?(built)
+      return bundled if File.file?(bundled) && File.executable?(bundled) && runs?(bundled)
 
       dirs = env.fetch("PATH", "").split(File::PATH_SEPARATOR)
       dirs.map { |d| File.join(d, "opokay") }.find { |p| File.file?(p) && File.executable?(p) } || built
+    end
+
+    # Whether `bin --version` runs and succeeds (the binary a platform gem carries may not run on
+    # this machine).
+    def self.runs?(bin)
+      _out, status = Open3.capture2e(bin, "--version")
+      status.success?
+    rescue SystemCallError
+      false
     end
 
     # A worker on `model` (`args`: opokay's load options, as `"--mtp", path`), closed after
@@ -87,7 +103,8 @@ module Opokay
 
     def initialize(model, *args, log: $stderr, bin: Worker.bin)
       unless File.executable?(bin)
-        raise Error, "no opokay binary at #{bin} (cargo build --release -p opokay, opokay on PATH, or set OPOKAY_BIN)"
+        raise Error, "no opokay binary at #{bin} (the gems for arm64-darwin and x86_64-linux-gnu carry one; " \
+                     "elsewhere cargo build --release -p opokay, then opokay on PATH or set OPOKAY_BIN)"
       end
 
       @stdin, @stdout, @stderr, @process = Open3.popen3(bin, "worker", model.to_s, *args.map(&:to_s))

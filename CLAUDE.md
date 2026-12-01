@@ -4,7 +4,7 @@ yaxus (PLaMo 3 翻訳サーバ、`~/git/yaxus`) からフォークした Rust �
 `qwen35`: Gated DeltaNet + gated attention) を、この機械 (Ryzen 7 8745H / Radeon 780M、60 GiB 共有メモリ、GTT 上限
 約 31 GiB) の GPU で動かす。用途は汎用チャット (`opokay chat`、OpenAI 互換の `opokay serve`)。
 2026-11-20 に yaxen から改名した (HISTORY 8.69、8.68 までの記録と venv の `yaxen-ref` は旧名のまま)。
-GitHub にはまだ公開していない (remote なし)。公開はユーザーの指示があってから。
+GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が macOS arm64 / Linux x86_64 の本体と gem を Release に付ける。RubyGems への push は PUBLISH_GEMS が "true" のときだけ。
 
 ## まず読むもの
 
@@ -70,7 +70,8 @@ scripts/docs.sh status DIR   # 文書 x 出力の表 (字数と時間、DIR/out/
 ruby/exe/opokay-summarize MODEL FILE... [opokay summarize と同じオプション]   # Ruby 版 (モデルは opokay worker、ruby/README.md)
 ruby/exe/opokay-review MODEL FILE... [opokay review と同じオプション]   # (scripts/docs.sh run ... --ruby でも)
 ruby -Iruby/lib ruby/test/test_worker.rb   # worker の要求のテスト (0.8B、CPU)
-ruby -Iruby/lib ruby/test/test_bin.rb      # 本体の探し方と require "opokay" の範囲 (モデル不要)
+ruby -Iruby/lib ruby/test/test_bin.rb      # 本体の探し方、gem の組み立て、require "opokay" の範囲 (モデル不要)
+ruby ruby/script/build_gem.rb [PLATFORM BINARY] [-o DIR]   # gem を作る (本体なしの `ruby` gem、または platform gem。リリースは release.yml、リポジトリ変数 PUBLISH_GEMS が "true" のタグで RubyGems へ push)
 cargo test --workspace                                   # 速いテスト (golden はモデルが無ければ skip)
 cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 OPOKAY_REQUIRE_GOLDEN=1 cargo test --release -p opokay-model --test tokenizer

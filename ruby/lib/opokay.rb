@@ -6,4 +6,5 @@
 module Opokay
 end
 
+require_relative "opokay/version"
 require_relative "opokay/worker"

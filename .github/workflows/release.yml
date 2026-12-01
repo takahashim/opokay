@@ -4,10 +4,21 @@ name: release
 # pushed, and attach each to the GitHub Release with its checksum. The shaders are WGSL
 # inside the binary, so there is nothing to ship beside it: on macOS it links only the
 # system frameworks (Metal, Foundation, ...), on Linux it opens the Vulkan loader at run time.
+#
+# The Ruby gem (ruby/) is released with it: a platform gem for each binary, carrying it
+# (arm64-darwin, x86_64-linux-gnu), and the gem without one (platform "ruby") for the rest.
+# Each platform gem is built and installed on its own platform, from the stripped binary that
+# goes into the tarball. They are pushed to RubyGems only when asked: a tag pushed while the
+# repository variable PUBLISH_GEMS is "true", or a run started by hand with publish_gems.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish_gems:
+        description: "Push the gems to RubyGems (Trusted Publishing)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # create the GitHub Release and upload assets
@@ -44,21 +55,46 @@ jobs:
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
           echo "name=${name}" >> "$GITHUB_OUTPUT"
+      - name: Check the binary that ships
+        run: |
+          bin="dist/${{ steps.package.outputs.name }}/opokay"
+          # strip rewrites the binary; Apple Silicon runs only a signed one (the linker's ad hoc signature).
+          codesign --verify --verbose "$bin"
+          "$bin" --version
+          # A tag names the version the binary and the gem are (Cargo.toml, ruby/lib/opokay/version.rb).
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            test "$("$bin" --version)" = "opokay ${GITHUB_REF_NAME#v}" \
+              || { echo "::error::the binary is not version ${GITHUB_REF_NAME#v}"; exit 1; }
+          fi
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build the platform gem
+        run: ruby ruby/script/build_gem.rb arm64-darwin "dist/${{ steps.package.outputs.name }}/opokay" -o dist
+      - name: Install the gem and run the binary it carries
+        working-directory: ${{ runner.temp }}
+        run: |
+          gem install --local "$GITHUB_WORKSPACE"/dist/opokay-*-arm64-darwin.gem
+          ruby -e 'require "opokay"; bin = Opokay::Worker.bin(env: {}); puts bin
+                   abort "not the binary the gem carries" unless bin.include?("/gems/opokay-")
+                   system(bin, "--version", exception: true)'
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.name }}
-          path: dist/*.tar.gz*
+          path: |
+            dist/*.tar.gz*
+            dist/*.gem
           if-no-files-found: error
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The two jobs run at once: whichever is second finds the release already made.
+          # The jobs run at once: whichever is second finds the release already made.
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
             || gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes \
             || gh release view "${GITHUB_REF_NAME}" >/dev/null
-          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.gem --clobber
 
   linux-x86_64:
     name: opokay for x86_64-unknown-linux-gnu
@@ -92,18 +128,118 @@ jobs:
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
           echo "name=${name}" >> "$GITHUB_OUTPUT"
+      - name: Check the binary that ships
+        run: |
+          bin="dist/${{ steps.package.outputs.name }}/opokay"
+          "$bin" --version
+          # A tag names the version the binary and the gem are (Cargo.toml, ruby/lib/opokay/version.rb).
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            test "$("$bin" --version)" = "opokay ${GITHUB_REF_NAME#v}" \
+              || { echo "::error::the binary is not version ${GITHUB_REF_NAME#v}"; exit 1; }
+          fi
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Build the platform gem
+        run: ruby ruby/script/build_gem.rb x86_64-linux-gnu "dist/${{ steps.package.outputs.name }}/opokay" -o dist
+      - name: Install the gem and run the binary it carries
+        working-directory: ${{ runner.temp }}
+        run: |
+          gem install --local "$GITHUB_WORKSPACE"/dist/opokay-*-x86_64-linux-gnu.gem
+          ruby -e 'require "opokay"; bin = Opokay::Worker.bin(env: {}); puts bin
+                   abort "not the binary the gem carries" unless bin.include?("/gems/opokay-")
+                   system(bin, "--version", exception: true)'
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.name }}
-          path: dist/*.tar.gz*
+          path: |
+            dist/*.tar.gz*
+            dist/*.gem
           if-no-files-found: error
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The two jobs run at once: whichever is second finds the release already made.
+          # The jobs run at once: whichever is second finds the release already made.
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
             || gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes \
             || gh release view "${GITHUB_REF_NAME}" >/dev/null
-          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.gem --clobber
+
+  gem-ruby:
+    name: opokay gem without a binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"   # the oldest the gem takes
+      - name: Check the version
+        if: github.ref_type == 'tag'
+        run: |
+          ruby -Iruby/lib -e 'require "opokay/version"
+            tag = ENV.fetch("GITHUB_REF_NAME").delete_prefix("v")
+            abort "::error::the gem is version #{Opokay::VERSION}, not #{tag}" unless Gem::Version.new(Opokay::VERSION) == Gem::Version.new(tag)'
+      - name: Build the gem
+        run: ruby ruby/script/build_gem.rb -o dist
+      - name: Install it and load it
+        working-directory: ${{ runner.temp }}
+        run: |
+          gem install --local "$GITHUB_WORKSPACE"/dist/opokay-*.gem
+          ruby -e 'require "opokay"; require "opokay/commands"; puts Opokay::VERSION'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opokay-gem-ruby
+          path: dist/*.gem
+          if-no-files-found: error
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The jobs run at once: whichever is second finds the release already made.
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes \
+            || gh release view "${GITHUB_REF_NAME}" >/dev/null
+          gh release upload "${GITHUB_REF_NAME}" dist/*.gem --clobber
+
+  publish-gems:
+    name: Push the gems to RubyGems
+    needs: [macos-arm64, linux-x86_64, gem-ruby]
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_GEMS == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_gems)
+    runs-on: ubuntu-latest
+    environment: rubygems
+    permissions:
+      contents: read
+      id-token: write   # the OIDC token Trusted Publishing exchanges for a RubyGems key
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Configure RubyGems credentials
+        uses: rubygems/configure-rubygems-credentials@762a4b77c3300434bb57c7ce80b20e36231927aa # v2.0.0
+      - name: gem push
+        run: |
+          # The gem without a binary last, so that no platform falls back on it while its own
+          # gem is still on the way.
+          ls dist/*.gem | grep -E -- '-(arm64-darwin|x86_64-linux-gnu)[.]gem$' > platform.txt
+          ls dist/*.gem | grep -v -x -F -f platform.txt > rest.txt
+          cat platform.txt rest.txt | while read -r g; do
+            echo "Pushing $g"
+            # < /dev/null: gem push must not read the list. A gem that is already there (a re-run)
+            # is not an error.
+            if ! out=$(gem push "$g" < /dev/null 2>&1); then
+              echo "$out"
+              echo "$out" | grep -q -i "repushing of gem versions is not allowed" || exit 1
+              echo "already pushed: $g"
+            else
+              echo "$out"
+            fi
+          done
