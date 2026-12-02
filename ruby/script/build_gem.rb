@@ -4,8 +4,8 @@
 # Builds the opokay gem: the one without the binary (platform "ruby"), or with PLATFORM and
 # BINARY a platform gem that carries BINARY as libexec/opokay, where Opokay::Worker.bin looks.
 #
-#   ruby ruby/script/build_gem.rb [-o DIR]                    # opokay-0.1.0.gem
-#   ruby ruby/script/build_gem.rb arm64-darwin BIN [-o DIR]   # opokay-0.1.0-arm64-darwin.gem
+#   ruby ruby/script/build_gem.rb [-o DIR]                    # opokay-VERSION.gem
+#   ruby ruby/script/build_gem.rb arm64-darwin BIN [-o DIR]   # opokay-VERSION-arm64-darwin.gem
 #
 # The binary has to say it is the gem's version (`opokay --version`), so it is run: build a
 # platform gem on the platform itself, as .github/workflows/release.yml does.
