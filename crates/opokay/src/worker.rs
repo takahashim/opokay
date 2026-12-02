@@ -20,7 +20,8 @@
 //!   "temp":T, "top_p":P, "top_k":K, "seed":S, "keep":"system"|N, "stream":B}`: a reply. With
 //!   `stream`, `delta` events with its text as it comes; then `done` with the text, the
 //!   thinking, why it stopped, the tokens and the seconds. Many may be in flight: the engine
-//!   generates them side by side, up to its slots.
+//!   generates them side by side, up to its slots. A reply to `messages` is trimmed and its
+//!   thinking split off; one to a `prompt` is the text that follows it, as the deltas are.
 //! - `{"op":"cancel","target":ID}`: ends a reply (at its next token).
 //! - `{"op":"shutdown"}`, or the end of stdin: ends when the replies in flight are done.
 //!
@@ -281,6 +282,15 @@ struct Reply {
     tokens: Vec<u32>,
     stream: Option<StreamDecoder>,
     cancel: Arc<AtomicBool>,
+    /// Asked with a `prompt`, not `messages`.
+    continues: bool,
+}
+
+/// A reply's thinking and text: a turn of a chat trimmed, with its thinking apart; the
+/// continuation of a `prompt` as it was generated (its first space is the text's, as in
+/// Transformers' decode, and a `</think>` in it is no turn's end).
+fn reply_text(format: Format, all: String, continues: bool) -> (Option<String>, String) {
+    if continues { (None, all) } else { format.split_reasoning(&all) }
 }
 
 /// The loaded model's loop.
@@ -323,7 +333,7 @@ impl OnModel for Serve {
                         let r = replies.remove(&key).expect("a reply in flight");
                         let total = r.start.elapsed().as_secs_f64();
                         let all = ctx.tok.decode(&r.tokens, true);
-                        let (reasoning, text) = ctx.format.split_reasoning(&all);
+                        let (reasoning, text) = reply_text(ctx.format, all, r.continues);
                         let stop = match finish {
                             Finish::Stop => "stop",
                             Finish::Length => "length",
@@ -379,6 +389,7 @@ impl OnModel for Serve {
                                 tokens: Vec::new(),
                                 stream: stream.then(StreamDecoder::new),
                                 cancel,
+                                continues: v.get("prompt").is_some_and(Value::is_string),
                             };
                             replies.insert(key, reply);
                             engine.submit(
@@ -437,6 +448,15 @@ mod tests {
         assert_eq!(got["ids"][0], json!([]));
         assert!(ctx.tokenize(&json!({"texts": [1]})).is_err());
         assert!(ctx.tokenize(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_prompt_is_continued_as_generated_and_a_turn_is_trimmed() {
+        let qwen2 = Format::Qwen2 { system: None };
+        assert_eq!(reply_text(qwen2, " To find\n".into(), true), (None, " To find\n".to_string()));
+        assert_eq!(reply_text(qwen2, " To find\n".into(), false), (None, "To find".to_string()));
+        assert_eq!(reply_text(Format::Qwen, "a</think> b".into(), true), (None, "a</think> b".to_string()));
+        assert_eq!(reply_text(Format::Qwen, "a</think> b".into(), false), (Some("a".into()), "b".to_string()));
     }
 
     #[test]

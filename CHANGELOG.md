@@ -2,6 +2,13 @@
 
 What changed, for somebody deciding whether to upgrade.
 
+## Unreleased
+
+- The worker's reply to a `prompt` (not `messages`) is the text that follows the prompt as it was
+  generated, as Transformers decodes it: its first space and its last newline are no longer
+  trimmed away, and a `</think>` in it is no longer taken for the end of a thinking. It is the
+  text of the `delta` events put together. A reply to `messages` is trimmed as before.
+
 ## 0.1.1 - 2026-12-02
 
 - Qwen2 and Qwen2.5 GGUF files (`opokay convert`'s, or llama.cpp's converter's) load and run.
