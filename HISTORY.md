@@ -2549,3 +2549,19 @@ QwQ のように `<think>` を使う qwen2 のファイルも、Qwen2.5 の Chat
 - テスト: GPU のテスト (`ggml_matmul_kernels_match_host` は K = 1536 / 4096 / 8192 / 16384 で Q8 の行を詰め、1120 などで詰めない)、
   `qwen_vs_cpu`、clippy、wasm32 の check が通る。Metal (MSL の Q8) は生成したソースを目で確かめただけで、Mac では動かしていない。
 - 残り: MTP つきのチャット (検証は複数行の GEMV) での IQ4_XS と Q4_K_S の比較 (8.27 では IQ4_XS が遅かった)。Mac での確認。
+
+### 8.91 worker の `prompt` への返答を削らない (2026-12-02)
+
+rpeft-torobi を rpeft の Python バックエンドと比べたところ、`prompt` で続きを書かせたときの返答の先頭の空白が落ちていた。
+Transformers は ` To find the minimum value...` を返し、opokay は `To find the minimum value...` を返す。worker は返答を
+`Format::split_reasoning` に通しており、これがチャットの返答のために前後を `trim` し、`</think>` で thinking を切り分ける。
+`messages` の返答ならそれでよいが、`prompt` の続きは、プロンプトにつなげて読む文字列なので、先頭の空白も末尾の改行も本文の一部である。
+ストリームの `delta` は削っていないので、つなげたものが `done` の `text` と食い違ってもいた。
+
+**直したこと**: `prompt` で頼まれた返答は、生成したトークンを decode したものをそのまま返す (`worker.rs` の `reply_text`)。
+`messages` の返答はこれまでどおり。Ruby の `Worker#submit` の説明にも書いた。
+
+**確かめたこと**: Qwen2.5-0.5B に `User: How do I find the minimum value in an array?\nAssistant:` の続きを greedy で 40 トークン
+書かせると、` To find` から始まり、`delta` をつなげたものと `text` が一致する。チャットの返答は前後が削られたまま。
+`reply_text` の単体テスト (Qwen2 の空白、Qwen3.5 の `</think>`) を足した。
+

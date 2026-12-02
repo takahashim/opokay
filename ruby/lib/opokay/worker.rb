@@ -160,7 +160,9 @@ module Opokay
 
     # Starts a reply to `messages` ([{role:, content:}]) or a rendered `prompt`. Options:
     # max_new, think, effort, temp, top_p, top_k, seed, keep ("system": the state after the
-    # system prompt is kept for later asks). The block gets the text as it comes.
+    # system prompt is kept for later asks). The block gets the text as it comes. A reply to
+    # `messages` is trimmed, with its thinking apart (Result#reasoning); one to a `prompt` is the
+    # text that follows it as it was generated, its first space included.
     def submit(messages: nil, prompt: nil, **opts, &on_delta)
       req = {op: "generate", messages:, prompt:, stream: !on_delta.nil?, **opts}.compact
       id, queue = enqueue
