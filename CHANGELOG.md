@@ -10,18 +10,10 @@ What changed, for somebody deciding whether to upgrade.
 - Qwen2 and Qwen2.5 text with combining marks that stay apart after NFC (Thai, Arabic with its
   vowel marks) is tokenized as the model's own tokenizer does. It was split as Qwen3.5 splits it,
   which keeps a mark with the letter before it, and so gave other ids (fewer of them).
-- The Ruby gem is released with the binaries: `gem "opokay"` installs a gem that carries the
-  `opokay` binary of the same version on Apple Silicon (`arm64-darwin`) and x86_64 Linux
-  (`x86_64-linux-gnu`), and a gem without it elsewhere. `Opokay::Worker.bin` takes the one the
-  gem carries before `opokay` on `PATH`; `OPOKAY_BIN` still comes first. `Opokay::VERSION`.
-- Releases also carry a Linux build (x86_64, glibc 2.35 or later, built for x86-64-v3 CPUs).
-  It runs on Vulkan; only the Radeon 780M (RADV) has been checked.
 - Prompt processing (prefill) is faster for IQ4_XS, Q8_0 and Q4_0 matrices whose rows are a
   multiple of 512 bytes: about 1.24x for Qwen3.5-9B IQ4_XS (now faster than Q4_K_S), 1.09x for
   Qwen3.5-35B-A3B Q4_K_M (its Q8_0 projections). Such matrices take 128 bytes more per row of GPU
   memory. Outputs are unchanged, bit for bit.
-- The line printed when a model loads now lists which of f16, subgroups and matrix cores the GPU
-  offers, so a report of a slow run says which kernels it took.
 
 ## 0.1.0 - 2026-11-30
 
@@ -48,11 +40,21 @@ GPU kernels (WGSL through wgpu, on Metal and Vulkan). It uses neither llama.cpp 
 ### From Ruby
 
 - `opokay worker` answers JSON requests on stdin (`tokenize`, `render`, `generate`) for the
-  `opokay` gem in `ruby/`, which also provides `opokay-summarize` and `opokay-review`. The gem
-  finds the binary through `OPOKAY_BIN`, then `PATH`.
+  `opokay` gem in `ruby/`, which also provides `opokay-summarize` and `opokay-review`.
+- The gem is released with the binaries: on Apple Silicon (`arm64-darwin`) and x86_64 Linux
+  (`x86_64-linux-gnu`) it carries the `opokay` binary of the same version, and elsewhere it has
+  none. `Opokay::Worker.bin` takes `OPOKAY_BIN`, then the binary the gem carries (when it runs on
+  the machine), then `opokay` on `PATH`.
+
+### Binaries
+
+- Releases carry builds for Apple Silicon and for x86_64 Linux (glibc 2.35 or later, a CPU with
+  AVX2, FMA and F16C). The Linux build runs on Vulkan; only the Radeon 780M (RADV) has been
+  checked.
+- The line printed when a model loads lists which of f16, subgroups and matrix cores the GPU
+  offers, so a report of a slow run says which kernels it took.
 
 ### Known limitations
 
-- Binaries are built for Apple Silicon only (0.1.0). Linux builds from source.
 - On GitHub's macOS runners the GPU is a virtual one that cannot run some kernels, so Metal is
   tested there only in part.
