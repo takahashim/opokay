@@ -2470,3 +2470,24 @@ rpeft-torobi は学習データのトークン化に opokay の worker を使う
   以内 (`convert` のテスト。どちらか一方の修正を戻すと落ちる)。golden (`qwen2_tokenizer.jsonl`) にタイ語、アラビア語、ヒンディー語を足した (transformers 5.25.0 で
   作り直し、既存の 36 行は同じ。修正前のコードではタイ語で落ちる)。実物: rpeft-torobi で学習して merge した Qwen2.5-0.5B と、その `opokay convert` (Q8_0) を
   worker で読み、2 つのプロンプトの greedy 20 トークンが同じ、上の 8 つの文のトークン列が同じ (どちらも HF の `tokenizers` と同じ)。
+
+### 8.89 8.88 の見直し (2026-12-02)
+
+8.88 の変更を見直して、5 か所を直した。
+
+- **GGUF の sliding window**: `qwen2.attention.sliding_window` があると断っていたのをやめた。llama.cpp (2026-11-08 のチェックアウト) の変換器は、
+  Qwen2 (`Qwen2Model`) にこのキーを書かない (書くのは DFlash の下書きモデルだけ)。llama.cpp の `qwen2` もこれを見ずに全位置を見るので、キーがあっても
+  llama.cpp と同じに動く。HF のディレクトリの `use_sliding_window: true` はいまも断る。
+- **`pre` の無い GGUF**: `tokenizer.ggml.pre` が無いか空で、`general.architecture` が `qwen2` なら Qwen2 の正規表現で分ける。llama.cpp が
+  `pre` を書くようになったのは 2024 年の春 (llama.cpp の PR 6920) で、それより前に変換した Qwen1.5 のファイルにはこのキーが無い。llama.cpp は
+  この場合 GPT-2 の正規表現に落とし、「品質が落ちる」と警告する。こちらはモデル自身のトークナイザの分け方にそろえる。
+- **tokenizer.json の Split**: 正規表現を使うのは `behavior` が `Isolated` で `invert` が false のときだけにした (それ以外は断る)。
+  ほかの behavior では、一致した部分の間の文字列を前後とつなげたり、独立した片として残したりするので、分け方が変わる。
+  手元の tokenizer.json (Qwen3.5-0.8B、4B、Qwen3.8-27B、Qwen2.5-0.5B と -Instruct) はどれも `Isolated` / false。
+  Qwen3.5 と 3.8 の正規表現は、以前の固定の `PATTERN` と一字一句同じなので、8.88 で tokenizer.json から取るようにしても分け方は変わらない。
+- **テスト**: GGUF の `pre` で正規表現を選ぶテストを足した (`qwen2` / `qwen35` / 無し)。`"qwen2" => PATTERN` と書き換えると落ちることを確かめた。
+- **既定の system prompt の文字列**: `Box::leak` をしていた 2 か所を `chat::qwen2_default_system` の中にまとめた。同じ文字列は一度しか持たず、
+  Qwen2.5 の既定と同じ文字列なら定数を返す。読み込むたびに漏れることはなくなった。
+
+QwQ のように `<think>` を使う qwen2 のファイルも、Qwen2.5 の ChatML として扱う。これはディレクトリから読むときも同じで、8.88 で増えた問題ではないので、
+今回は直していない。

@@ -90,7 +90,7 @@ pub struct Config {
     /// used as they are (not as `1 + w`).
     pub qwen2: bool,
     /// Qwen2: what the chat template puts in a system turn when the conversation has none
-    /// ([`Config::from_hf_dir`] reads it from the checkpoint's template; leaked, once per load).
+    /// ([`Config::from_hf_dir`] reads it from the checkpoint's template).
     pub qwen2_system: Option<&'static str>,
 }
 
@@ -145,7 +145,7 @@ impl Config {
                 });
             let template = from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok());
             if let Some(t) = template {
-                cfg.qwen2_system = crate::chat::qwen2_default_system(&t).map(|s| &*Box::leak(s.into_boxed_str()));
+                cfg.qwen2_system = crate::chat::qwen2_default_system(&t);
             }
         }
         Ok(cfg)
@@ -353,7 +353,8 @@ impl Config {
         if let Some(kind) = g.meta.get("qwen2.rope.scaling.type").and_then(Meta::as_str) {
             ensure!(kind == "none", "rope scaling {kind:?} is not supported");
         }
-        ensure!(!g.meta.contains_key("qwen2.attention.sliding_window"), "Qwen2 with a sliding window is not supported");
+        // (`qwen2.attention.sliding_window` is not looked at: llama.cpp's converter does not write it
+        // for Qwen2, and its `qwen2` model, which this one follows, attends to every position)
         let tensor = |name: &str| g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t);
         let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
         let (hidden, heads) = (u("embedding_length")?, u("attention.head_count")?);
@@ -365,7 +366,7 @@ impl Config {
             }
         };
         let qwen2_system = match g.meta.get("tokenizer.chat_template").and_then(Meta::as_str) {
-            Some(t) => crate::chat::qwen2_default_system(t).map(|s| &*Box::leak(s.into_boxed_str())),
+            Some(t) => crate::chat::qwen2_default_system(t),
             None => Some(crate::chat::QWEN2_SYSTEM),
         };
         let cfg = Config {

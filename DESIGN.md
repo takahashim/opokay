@@ -73,7 +73,7 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 - **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
   64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm
   なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。
-  HF のディレクトリと GGUF (`opokay convert` か llama.cpp の変換器のもの、`qwen2.*`、HISTORY 8.88) から読む (sliding window と rope scaling は断る)。
+  HF のディレクトリと GGUF (`opokay convert` か llama.cpp の変換器のもの、`qwen2.*`、HISTORY 8.88、8.89) から読む (rope scaling は断る。sliding window は、ディレクトリでは `use_sliding_window` が true なら断り、GGUF では llama.cpp と同じく見ない)。
   pre-tokenizer の正規表現は Qwen3.5 の `[\p{L}\p{M}]+` でなく `\p{L}+` (`tokenizer.json` が名指すもの、GGUF は `pre`)。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。

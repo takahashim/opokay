@@ -261,7 +261,7 @@ impl Tokenizer {
             })
             .transpose()?
             .unwrap_or_default();
-        let pattern = split_pattern(&root["pre_tokenizer"]).unwrap_or(PATTERN);
+        let pattern = split_pattern(&root["pre_tokenizer"])?.unwrap_or(PATTERN);
         Self::byte_level(&vocab, &merges, added, pattern)
     }
 
@@ -275,9 +275,13 @@ impl Tokenizer {
         }
         ensure!(model == "gpt2", "GGUF tokenizer {model:?} is not supported (expected gpt2 or gemma4)");
         let pre = g.meta.get("tokenizer.ggml.pre").and_then(Meta::as_str).unwrap_or("");
+        let arch = g.meta.get("general.architecture").and_then(Meta::as_str);
         let pattern = match pre {
             "qwen35" => PATTERN,
             "qwen2" => QWEN2_PATTERN,
+            // (a file from before llama.cpp wrote `pre`, spring 2024: Qwen1.5's. llama.cpp then
+            // splits as GPT-2 does and warns; this splits as the model's own tokenizer does)
+            "" if arch == Some("qwen2") => QWEN2_PATTERN,
             _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35 or qwen2)"),
         };
         let arr = |k: &str| match g.meta.get(k) {
@@ -555,11 +559,28 @@ impl StreamDecoder {
 
 /// The regular expression of a `tokenizer.json` pre-tokenizer's `Split` (on its own, or in a
 /// `Sequence`).
-fn split_pattern(pre: &Value) -> Option<&str> {
-    match pre["type"].as_str()? {
-        "Split" => pre["pattern"]["Regex"].as_str(),
-        "Sequence" => pre["pretokenizers"].as_array()?.iter().find_map(split_pattern),
-        _ => None,
+fn split_pattern(pre: &Value) -> Result<Option<&str>> {
+    match pre["type"].as_str() {
+        Some("Split") => {
+            // (what the pieces are: the matches, each one a piece; HF's other behaviours also
+            // keep or join what is between them)
+            ensure!(
+                pre["behavior"] == "Isolated" && pre["invert"] != true,
+                "tokenizer.json: a Split with behavior {} and invert {} is not supported",
+                pre["behavior"],
+                pre["invert"]
+            );
+            pre["pattern"]["Regex"].as_str().map(Some).context("tokenizer.json: a Split without a Regex")
+        }
+        Some("Sequence") => {
+            for p in pre["pretokenizers"].as_array().into_iter().flatten() {
+                if let Some(re) = split_pattern(p)? {
+                    return Ok(Some(re));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -616,7 +637,7 @@ mod tests {
             serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "pre_tokenizer": pre})
                 .to_string()
         };
-        let split = |re: &str| serde_json::json!({"type": "Split", "pattern": {"Regex": re}});
+        let split = |re: &str| serde_json::json!({"type": "Split", "pattern": {"Regex": re}, "behavior": "Isolated", "invert": false});
         let byte_level = serde_json::json!({"type": "ByteLevel"});
         // (ba with a fatha, then ra with a sukun)
         let text = "\u{628}\u{64e}\u{631}\u{652}";
@@ -631,6 +652,39 @@ mod tests {
         // (none named: Qwen3.5's)
         let unnamed = Tokenizer::from_hf_json(&json(byte_level)).unwrap();
         assert_eq!(pieces(&unnamed, text), [text]);
+        // (a Split that keeps what is between the matches would make other pieces)
+        let mut merged = split(QWEN2_PATTERN);
+        merged["behavior"] = "MergedWithPrevious".into();
+        assert!(Tokenizer::from_hf_json(&json(merged)).is_err());
+        let mut inverted = split(QWEN2_PATTERN);
+        inverted["invert"] = true.into();
+        assert!(Tokenizer::from_hf_json(&json(inverted)).is_err());
+    }
+
+    /// The same from a GGUF: its `pre` names the pattern (none: Qwen2's for a `qwen2` file).
+    #[test]
+    fn gguf_pre_names_the_split() {
+        let gguf = |arch: &str, pre: Option<&str>| {
+            let strs = |v: Vec<String>| Meta::Array(v.into_iter().map(Meta::Str).collect());
+            let mut meta = HashMap::from([
+                ("general.architecture".to_string(), Meta::Str(arch.into())),
+                ("tokenizer.ggml.model".to_string(), Meta::Str("gpt2".into())),
+                ("tokenizer.ggml.tokens".to_string(), strs(byte_chars().iter().map(char::to_string).collect())),
+                ("tokenizer.ggml.token_type".to_string(), Meta::Array(vec![Meta::Int(1); 256])),
+                ("tokenizer.ggml.merges".to_string(), strs(vec![])),
+            ]);
+            if let Some(p) = pre {
+                meta.insert("tokenizer.ggml.pre".into(), Meta::Str(p.into()));
+            }
+            Tokenizer::from_gguf(&Gguf { meta, tensors: vec![] })
+        };
+        let text = "\u{628}\u{64e}\u{631}\u{652}";
+        let qwen2_pieces = ["\u{628}", "\u{64e}\u{631}", "\u{652}"];
+        assert_eq!(pieces(&gguf("qwen2", Some("qwen2")).unwrap(), text), qwen2_pieces);
+        assert_eq!(pieces(&gguf("qwen35", Some("qwen35")).unwrap(), text), [text]);
+        assert_eq!(pieces(&gguf("qwen2", None).unwrap(), text), qwen2_pieces);
+        assert!(gguf("qwen35", None).is_err());
+        assert!(gguf("qwen2", Some("llama-bpe")).is_err());
     }
 
     #[test]
