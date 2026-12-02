@@ -277,12 +277,14 @@ impl Config {
     /// (`nextn_predict_layers`) counts in `block_count` but is not part of the model proper.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.meta.get("general.architecture").and_then(Meta::as_str).unwrap_or("");
-        if arch == "gemma4" {
-            return Self::from_gguf_gemma4(g);
+        match arch {
+            "gemma4" => return Self::from_gguf_gemma4(g),
+            "qwen2" => return Self::from_gguf_qwen2(g),
+            _ => {}
         }
         ensure!(
             arch == "qwen35" || arch == "qwen35moe",
-            "GGUF architecture {arch:?} is not supported (expected qwen35 or qwen35moe)"
+            "GGUF architecture {arch:?} is not supported (expected qwen35, qwen35moe, qwen2 or gemma4)"
         );
         let num = |k: &str| -> Result<f64> {
             g.meta
@@ -331,6 +333,65 @@ impl Config {
             gemma: None,
             qwen2: false,
             qwen2_system: None,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// From the `qwen2.*` metadata of a GGUF file (`opokay convert`'s, or llama.cpp's converter's,
+    /// of a `Qwen2ForCausalLM`): the model [`Config::from_hf_qwen2`] reads from `config.json`.
+    /// The default system prompt comes from the file's chat template, as `from_hf_dir` takes it
+    /// from the checkpoint's (none in the file: Qwen2.5's).
+    fn from_gguf_qwen2(g: &Gguf) -> Result<Self> {
+        let num = |k: &str| -> Result<f64> {
+            g.meta
+                .get(&format!("qwen2.{k}"))
+                .and_then(Meta::as_f64)
+                .with_context(|| format!("GGUF metadata qwen2.{k} missing"))
+        };
+        let u = |k: &str| num(k).map(|v| v as usize);
+        if let Some(kind) = g.meta.get("qwen2.rope.scaling.type").and_then(Meta::as_str) {
+            ensure!(kind == "none", "rope scaling {kind:?} is not supported");
+        }
+        ensure!(!g.meta.contains_key("qwen2.attention.sliding_window"), "Qwen2 with a sliding window is not supported");
+        let tensor = |name: &str| g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t);
+        let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
+        let (hidden, heads) = (u("embedding_length")?, u("attention.head_count")?);
+        let head_dim = match num("attention.key_length") {
+            Ok(d) => d as usize,
+            Err(_) => {
+                ensure!(hidden.is_multiple_of(heads), "embedding_length is not a multiple of the heads");
+                hidden / heads
+            }
+        };
+        let qwen2_system = match g.meta.get("tokenizer.chat_template").and_then(Meta::as_str) {
+            Some(t) => crate::chat::qwen2_default_system(t).map(|s| &*Box::leak(s.into_boxed_str())),
+            None => Some(crate::chat::QWEN2_SYSTEM),
+        };
+        let cfg = Config {
+            hidden_size: hidden,
+            intermediate_size: u("feed_forward_length")?,
+            vocab_size: embd.shape[0],
+            rms_norm_eps: num("attention.layer_norm_rms_epsilon")? as f32,
+            layers: vec![LayerKind::Full; u("block_count")?],
+            num_heads: heads,
+            num_kv_heads: u("attention.head_count_kv")?,
+            head_dim,
+            rotary_dim: head_dim,
+            // (llama.cpp's default when the file names none)
+            rope_theta: num("rope.freq_base").unwrap_or(10000.0),
+            // (no Gated DeltaNet layers; values the checks accept)
+            lin_k_heads: 1,
+            lin_v_heads: 1,
+            lin_k_dim: 128,
+            lin_v_dim: 128,
+            conv_kernel: 1,
+            tie_embeddings: tensor("output.weight").is_none(),
+            v_order: VOrder::Grouped,
+            moe: None,
+            gemma: None,
+            qwen2: true,
+            qwen2_system,
         };
         cfg.validate()?;
         Ok(cfg)

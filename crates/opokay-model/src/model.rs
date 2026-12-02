@@ -267,9 +267,9 @@ impl Source {
         Ok(self.get(hf, gg)?.to_f32_vec())
     }
 
-    /// An RMSNorm weight as the HF checkpoint has it (the layer computes `1 + w`); llama.cpp's
-    /// converter adds the 1 to the stored weight, and Qwen2's weight is the factor itself, so
-    /// the 1 is taken off again.
+    /// An RMSNorm weight as the layer takes it (it computes `1 + w`): llama.cpp's converter adds
+    /// the 1 to Qwen3.5's stored weight, and Qwen2's weight (in its checkpoint and in GGUF) is the
+    /// factor itself, so either way the 1 is taken off.
     fn norm(&self, hf: &str, gg: &str) -> Result<Vec<f32>> {
         let mut v = self.vec(hf, gg)?;
         if self.gguf || self.plain_norm {
@@ -295,6 +295,8 @@ impl<B: QwenOps> Model<B> {
     /// [`Model::load`] with a LoRA adapter (PEFT's directory) applied to the weights as they are
     /// read: `W + (alpha / r) B A`, with no merged model written. Only a Hugging Face checkpoint
     /// takes one: the weights of a GGUF file are quantized, and an adapter is not folded into those.
+    /// (A GGUF file of Qwen2 is `opokay convert`'s or llama.cpp's converter's: its tensors are the
+    /// checkpoint's under llama.cpp's names, with nothing permuted.)
     pub fn load_with(path: &Path, backend: B, opts: Options, lora: Option<&Path>) -> Result<Self> {
         if lora.is_some() {
             ensure!(
@@ -474,9 +476,9 @@ impl<B: QwenOps> Model<B> {
                     );
                     if cfg.qwen2 {
                         let bias = [
-                            b.load_vector(&vec("self_attn.q_proj.bias", "")?)?,
-                            b.load_vector(&vec("self_attn.k_proj.bias", "")?)?,
-                            b.load_vector(&vec("self_attn.v_proj.bias", "")?)?,
+                            b.load_vector(&vec("self_attn.q_proj.bias", "attn_q.bias")?)?,
+                            b.load_vector(&vec("self_attn.k_proj.bias", "attn_k.bias")?)?,
+                            b.load_vector(&vec("self_attn.v_proj.bias", "attn_v.bias")?)?,
                         ];
                         Mixer::Full { q, k, v, o, q_norm: None, k_norm: None, bias: Some(bias) }
                     } else {
@@ -535,9 +537,11 @@ impl<B: QwenOps> Model<B> {
                     }
                 }
             };
+            // (llama.cpp names Qwen2's norm before the MLP for the MLP, Qwen3.5's for the attention)
+            let post = if cfg.qwen2 { "ffn_norm.weight" } else { "post_attention_norm.weight" };
             layers.push(Layer {
                 in_norm: b.load_vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
-                post_norm: b.load_vector(&norm("post_attention_layernorm.weight", "post_attention_norm.weight")?)?,
+                post_norm: b.load_vector(&norm("post_attention_layernorm.weight", post)?)?,
                 mixer,
                 ffn,
                 ffn_norm: None,

@@ -4,6 +4,12 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- Qwen2 and Qwen2.5 GGUF files (`opokay convert`'s, or llama.cpp's converter's) load and run.
+  0.1.0 said they did, but it read only the checkpoint directories, and refused such a file
+  (`GGUF pre-tokenizer "qwen2" is not supported`).
+- Qwen2 and Qwen2.5 text with combining marks that stay apart after NFC (Thai, Arabic with its
+  vowel marks) is tokenized as the model's own tokenizer does. It was split as Qwen3.5 splits it,
+  which keeps a mark with the letter before it, and so gave other ids (fewer of them).
 - The Ruby gem is released with the binaries: `gem "opokay"` installs a gem that carries the
   `opokay` binary of the same version on Apple Silicon (`arm64-darwin`) and x86_64 Linux
   (`x86_64-linux-gnu`), and a gem without it elsewhere. `Opokay::Worker.bin` takes the one the

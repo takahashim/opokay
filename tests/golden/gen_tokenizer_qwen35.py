@@ -49,6 +49,10 @@ TEXTS = [
     "x" * 500,
     "​　 ideographic space nbsp",
     "ab́́c",
+    # combining marks that NFC leaves apart: Qwen2 splits them off the letter before, Qwen3.5 not
+    "ภาษาไทยเป็นภาษาที่สวยงาม",
+    "مَرْحَبًا بِكُمْ فِي الْعَالَمِ",
+    "हिन्दी में लिखा गया पाठ",
 ]
 for f in sorted(corpus.glob("*.txt")):
     TEXTS.append(f.read_text()[:700])

@@ -2444,3 +2444,29 @@ rpeft の `Adapter#generate` (merge せずに adapter を載せて生成する) 
   f32 の和の最後の桁の違いが量子化の境界で効き、上位 2 つが僅差の所で入れ替わる。8.80 の `Assistant` / `You` と同じ現象)。読み込みは CPU で 3.7 秒
   (merge したモデルは 15.3 秒、merge 自体が別に 10 秒)。
 - まだ: serve / summarize / review での使い方の確認、MoE や Qwen3.5 への適用 (名前の規則が違う)。
+
+### 8.88 Qwen2 / Qwen2.5 の GGUF を読む。Qwen2 のトークナイザの分け方を直す (2026-12-02)
+
+rpeft-torobi で学習して merge したモデルを `opokay convert` で GGUF にしたところ、opokay 自身がそれを読めなかった
+(`GGUF pre-tokenizer "qwen2" is not supported (expected qwen35)`)。0.1.0 の CHANGELOG は Qwen2 を「HF のディレクトリか GGUF から」動かすと書いていたが、
+読めたのはディレクトリだけだった。直したのは 3 か所。
+
+- **設定** (`Config::from_gguf_qwen2`): `general.architecture` が `qwen2` なら `qwen2.*` を読む。head の大きさは `attention.key_length`、なければ
+  `embedding_length / head_count`。既定の system prompt は、ファイルの `tokenizer.chat_template` から (無ければ Qwen2.5 のもの)。`from_hf_dir` と同じ。
+  rope scaling と sliding window は断る。
+- **重み**: llama.cpp の命名で、q / k / v のバイアスは `blk.N.attn_{q,k,v}.bias`、MLP の前の norm は `ffn_norm.weight`
+  (Qwen3.5 の GGUF では `post_attention_norm.weight`)。並べ替えは無い (llama.cpp の変換器も Qwen2 の q / k は並べ替えない)。norm は Qwen2 の重みそのもの
+  (Qwen3.5 のように 1 を足していない) なので、ディレクトリと同じく 1 を引いて層の `1 + w` に渡す。
+- **トークナイザ**: `pre` が `qwen2` なら Qwen2 の正規表現で分ける。
+
+トークナイザを見ていて、もう一つ分かったこと: Qwen2.5 の `tokenizer.json` の pre-tokenizer は `\p{L}+` で、Qwen3.5 の `[\p{L}\p{M}]+` ではない
+(結合文字を前の文字に付けない)。opokay はどちらにも Qwen3.5 の正規表現を使っていたので、**HF のディレクトリから読む Qwen2 でも**、NFC で合成されない
+結合文字のある文はトークン列が HF と違っていた (Qwen2.5-0.5B、HF の `tokenizers` と比べて、8 つの文のうちタイ語 8 → 6 個、母音記号つきのアラビア語 14 → 9 個が違う。
+ヒンディー語、日本語、ロシア語、絵文字は同じ)。BPE の merge は Qwen2 の分け方で学習されているので、分け方が違えば別の id になる。
+`tokenizer.json` の pre-tokenizer が名指す正規表現をそのまま使うようにした (名指していなければ Qwen3.5 のもの)。GGUF は `pre` で選ぶ (`qwen35` / `qwen2`)。
+rpeft-torobi は学習データのトークン化に opokay の worker を使うので、こちらの方が影響は大きい。
+
+- **確認**: 合成の Qwen2 (1 層) を f32 と Q8_0 の GGUF にして、ディレクトリから読んだものと設定が同じで、logits が f32 では 1e-5、Q8_0 では 2e-2 (最大値に対して)
+  以内 (`convert` のテスト。どちらか一方の修正を戻すと落ちる)。golden (`qwen2_tokenizer.jsonl`) にタイ語、アラビア語、ヒンディー語を足した (transformers 5.25.0 で
+  作り直し、既存の 36 行は同じ。修正前のコードではタイ語で落ちる)。実物: rpeft-torobi で学習して merge した Qwen2.5-0.5B と、その `opokay convert` (Q8_0) を
+  worker で読み、2 つのプロンプトの greedy 20 トークンが同じ、上の 8 つの文のトークン列が同じ (どちらも HF の `tokenizers` と同じ)。
