@@ -73,7 +73,7 @@ fn gemv2(f: Format, k: Gemv2) -> Option<String> {
     let acc = access(f)?;
     let mut s = header(if k.tiles.is_some() { 256 } else { 32 * GEMV2_SGS as u32 });
     s.push_str(PRELUDE);
-    s.push_str(&acc.replace("SPAD", &format!("{}u", crate::SCALE_PAD)));
+    s.push_str(&super::fill_pads(acc));
     match k.tiles {
         None => gemv2_scalar(&mut s, k.t, k.glu),
         Some(nt) => gemv2_matrix(&mut s, k.t.div_ceil(8), nt, k.glu),

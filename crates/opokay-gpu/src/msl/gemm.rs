@@ -46,7 +46,7 @@ fn gemm(f: Format, f16: bool, rb: usize) -> Option<String> {
     let (st, mt) = if f16 { ("half", "simdgroup_half8x8") } else { ("float", "simdgroup_float8x8") };
     let mut s = header(128);
     s.push_str(PRELUDE);
-    s.push_str(&acc.replace("SPAD", &format!("{}u", crate::SCALE_PAD)));
+    s.push_str(&super::fill_pads(acc));
     write!(
         s,
         "

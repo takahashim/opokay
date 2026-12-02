@@ -8,8 +8,10 @@ pub const W_Q8: &str = r#"
 // Scales of a row: `blocks` f16 values, padded when `blocks` is a multiple of 256 (see
 // `pad_scales` on the host).
 fn sstride(blocks: u32) -> u32 { return blocks + select(0u, {SPAD}u, blocks % 256u == 0u); }
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 fn load4(row: u32, i: u32) -> vec4<f32> {
-    let q = bitcast<i32>(wq[row * (p.k / 4u) + i]);
+    let q = bitcast<i32>(wq[row * qstride(p.k / 4u) + i]);
     let b = row * sstride(p.k / 32u) + i / 8u;
     let s2 = unpack2x16float(wsc[b / 2u]);
     let s = select(s2.x, s2.y, (b & 1u) == 1u);
@@ -26,8 +28,10 @@ pub const W_Q4: &str = r#"
 // Scales of a row: `blocks` f16 values, padded when `blocks` is a multiple of 256 (see
 // `pad_scales` on the host).
 fn sstride(blocks: u32) -> u32 { return blocks + select(0u, {SPAD}u, blocks % 256u == 0u); }
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 fn load4(row: u32, i: u32) -> vec4<f32> {
-    let u = wq[row * (p.k / 8u) + i / 2u] >> (16u * (i & 1u));
+    let u = wq[row * qstride(p.k / 8u) + i / 2u] >> (16u * (i & 1u));
     let b = row * sstride(p.k / 32u) + i / 8u;
     let s2 = unpack2x16float(wsc[b / 2u]);
     let s = select(s2.x, s2.y, (b & 1u) == 1u);
@@ -60,13 +64,15 @@ pub const W_Q8_16: &str = r#"
 // Scales of a row: `blocks` f16 values, padded when `blocks` is a multiple of 256 (see
 // `pad_scales` on the host).
 fn sstride(blocks: u32) -> u32 { return blocks + select(0u, {SPAD}u, blocks % 256u == 0u); }
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 fn unpack_q8(u: u32) -> vec4<f32> {
     let q = bitcast<i32>(u);
     return vec4<f32>(f32(extractBits(q, 0u, 8u)), f32(extractBits(q, 8u, 8u)),
                      f32(extractBits(q, 16u, 8u)), f32(extractBits(q, 24u, 8u)));
 }
 fn load16(row: u32, j: u32) -> array<vec4<f32>, 4> {
-    let u = wq[row * (p.k / 16u) + j];
+    let u = wq[row * (qstride(p.k / 4u) / 4u) + j];
     let b = row * sstride(p.k / 32u) + j / 2u;
     let s2 = unpack2x16float(wsc[b / 2u]);
     let s = select(s2.x, s2.y, (b & 1u) == 1u);
@@ -84,13 +90,15 @@ pub const W_Q4_16: &str = r#"
 // Scales of a row: `blocks` f16 values, padded when `blocks` is a multiple of 256 (see
 // `pad_scales` on the host).
 fn sstride(blocks: u32) -> u32 { return blocks + select(0u, {SPAD}u, blocks % 256u == 0u); }
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 fn unpack_q4(u: u32, s: f32) -> array<vec4<f32>, 2> {
     let lo = vec4<f32>(f32(u & 15u), f32((u >> 4u) & 15u), f32((u >> 8u) & 15u), f32((u >> 12u) & 15u));
     let hi = vec4<f32>(f32((u >> 16u) & 15u), f32((u >> 20u) & 15u), f32((u >> 24u) & 15u), f32(u >> 28u));
     return array<vec4<f32>, 2>((lo - 8.0) * s, (hi - 8.0) * s);
 }
 fn load16(row: u32, j: u32) -> array<vec4<f32>, 4> {
-    let u = wq[row * (p.k / 16u) + j];
+    let u = wq[row * (qstride(p.k / 8u) / 2u) + j];
     let b = row * sstride(p.k / 32u) + j / 2u;
     let s2 = unpack2x16float(wsc[b / 2u]);
     let s = select(s2.x, s2.y, (b & 1u) == 1u);
@@ -2117,6 +2125,8 @@ pub const W_IQ2S_TABLE: &str = concat!(
 macro_rules! iq4_helpers {
     () => {
         r#"
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 // IQ4_XS's 16 values (`ggml::IQ4_VALUES`) as int8, four to a u32.
 const IQ4T0: u32 = 0xbfad9881u;
 const IQ4T1: u32 = 0xf6eaddcfu;
@@ -2188,7 +2198,7 @@ pub const W_IQ4: &str = concat!(
     iq4_helpers!(),
     r#"
 fn load4(row: u32, i: u32) -> vec4<f32> {
-    let u = wq[(row * (p.k / 256u) + i / 64u) * 32u + (i % 64u) / 2u] >> (16u * (i & 1u));
+    let u = wq[row * qstride(p.k / 8u) + i / 2u] >> (16u * (i & 1u));
     return i8x4(iq4lut(nib4(u))) * iq4s(row, i / 8u);
 }
 "#
@@ -2213,7 +2223,7 @@ pub const W_IQ4_16: &str = concat!(
     iq4_helpers!(),
     r#"
 fn load16(row: u32, j: u32) -> array<vec4<f32>, 4> {
-    let u = wq[(row * (p.k / 256u) + j / 16u) * 16u + j % 16u];
+    let u = wq[row * (qstride(p.k / 8u) / 2u) + j];
     let s = iq4s(row, j / 2u);
     return array<vec4<f32>, 4>(i8x4(iq4lut(nib4(u.x))) * s, i8x4(iq4lut(nib4(u.x >> 16u))) * s,
         i8x4(iq4lut(nib4(u.y))) * s, i8x4(iq4lut(nib4(u.y >> 16u))) * s);

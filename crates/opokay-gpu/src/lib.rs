@@ -68,8 +68,8 @@ use ops::{ARGMAX_ROWS, ARGMAX_SLICES};
 #[cfg(not(target_arch = "wasm32"))]
 pub use qwen::{QwenGpu, QwenStore};
 use weights::LoadReport;
-pub(crate) use weights::SCALE_PAD;
 pub use weights::{Format, Matrix, Weight};
+pub(crate) use weights::{QROW_MOD, QROW_PAD, SCALE_PAD};
 
 /// The head size the attention kernels are written for (PLaMo 3's; qwen35 needs 256).
 pub(crate) const HEAD_DIM: usize = 128;

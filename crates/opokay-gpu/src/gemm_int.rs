@@ -128,7 +128,7 @@ pub const FORMATS: [IntFmt; 11] = [
     IntFmt {
         format: Format::Iq4,
         loader: crate::shaders::W_IQ4_TABLE,
-        stage: "let v = wq[(wrow * (p.k / 256u) + kb / 8u) * 32u + (kb % 8u) * 4u + c];
+        stage: "let v = wq[wrow * qstride(p.k / 8u) + kb * 4u + c];
         let l = lut8(v);
         let e0 = l.x;
         let e1 = l.y;",
@@ -141,7 +141,7 @@ pub const FORMATS: [IntFmt; 11] = [
     IntFmt {
         format: Format::Q4,
         loader: W_Q4,
-        stage: "let v = wq[wrow * (p.k / 8u) + kb * 4u + c];
+        stage: "let v = wq[wrow * qstride(p.k / 8u) + kb * 4u + c];
         let e0 = (((v & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
         let e1 = ((((v >> 4u) & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;",
         scale: "f16scale(wr * sstride(p.k / 32u) + kb) * vec2<f32>(1.0, 0.0)",
@@ -153,7 +153,7 @@ pub const FORMATS: [IntFmt; 11] = [
     IntFmt {
         format: Format::Q8,
         loader: W_Q8,
-        stage: "let o = wrow * (p.k / 4u) + kb * 8u + 2u * c;
+        stage: "let o = wrow * qstride(p.k / 4u) + kb * 8u + 2u * c;
         let e0 = wq[o];
         let e1 = wq[o + 1u];",
         scale: "f16scale(wr * sstride(p.k / 32u) + kb) * vec2<f32>(1.0, 0.0)",

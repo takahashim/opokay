@@ -30,7 +30,8 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
 - 文脈からの下書き (prompt lookup、最大 7 個、HISTORY 8.26): コードの編集で 9B 1.4 倍、27B 1.2 倍。
 - MTP 層を Q4_K にする `--mtp-q4k` (HISTORY 8.29): greedy で 0〜6% 速いが受理率が少し下がり、既定は Q8 のまま。
 - Q4_K_S 以外の量子化 (HISTORY 8.27、8.28): IQ4_XS、IQ3_XXS、IQ3_S、IQ2_S も GPU で読める。UD-IQ3_XXS はデコード 1.15 倍、
-  perplexity 23% 悪い。
+  perplexity 23% 悪い。9B の IQ4_XS はプリフィルが Q4_K_S より速い (512 で 404 対 382 tok/s、HISTORY 8.90。
+  Q8 / Q4 / IQ4 の値の行に詰め物をして、2 のべきの間隔による衝突を避けた)。
 - MoE の Qwen3.5-35B-A3B (Q4_K_M) も GPU で動く (HISTORY 8.30〜8.33): perplexity が llama.cpp と揃い、デコード 25 tok/s、プリフィル
   512 / 4k / 12k で 490 / 560 / 507 tok/s (llama.cpp 389 / 372 / 339、HISTORY 8.47)。
   長い文書の要約向け。MTP 層はまだ読まない。
