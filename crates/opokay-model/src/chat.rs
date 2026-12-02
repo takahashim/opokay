@@ -231,16 +231,28 @@ pub const QWEN2_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are 
 
 /// The system prompt a Qwen2-family `chat_template` puts first when the conversation has none: the
 /// text of a `'<|im_start|>system\n...<|im_end|>\n'` literal (not the one that continues with the
-/// message's content). `None` when the template has no such literal.
-pub fn qwen2_default_system(template: &str) -> Option<String> {
+/// message's content). `None` when the template has no such literal. The text lives as long as
+/// the program (as a [`Config`](crate::config::Config) holds it); loading the same text again reuses it.
+pub fn qwen2_default_system(template: &str) -> Option<&'static str> {
     const OPEN: &str = "<|im_start|>system\\n";
     const CLOSE: &str = "<|im_end|>\\n";
-    template.match_indices(OPEN).find_map(|(at, _)| {
+    let text = template.match_indices(OPEN).find_map(|(at, _)| {
         let rest = &template[at + OPEN.len()..];
         let text = &rest[..rest.find(CLOSE)?];
         // (a quote ends the literal: that one goes on with `+ messages[0]['content']`)
         (!text.contains(['\'', '"'])).then(|| text.replace("\\n", "\n"))
-    })
+    })?;
+    if text == QWEN2_SYSTEM {
+        return Some(QWEN2_SYSTEM);
+    }
+    static KEPT: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&s) = kept.iter().find(|&&s| s == text) {
+        return Some(s);
+    }
+    let s: &'static str = Box::leak(text.into_boxed_str());
+    kept.push(s);
+    Some(s)
 }
 
 /// A Qwen2-family template (its `chat_template` without tools): ChatML, a system turn first (the
@@ -381,8 +393,10 @@ mod tests {
     fn default_system_of_a_template() {
         let qwen25 = r#"{%- else %}{{- '<|im_start|>system\nYou are Qwen. Be kind.<|im_end|>\n' }}{%- endif %}"#;
         let with_content = r#"{{- '<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n' }}"#;
-        assert_eq!(qwen2_default_system(qwen25).as_deref(), Some("You are Qwen. Be kind."));
-        assert_eq!(qwen2_default_system(&format!("{with_content}{qwen25}")).as_deref(), Some("You are Qwen. Be kind."));
+        let kind = qwen2_default_system(qwen25).unwrap();
+        assert_eq!(kind, "You are Qwen. Be kind.");
+        // (the same text again is the same string, not one more leaked)
+        assert!(std::ptr::eq(qwen2_default_system(&format!("{with_content}{qwen25}")).unwrap(), kind));
         assert_eq!(qwen2_default_system(with_content), None);
         assert_eq!(qwen2_default_system(""), None);
     }

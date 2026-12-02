@@ -773,4 +773,42 @@ mod tests {
         assert!(error.contains("shape"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// What `convert` writes, opokay reads back as the model it came from: the same config, and
+    /// the same logits (to the rounding of Q8_0).
+    #[test]
+    fn a_converted_model_runs_as_its_checkpoint_does() {
+        use opokay_model::{Config, Model};
+        let dir = scratch("roundtrip");
+        for (ty, tied, tolerance) in [(OutType::F32, true, 1e-5), (OutType::Q8_0, false, 2e-2)] {
+            let m = dir.join(format!("{ty:?}"));
+            tiny_model(&m, tied, false);
+            let out = dir.join(format!("{ty:?}.gguf"));
+            convert(&m, &out, ty, None, true).unwrap();
+
+            let hf = Config::from_hf_dir(&m).unwrap();
+            let gg = Config::from_gguf(&opokay_core::gguf::Gguf::open(&out).unwrap()).unwrap();
+            assert!(gg.qwen2 && gg.gemma.is_none() && gg.moe.is_none());
+            let shape = |c: &Config| {
+                (c.hidden_size, c.intermediate_size, c.vocab_size, c.num_layers(), c.num_heads, c.num_kv_heads)
+            };
+            assert_eq!(shape(&gg), shape(&hf));
+            assert_eq!((gg.head_dim, gg.rotary_dim, gg.rope_theta), (hf.head_dim, hf.rotary_dim, hf.rope_theta));
+            assert_eq!((gg.tie_embeddings, gg.qwen2_system), (tied, hf.qwen2_system));
+            assert_eq!(gg.rms_norm_eps, hf.rms_norm_eps);
+
+            let ids = [0, 5, 3, 1, 4, 2];
+            let logits = |path: &Path| {
+                let mut model = Model::open(path).unwrap();
+                let mut st = model.new_state().unwrap();
+                model.forward(&mut st, &ids, true, false).unwrap().logits
+            };
+            let (want, got) = (logits(&m), logits(&out));
+            assert_eq!(got.len(), want.len());
+            let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let err = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs())) / scale;
+            assert!(err < tolerance, "{ty:?}: logits differ by {err:.2e} of {scale}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

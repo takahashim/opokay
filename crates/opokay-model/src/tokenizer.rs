@@ -18,8 +18,14 @@ use opokay_core::gguf::{Gguf, Value as Meta};
 use serde_json::Value;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
-/// The pre-tokenizer's pattern (`tokenizer.json`, and llama.cpp's `qwen35`).
+/// Qwen3.5's pre-tokenizer pattern (its `tokenizer.json`, and llama.cpp's `qwen35`): a letter's
+/// combining marks stay with it.
 const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Qwen2's (Qwen2.5's `tokenizer.json`, and llama.cpp's `qwen2`): Qwen3.5's without `\p{M}`, so
+/// a combining mark that NFC leaves apart (Thai vowels, Arabic harakat) is a piece of its own.
+const QWEN2_PATTERN: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// A token that is matched in the text as it is, before anything else.
 #[derive(Debug, Clone)]
@@ -96,8 +102,18 @@ fn byte_chars() -> [char; 256] {
 
 impl Tokenizer {
     /// From the model's vocabulary (`token -> id`, in the byte-level alphabet), the merges
-    /// (`left right`, best first) and the added tokens.
+    /// (`left right`, best first) and the added tokens, splitting as Qwen3.5 does.
     pub fn new(vocab: &[(String, u32)], merges: &[(String, String)], added: Vec<AddedToken>) -> Result<Self> {
+        Self::byte_level(vocab, merges, added, PATTERN)
+    }
+
+    /// [`Tokenizer::new`] with the pre-tokenizer's regular expression `pattern`.
+    fn byte_level(
+        vocab: &[(String, u32)],
+        merges: &[(String, String)],
+        added: Vec<AddedToken>,
+        pattern: &str,
+    ) -> Result<Self> {
         let chars = byte_chars();
         let char_byte: HashMap<char, u8> = chars.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let size =
@@ -138,7 +154,7 @@ impl Tokenizer {
             };
             map.entry(pair(li, ri)).or_insert((rank as u32, mi));
         }
-        let re = Regex::new(PATTERN).context("pre-tokenizer pattern")?;
+        let re = Regex::new(pattern).with_context(|| format!("pre-tokenizer pattern {pattern:?}"))?;
         Ok(Tokenizer {
             kind: Kind::ByteLevel,
             byte_ids,
@@ -201,7 +217,8 @@ impl Tokenizer {
         Ok(Tokenizer { kind: Kind::SentencePiece, byte_ids, char_ids, merges: map, bytes, added, is_special, re })
     }
 
-    /// From the text of an HF `tokenizer.json` (a BPE model with the byte-level pre-tokenizer).
+    /// From the text of an HF `tokenizer.json` (a BPE model with the byte-level pre-tokenizer),
+    /// split with the regular expression its pre-tokenizer names (Qwen3.5's when it names none).
     pub fn from_hf_json(text: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(text).context("parsing tokenizer.json")?;
         let model = root.get("model").context("tokenizer.json: model missing")?;
@@ -244,12 +261,13 @@ impl Tokenizer {
             })
             .transpose()?
             .unwrap_or_default();
-        Self::new(&vocab, &merges, added)
+        let pattern = split_pattern(&root["pre_tokenizer"])?.unwrap_or(PATTERN);
+        Self::byte_level(&vocab, &merges, added, pattern)
     }
 
     /// From the `tokenizer.ggml.*` metadata of a GGUF file (llama.cpp's `gpt2` model with the
-    /// `qwen35` pre-tokenizer). Token types: 1 normal, 3 control and 4 user-defined (both added
-    /// tokens), 5 unused padding.
+    /// `qwen35` or `qwen2` pre-tokenizer). Token types: 1 normal, 3 control and 4 user-defined
+    /// (both added tokens), 5 unused padding.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.meta.get("tokenizer.ggml.model").and_then(Meta::as_str).unwrap_or("");
         if model == "gemma4" {
@@ -257,7 +275,15 @@ impl Tokenizer {
         }
         ensure!(model == "gpt2", "GGUF tokenizer {model:?} is not supported (expected gpt2 or gemma4)");
         let pre = g.meta.get("tokenizer.ggml.pre").and_then(Meta::as_str).unwrap_or("");
-        ensure!(pre == "qwen35", "GGUF pre-tokenizer {pre:?} is not supported (expected qwen35)");
+        let arch = g.meta.get("general.architecture").and_then(Meta::as_str);
+        let pattern = match pre {
+            "qwen35" => PATTERN,
+            "qwen2" => QWEN2_PATTERN,
+            // (a file from before llama.cpp wrote `pre`, spring 2024: Qwen1.5's. llama.cpp then
+            // splits as GPT-2 does and warns; this splits as the model's own tokenizer does)
+            "" if arch == Some("qwen2") => QWEN2_PATTERN,
+            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35 or qwen2)"),
+        };
         let arr = |k: &str| match g.meta.get(k) {
             Some(Meta::Array(v)) => Ok(v),
             _ => bail!("GGUF metadata {k} missing"),
@@ -283,7 +309,7 @@ impl Tokenizer {
                     .context("GGUF merge entry")
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::new(&vocab, &merges, added)
+        Self::byte_level(&vocab, &merges, added, pattern)
     }
 
     /// Gemma 4's (`tokenizer.ggml.model` `gemma4`): token types 1 normal, 3 control and 4
@@ -531,6 +557,33 @@ impl StreamDecoder {
     }
 }
 
+/// The regular expression of a `tokenizer.json` pre-tokenizer's `Split` (on its own, or in a
+/// `Sequence`).
+fn split_pattern(pre: &Value) -> Result<Option<&str>> {
+    match pre["type"].as_str() {
+        Some("Split") => {
+            // (what the pieces are: the matches, each one a piece; HF's other behaviours also
+            // keep or join what is between them)
+            ensure!(
+                pre["behavior"] == "Isolated" && pre["invert"] != true,
+                "tokenizer.json: a Split with behavior {} and invert {} is not supported",
+                pre["behavior"],
+                pre["invert"]
+            );
+            pre["pattern"]["Regex"].as_str().map(Some).context("tokenizer.json: a Split without a Regex")
+        }
+        Some("Sequence") => {
+            for p in pre["pretokenizers"].as_array().into_iter().flatten() {
+                if let Some(re) = split_pattern(p)? {
+                    return Ok(Some(re));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +621,70 @@ mod tests {
         assert_eq!(t.encode("a<s>bc"), vec![b'a' as u32, 259, 258]);
         assert_eq!(t.decode(&[257, 259, 258], false), "abc<s>bc");
         assert_eq!(t.decode(&[257, 259, 258], true), "abcbc");
+    }
+
+    fn pieces<'a>(t: &Tokenizer, text: &'a str) -> Vec<&'a str> {
+        t.re.find_iter(text).map(|m| m.unwrap().as_str()).collect()
+    }
+
+    /// Qwen2 cuts a combining mark that NFC leaves apart from the letter before it; Qwen3.5
+    /// keeps them together. Which one a tokenizer is comes from its `tokenizer.json` (or GGUF's `pre`).
+    #[test]
+    fn qwen2_splits_off_combining_marks() {
+        let vocab: serde_json::Map<String, Value> =
+            byte_chars().iter().enumerate().map(|(b, c)| (c.to_string(), Value::from(b))).collect();
+        let json = |pre: Value| {
+            serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "pre_tokenizer": pre})
+                .to_string()
+        };
+        let split = |re: &str| serde_json::json!({"type": "Split", "pattern": {"Regex": re}, "behavior": "Isolated", "invert": false});
+        let byte_level = serde_json::json!({"type": "ByteLevel"});
+        // (ba with a fatha, then ra with a sukun)
+        let text = "\u{628}\u{64e}\u{631}\u{652}";
+        let qwen2 = Tokenizer::from_hf_json(&json(
+            serde_json::json!({"type": "Sequence", "pretokenizers": [split(QWEN2_PATTERN), byte_level]}),
+        ))
+        .unwrap();
+        // (a mark goes with the letters after it, as any other non-letter does)
+        assert_eq!(pieces(&qwen2, text), ["\u{628}", "\u{64e}\u{631}", "\u{652}"]);
+        let qwen35 = Tokenizer::from_hf_json(&json(split(PATTERN))).unwrap();
+        assert_eq!(pieces(&qwen35, text), [text]);
+        // (none named: Qwen3.5's)
+        let unnamed = Tokenizer::from_hf_json(&json(byte_level)).unwrap();
+        assert_eq!(pieces(&unnamed, text), [text]);
+        // (a Split that keeps what is between the matches would make other pieces)
+        let mut merged = split(QWEN2_PATTERN);
+        merged["behavior"] = "MergedWithPrevious".into();
+        assert!(Tokenizer::from_hf_json(&json(merged)).is_err());
+        let mut inverted = split(QWEN2_PATTERN);
+        inverted["invert"] = true.into();
+        assert!(Tokenizer::from_hf_json(&json(inverted)).is_err());
+    }
+
+    /// The same from a GGUF: its `pre` names the pattern (none: Qwen2's for a `qwen2` file).
+    #[test]
+    fn gguf_pre_names_the_split() {
+        let gguf = |arch: &str, pre: Option<&str>| {
+            let strs = |v: Vec<String>| Meta::Array(v.into_iter().map(Meta::Str).collect());
+            let mut meta = HashMap::from([
+                ("general.architecture".to_string(), Meta::Str(arch.into())),
+                ("tokenizer.ggml.model".to_string(), Meta::Str("gpt2".into())),
+                ("tokenizer.ggml.tokens".to_string(), strs(byte_chars().iter().map(char::to_string).collect())),
+                ("tokenizer.ggml.token_type".to_string(), Meta::Array(vec![Meta::Int(1); 256])),
+                ("tokenizer.ggml.merges".to_string(), strs(vec![])),
+            ]);
+            if let Some(p) = pre {
+                meta.insert("tokenizer.ggml.pre".into(), Meta::Str(p.into()));
+            }
+            Tokenizer::from_gguf(&Gguf { meta, tensors: vec![] })
+        };
+        let text = "\u{628}\u{64e}\u{631}\u{652}";
+        let qwen2_pieces = ["\u{628}", "\u{64e}\u{631}", "\u{652}"];
+        assert_eq!(pieces(&gguf("qwen2", Some("qwen2")).unwrap(), text), qwen2_pieces);
+        assert_eq!(pieces(&gguf("qwen35", Some("qwen35")).unwrap(), text), [text]);
+        assert_eq!(pieces(&gguf("qwen2", None).unwrap(), text), qwen2_pieces);
+        assert!(gguf("qwen35", None).is_err());
+        assert!(gguf("qwen2", Some("llama-bpe")).is_err());
     }
 
     #[test]
