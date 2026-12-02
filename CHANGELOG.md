@@ -2,7 +2,7 @@
 
 What changed, for somebody deciding whether to upgrade.
 
-## Unreleased
+## 0.1.1 - 2026-12-02
 
 - Qwen2 and Qwen2.5 GGUF files (`opokay convert`'s, or llama.cpp's converter's) load and run.
   0.1.0 said they did, but it read only the checkpoint directories, and refused such a file
