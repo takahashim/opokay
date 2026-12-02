@@ -2,7 +2,7 @@
 
 What changed, for somebody deciding whether to upgrade.
 
-## Unreleased
+## 0.1.2 - 2026-12-02
 
 - The worker's reply to a `prompt` (not `messages`) is the text that follows the prompt as it was
   generated, as Transformers decodes it: its first space and its last newline are no longer

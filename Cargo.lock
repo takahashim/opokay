@@ -1199,7 +1199,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opokay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "opokay-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "half",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "opokay-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "opokay-model"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "fancy-regex",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "opokay-ocr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "png",

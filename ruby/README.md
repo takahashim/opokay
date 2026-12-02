@@ -19,7 +19,7 @@ ruby/exe/opokay-review MODEL.gguf ARTICLE.md [--prompt P.md]   # opokay review �
 scripts/docs.sh run DIR review MODEL --ruby   # docs.sh から Ruby 版で (bwrap の中で Ruby ごと動く)
 ruby -Iruby/lib ruby/test/test_worker.rb               # worker の要求のテスト (0.8B、CPU、約 2 秒)
 ruby -Iruby/lib ruby/test/test_bin.rb                  # 本体の探し方、require の範囲、gem の組み立て (モデル不要)
-ruby ruby/script/build_gem.rb arm64-darwin target/release/opokay -o pkg   # 本体を持つ gem (pkg/opokay-0.1.1-arm64-darwin.gem)
+ruby ruby/script/build_gem.rb arm64-darwin target/release/opokay -o pkg   # 本体を持つ gem (pkg/opokay-0.1.2-arm64-darwin.gem)
 ```
 
 - `lib/opokay/worker.rb`: `Opokay::Worker` (子プロセスと要求)。`extract`、`count`、`tokenize` (トークン列)、`split`、`render` (`generation_prompt: false` で assistant の始まりを付けない)、`load`、
