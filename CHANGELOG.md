@@ -16,6 +16,10 @@ What changed, for somebody deciding whether to upgrade.
   gem carries before `opokay` on `PATH`; `OPOKAY_BIN` still comes first. `Opokay::VERSION`.
 - Releases also carry a Linux build (x86_64, glibc 2.35 or later, built for x86-64-v3 CPUs).
   It runs on Vulkan; only the Radeon 780M (RADV) has been checked.
+- Prompt processing (prefill) is faster for IQ4_XS, Q8_0 and Q4_0 matrices whose rows are a
+  multiple of 512 bytes: about 1.24x for Qwen3.5-9B IQ4_XS (now faster than Q4_K_S), 1.09x for
+  Qwen3.5-35B-A3B Q4_K_M (its Q8_0 projections). Such matrices take 128 bytes more per row of GPU
+  memory. Outputs are unchanged, bit for bit.
 - The line printed when a model loads now lists which of f16, subgroups and matrix cores the GPU
   offers, so a report of a slow run says which kernels it took.
 

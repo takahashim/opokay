@@ -17,6 +17,15 @@ pub(crate) use gemm::{Gemm, gemm_reads};
 pub(crate) use gemv2::{Gemv2, gemv2_reads};
 pub(crate) use small::{add_norm as add_norm_source, rmsnorm as rmsnorm_source};
 
+/// `acc` (a weight access of [`access`]) with the paddings of the weight layouts filled in, as
+/// `kernels::fill_pads` does for WGSL: `SPAD` of the scale rows, `QPAD` and `QMOD` of the
+/// value rows.
+fn fill_pads(acc: &str) -> String {
+    acc.replace("SPAD", &format!("{}u", crate::SCALE_PAD))
+        .replace("QPAD", &format!("{}u", crate::QROW_PAD))
+        .replace("QMOD", &format!("{}u", crate::QROW_MOD))
+}
+
 /// The marker line of an MSL source and its workgroup size.
 pub(crate) fn header(workgroup_size: u32) -> String {
     format!("// msl workgroup_size={workgroup_size}\n")

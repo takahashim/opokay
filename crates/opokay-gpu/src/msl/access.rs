@@ -29,9 +29,11 @@ pub(super) fn access(f: Format) -> Option<&'static str> {
         Format::Q8 => {
             "// Scales of a row: `blocks` f16 values, padded when `blocks` is a multiple of 256.
 static inline uint sstride(uint blocks) { return blocks + ((blocks % 256u == 0u) ? SPAD : 0u); }
+// u32 of a row of values: `w`, padded when a multiple of QMOD (`pad_rows` on the host).
+static inline uint qstride(uint w) { return w + ((w % QMOD == 0u) ? QPAD : 0u); }
 static inline void load8(device const uint* wq, device const uint* wsc, uint k, uint row, uint kk, thread float* w) {
     const float s = float(((device const half*)wsc)[row * sstride(k / 32u) + kk / 32u]);
-    const uint2 u = *(device const uint2*)(wq + row * (k / 4u) + kk / 4u);
+    const uint2 u = *(device const uint2*)(wq + row * qstride(k / 4u) + kk / 4u);
     const char4 a = as_type<char4>(u.x);
     const char4 b = as_type<char4>(u.y);
     w[0] = float(a.x) * s; w[1] = float(a.y) * s; w[2] = float(a.z) * s; w[3] = float(a.w) * s;
@@ -40,7 +42,7 @@ static inline void load8(device const uint* wq, device const uint* wsc, uint k, 
 // The 32 values of chunk c, as `load8` gives them, in wide reads.
 static inline void load32(device const uint* wq, device const uint* wsc, uint k, uint row, uint c, thread float* w) {
     const float s = float(((device const half*)wsc)[row * sstride(k / 32u) + c]);
-    device const uint4* v = (device const uint4*)(wq + row * (k / 4u) + 8u * c);
+    device const uint4* v = (device const uint4*)(wq + row * qstride(k / 4u) + 8u * c);
     const uint4 u0 = v[0];
     const uint4 u1 = v[1];
     const uint us[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };

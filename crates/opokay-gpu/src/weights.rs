@@ -158,6 +158,35 @@ pub(crate) struct LoadReport {
 /// which made the 8B `down_proj` (K = 16384) 1.6-2.2x slower.
 pub(crate) const SCALE_PAD: usize = 8;
 
+/// u32 added to a row of the values of a Q8, Q4 or IQ4 matrix (`{QPAD}` in the shaders)
+/// whose row is a multiple of [`QROW_MOD`] u32 (512 bytes; `qstride` in the shaders). Such
+/// rows are `K` or `K / 2` bytes, often a multiple of 2 KiB, and the 64 rows of an integer
+/// GEMM tile, reading the same place of each, then conflict (9B IQ4_XS 24576 x 4096 at 512
+/// rows: 21.3 -> 16.9 ms, Q8_0 23.4 -> 18.2; HISTORY 8.90). Other rows are left as they
+/// are: padding Gemma 4's Q4_0 rows of 1408 bytes made its GEMV 3-6% slower.
+pub(crate) const QROW_PAD: usize = 32;
+/// See [`QROW_PAD`].
+pub(crate) const QROW_MOD: usize = 128;
+
+/// Bytes of a row of `row` bytes in GPU memory ([`QROW_PAD`]).
+pub(crate) fn qrow_stride(row: usize) -> usize {
+    if row.is_multiple_of(4 * QROW_MOD) { row + 4 * QROW_PAD } else { row }
+}
+
+/// `rows` rows of `row` bytes each at the stride [`qrow_stride`], the padding zeros.
+pub(crate) fn pad_rows(q: &[u8], rows: usize, row: usize) -> Vec<u8> {
+    debug_assert_eq!(q.len(), rows * row);
+    let stride = qrow_stride(row);
+    if stride == row {
+        return q.to_vec();
+    }
+    let mut out = vec![0u8; rows * stride];
+    for (o, r) in out.chunks_exact_mut(stride).zip(q.chunks_exact(row)) {
+        o[..row].copy_from_slice(r);
+    }
+    out
+}
+
 /// Per-row scales at the padded stride (`sstride` in the shaders), as an even number of
 /// u16. A row has `blocks` entries of `unit` u16 each (1 for an f16 scale, 2 for a pair); rows of a multiple of 256 entries get `SCALE_PAD` more.
 pub(crate) fn pad_scales(sc: Vec<u16>, n: usize, blocks: usize, unit: usize) -> Vec<u16> {
@@ -191,11 +220,11 @@ pub(crate) fn ggml_largest_buffer(dtype: opokay_core::ggml::GgmlType, n: usize, 
         (n * stride).next_multiple_of(2) * 2
     };
     Some(match dtype {
-        GgmlType::Q8_0 => (n * k).max(scales(k / 32, 1)),
-        GgmlType::Q4_0 => (n * k / 2).max(scales(k / 32, 1)),
+        GgmlType::Q8_0 => (n * qrow_stride(k)).max(scales(k / 32, 1)),
+        GgmlType::Q4_0 => (n * qrow_stride(k / 2)).max(scales(k / 32, 1)),
         GgmlType::Q4K => n * (k / 256) * 144,
         GgmlType::Q5K => n * (k / 256) * 176,
-        GgmlType::Iq4Xs => n * (k / 256) * 128,
+        GgmlType::Iq4Xs => n * qrow_stride(k / 2),
         GgmlType::Iq3Xxs => n * (k / 256) * 96,
         GgmlType::Iq3S => n * (k / 256) * 108,
         GgmlType::Iq2S => n * (k / 256) * 80,
@@ -422,7 +451,7 @@ impl Gpu {
             }
             GgmlType::Iq4Xs => {
                 let (q, sc) = ggml::iq4_from_iq4_xs(b);
-                let qb = self.upload_weight("iq4", &q);
+                let qb = self.upload_weight("iq4", &pad_rows(&q, n, k / 2));
                 let sb = self.upload_weight("iq4-scales", &sc);
                 Matrix { fmt: Format::Iq4, n, k, q: qb, s: Some(sb), s16: None }
             }
@@ -460,14 +489,14 @@ impl Gpu {
     }
 
     pub(crate) fn upload_q8(&mut self, q: opokay_core::quant::Q8Data, n: usize, k: usize) -> Matrix {
-        let qb = self.upload_weight("q8", bytemuck::cast_slice(&q.qs));
+        let qb = self.upload_weight("q8", &pad_rows(bytemuck::cast_slice(&q.qs), n, k));
         let sc = pad_scales(q.scales.iter().map(|s| s.to_bits()).collect(), n, k / 32, 1);
         let sb = self.upload_weight("q8-scales", bytemuck::cast_slice(&sc));
         Matrix { fmt: Format::Q8, n, k, q: qb, s: Some(sb), s16: None }
     }
 
     pub(crate) fn upload_q4(&mut self, q: opokay_core::quant::Q4Data, n: usize, k: usize) -> Matrix {
-        let qb = self.upload_weight("q4", &q.qs);
+        let qb = self.upload_weight("q4", &pad_rows(&q.qs, n, k / 2));
         let sc = pad_scales(q.scales.iter().map(|s| s.to_bits()).collect(), n, k / 32, 1);
         let sb = self.upload_weight("q4-scales", bytemuck::cast_slice(&sc));
         Matrix { fmt: Format::Q4, n, k, q: qb, s: Some(sb), s16: None }
@@ -496,8 +525,9 @@ mod tests {
             let q3 = ggml::q3_from_q3_k(&bytes(GgmlType::Q3K), n, k);
             let q2 = ggml::q2_from_q2_k(&bytes(GgmlType::Q2K), n, k);
             let want = [
-                (GgmlType::Q8_0, q8.qs.len().max(sc(&q8.scales, k / 32, 1))),
-                (GgmlType::Q4_0, q4.qs.len().max(sc(&q4.scales, k / 32, 1))),
+                (GgmlType::Q8_0, pad_rows(bytemuck::cast_slice(&q8.qs), n, k).len().max(sc(&q8.scales, k / 32, 1))),
+                (GgmlType::Q4_0, pad_rows(&q4.qs, n, k / 2).len().max(sc(&q4.scales, k / 32, 1))),
+                (GgmlType::Iq4Xs, pad_rows(&ggml::iq4_from_iq4_xs(&bytes(GgmlType::Iq4Xs)).0, n, k / 2).len()),
                 (GgmlType::Q4K, ggml::q4k_from_q4_k(&bytes(GgmlType::Q4K)).data.len()),
                 (GgmlType::Q6K, q6.qs.len().max(q6.meta.len()).max(sc(&q6.scales16, k / 16, 1))),
                 (GgmlType::Q3K, q3.qs.len().max(q3.meta.len()).max(sc(&q3.scales16, k / 16, 1))),

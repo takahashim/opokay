@@ -220,7 +220,7 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
             crate::shaders::iq4_helpers!(),
             crate::shaders::iq4_table!()
         ),
-        load: "let v = wq[(r * (p.k / 256u) + kb / 8u) * 8u + kb % 8u];
+        load: "let v = wq[r * (qstride(p.k / 8u) / 4u) + kb];
         let l0 = lut8(v.x);
         let l1 = lut8(v.y);
         let l2 = lut8(v.z);
@@ -238,8 +238,10 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         format: Format::Q4,
         decl: "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> wsc: array<u32>;
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 ",
-        load: "let v = wq[r * (p.k / 32u) + kb];
+        load: "let v = wq[r * (qstride(p.k / 8u) / 4u) + kb];
         let ea = cen4(v & vec4<u32>(0x0f0f0f0fu), 0x08080808u);
         let eb = cen4((v >> vec4<u32>(4u)) & vec4<u32>(0x0f0f0f0fu), 0x08080808u);",
         interleave: true,
@@ -253,9 +255,11 @@ fn spreadb(v: vec4<u32>) -> vec4<u32> {
         format: Format::Q8,
         decl: "@group(0) @binding(2) var<storage, read> wq: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> wsc: array<u32>;
+// u32 of a row of values: `w`, padded when a multiple of {QMOD} (see `pad_rows` on the host).
+fn qstride(w: u32) -> u32 { return w + select(0u, {QPAD}u, w % {QMOD}u == 0u); }
 ",
-        load: "let ea = wq[r * (p.k / 16u) + 2u * kb];
-        let eb = wq[r * (p.k / 16u) + 2u * kb + 1u];",
+        load: "let ea = wq[r * (qstride(p.k / 4u) / 4u) + 2u * kb];
+        let eb = wq[r * (qstride(p.k / 4u) / 4u) + 2u * kb + 1u];",
         interleave: false,
         scale: "vec2<f32>(f16scale(r * sstride(p.k / 32u) + kb), 0.0)",
         ks: 1,

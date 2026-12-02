@@ -9,7 +9,8 @@ use crate::dev::{Dev, Kernel};
 use crate::device::{CompileSettings, DeviceCaps, Tuning};
 use crate::plan::{self, MatmulCase};
 use crate::{
-    Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv, SCALE_PAD, gemm_int, gemv_f32, gemv_int, msl, shaders, steps,
+    Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv, QROW_MOD, QROW_PAD, SCALE_PAD, gemm_int, gemv_f32, gemv_int, msl,
+    shaders, steps,
 };
 
 /// Which `add_norm` kernel.
@@ -443,8 +444,16 @@ impl KernelId {
             GmAttention { g, hd, f16 } => crate::qwen::shaders::attention_plain(g, hd, f16),
             GmAttnCombine => crate::qwen::shaders::ATTN_COMBINE_PLAIN.into(),
         };
-        src.replace("{SPAD}", &SCALE_PAD.to_string())
+        fill_pads(&src)
     }
+}
+
+/// `src` with the paddings of the weight layouts filled in: `{SPAD}` of the scale rows
+/// (`pad_scales`), `{QPAD}` and `{QMOD}` of the value rows of Q8, Q4 and IQ4 (`pad_rows`).
+pub(crate) fn fill_pads(src: &str) -> String {
+    src.replace("{SPAD}", &SCALE_PAD.to_string())
+        .replace("{QPAD}", &QROW_PAD.to_string())
+        .replace("{QMOD}", &QROW_MOD.to_string())
 }
 
 /// The bindings of a matrix product over a matrix of `f`: the output, the activations,
@@ -1002,7 +1011,7 @@ mod tests {
                 }
                 for glu in 0..3 {
                     let src = gemm_int::source_moe(f, tn, groups, 1, true, glu);
-                    moe.push(src.replace("{SPAD}", &SCALE_PAD.to_string()));
+                    moe.push(fill_pads(&src));
                 }
             }
         }
@@ -1010,7 +1019,7 @@ mod tests {
             for glu in [false, true] {
                 for (t, inline, half) in [(1, true, false), (1, true, !glu), (8, false, false), (8, false, !glu)] {
                     let src = gemv_int::source_moe(f, t, 2, 4, glu, inline, true, half, glu);
-                    moe.push(src.replace("{SPAD}", &SCALE_PAD.to_string()));
+                    moe.push(fill_pads(&src));
                 }
             }
         }
