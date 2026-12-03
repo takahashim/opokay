@@ -124,6 +124,7 @@ impl QwenOps for Cpu {
             (0..cfg.rotary_dim).step_by(2).map(|i| 1.0 / (cfg.rope_theta as f32).powf(i as f32 / dim)).collect();
         let full = cfg.layers.iter().filter(|k| **k == crate::LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
+        let full = cfg.kv_arenas();
         let slot = || {
             (0..lin)
                 .map(|_| LinState {
@@ -211,6 +212,18 @@ impl QwenOps for Cpu {
     fn add_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
         self.add_assign(x, d);
         self.rmsnorm(x, w, eps)
+    }
+
+    fn reshape(&mut self, x: Tensor, cols: usize) -> Tensor {
+        assert!(x.data.len().is_multiple_of(cols), "{} values as rows of {cols}", x.data.len());
+        tensor(x.data.len() / cols, cols, x.data)
+    }
+
+    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        assert!(a.rows == p.rows && off + a.cols <= p.cols);
+        for (ar, pr) in a.data.chunks_mut(a.cols).zip(p.data.chunks(p.cols)) {
+            ar.iter_mut().zip(&pr[off..]).for_each(|(x, &y)| *x = gelu(*x) * y);
+        }
     }
 
     fn add_assign(&mut self, x: &mut Tensor, d: &Tensor) {
@@ -442,10 +455,40 @@ impl QwenOps for Cpu {
         q_norm: &Weight,
         k_norm: &Weight,
     ) -> Tensor {
+        self.attend(store, layer, spec, q_all, q_norm, Some((k_all, v_all, k_norm)))
+    }
+
+    fn attention_shared(
+        &mut self,
+        store: &mut Store,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Tensor,
+        q_norm: &Weight,
+    ) -> Tensor {
+        self.attend(store, layer, spec, q, q_norm, None)
+    }
+
+    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
+        x.data.clone()
+    }
+}
+
+impl Cpu {
+    /// [`QwenOps::attention`], or without `kv` [`QwenOps::attention_shared`].
+    fn attend(
+        &mut self,
+        store: &mut Store,
+        layer: usize,
+        spec: &AttnSpec,
+        q_all: &Tensor,
+        q_norm: &Weight,
+        kv: Option<(&Tensor, Option<&Tensor>, &Weight)>,
+    ) -> Tensor {
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
         let eps = store.cfg.rms_norm_eps;
         let (t, kv_dim, meta) = (q_all.rows, store.kv_dim(), &self.pass.meta);
-        let (q_norm, k_norm, ones) = (q_norm.vec(), k_norm.vec(), vec![0f32; hd]);
+        let (q_norm, ones) = (q_norm.vec(), vec![0f32; hd]);
         let inv_freq = if global_rope { &store.inv_freq_global } else { &store.inv_freq };
         let half = inv_freq.len();
         // (NeoX's halves: pair i with i + half, half of the rotated dimensions)
@@ -473,10 +516,11 @@ impl QwenOps for Cpu {
                 rope(dst, &cos, &sin);
             }
             let at = meta.kv_slot[ti] as usize * kv_dim;
+            let Some((k_all, v_all, k_norm)) = kv else { continue };
             for hh in 0..nkv {
                 let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
                 let dst = &mut store.k[layer][at + hh * hd..at + (hh + 1) * hd];
-                rmsnorm_row(src, k_norm, 1.0, eps, dst);
+                rmsnorm_row(src, k_norm.vec(), 1.0, eps, dst);
                 rope(dst, &cos, &sin);
                 let vs = v_all.unwrap_or(k_all);
                 let src = &vs.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
@@ -512,10 +556,6 @@ impl QwenOps for Cpu {
             })
             .collect();
         tensor(t, nh * hd, heads.concat())
-    }
-
-    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
-        x.data.clone()
     }
 }
 

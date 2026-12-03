@@ -65,6 +65,7 @@ impl Gpu {
 
     pub(crate) fn begin_pass(&mut self, pass: &PassMeta) {
         let rows = pass.ids.len();
+        self.pass.ids.clone_from(&pass.ids);
         let meta: Vec<[u32; 4]> = (0..rows).map(|i| [pass.pos[i], pass.kv_slot[i], pass.pt_off[i], 0]).collect();
         self.upload_ordered(MetaBuf::Ids, bytemuck::cast_slice(&pass.ids));
         self.upload_ordered(MetaBuf::Rows, bytemuck::cast_slice(&meta));
@@ -107,6 +108,34 @@ impl Gpu {
             }
         }
         y
+    }
+
+    /// The pass's rows of a table left in the file: decoded here and uploaded (a 512-row pass
+    /// of Gemma 4 E4B's per-layer inputs is 22 MB).
+    pub(crate) fn lookup(&mut self, table: &Weight) -> Tensor {
+        let Weight::Lookup { t } = table else { panic!("lookup needs a lookup table") };
+        let h = t.shape[1];
+        let mut rows = Vec::with_capacity(self.pass.rows * h);
+        for &id in &self.pass.ids {
+            rows.extend_from_slice(&t.row_f32(id as usize));
+        }
+        let y = self.tensor(self.pass.rows, h);
+        self.upload_ordered(MetaBuf::Lookup, bytemuck::cast_slice(&rows));
+        let src = self.meta_buf(MetaBuf::Lookup);
+        self.rec.dev.copy(&src, 0, y.buf(), 0, (rows.len() * 4) as u64);
+        y
+    }
+
+    pub(crate) fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        assert!(a.rows == p.rows && off + a.cols <= p.cols, "per-layer inputs of another shape");
+        let total = a.rows * a.cols;
+        let ab = a.buf().clone();
+        self.dispatch(
+            KernelId::GeluMulCols,
+            &[&ab, p.buf()],
+            &[a.cols as u32, total as u32, p.cols as u32, off as u32],
+            grid(total.div_ceil(256) as u32),
+        );
     }
 
     pub(crate) fn rmsnorm(&mut self, x: &Tensor, w: &Weight, offset: f32, eps: f32) -> Tensor {

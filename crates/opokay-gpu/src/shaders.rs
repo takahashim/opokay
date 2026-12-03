@@ -610,7 +610,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let t = idx / p.inter;
     let j = idx % p.inter;
     let g = x[t * 2u * p.inter + j];
-    y[idx] = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g))) * x[t * 2u * p.inter + p.inter + j];
+    // (the argument within ±10, where tanh is ±1 in f32: Metal's fast math gives NaN for a
+    // large one, HISTORY 8.94)
+    let z = clamp(0.7978845608 * (g + 0.044715 * g * g * g), -10.0, 10.0);
+    y[idx] = 0.5 * g * (1.0 + tanh(z)) * x[t * 2u * p.inter + p.inter + j];
+}
+"#;
+
+/// `a = gelu(a) * pin[.., off..off + cols]` row by row (`pin`: rows of `pcols` values).
+pub const GELU_MUL_COLS: &str = r#"
+struct P { cols: u32, total: u32, pcols: u32, off: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> a: array<f32>;
+@group(0) @binding(1) var<storage, read> pin: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let idx = gid.y * nw.x * 256u + gid.x;
+    if (idx >= p.total) { return; }
+    let g = a[idx];
+    let w = pin[(idx / p.cols) * p.pcols + p.off + idx % p.cols];
+    // (the argument within ±10: see `GELU_GLU`)
+    let z = clamp(0.7978845608 * (g + 0.044715 * g * g * g), -10.0, 10.0);
+    a[idx] = 0.5 * g * (1.0 + tanh(z)) * w;
 }
 "#;
 

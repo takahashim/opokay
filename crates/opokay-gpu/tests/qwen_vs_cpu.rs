@@ -89,7 +89,7 @@ fn gpu_matches_cpu() {
     for (i, (a, b)) in fg.hidden.iter().zip(&fc.hidden).enumerate() {
         let e = rel(a, b);
         worst = worst.max(e);
-        if i % 4 == 0 || i + 1 == fg.hidden.len() || e > tol {
+        if i % 4 == 0 || i + 1 == fg.hidden.len() || e > tol || e.is_nan() {
             line += &format!(" {i}:{e:.1e}");
         }
     }

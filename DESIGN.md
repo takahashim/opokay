@@ -71,6 +71,13 @@ simdgroup 行列で MSL のカーネル (`qw_attn_msl_*`、0.8B の 16,384 ト�
   スカラー、埋め込みに `sqrt(2816)`、logits に `30 tanh(x/30)`、出力行列は埋め込み (Q6_K) と共有。トークナイザは
   SentencePiece 風の BPE、チャットは `<|turn>` の形式 (`chat::Format::Gemma4`)。`opokay-model` の `Model` が層を持つ
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
+- **Gemma 4 E4B** (google の QAT Q4_0 GGUF、5.15 GB、HISTORY 8.94): 42 層、hidden 2560、q 8、KV 2、窓 512 の局所の層 5 つごとに
+  全文の層 (V は K と別)。FFN は密な GELU の MLP だけ (`Ffn::GemmaDense`)。層 24〜41 は K と V を持たず、局所の層は層 22 の、
+  全文の層は層 23 の KV を読む (`Gemma4::kv_source`、`QwenOps::attention_shared`。KV の領域は 24 層分)。層ごとの入力
+  (トークンの表 `per_layer_token_embd` の行と、埋め込みの射影を足した 42 x 256 の値) を、各層が MLP の後で
+  `x += rmsnorm(proj · (gelu(inp_gate · x) * 入力), post_norm)` と使う (`PerLayerInputs`、`PerLayer`)。表 (Q6_K、2.3 GB) は GPU に
+  載せず、パスの行をホストで展開して送る (`Weight::Lookup`)。M2 でプリフィル 198 tok/s、デコード 20 tok/s。llama.cpp との照合は
+  まだ。12B と 31B (密、共有なし) も同じ経路で読めるはずだが未確認、E2B も未確認。
 - **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
   64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm
   なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。

@@ -135,7 +135,9 @@ pub struct Gpu {
 #[derive(Default)]
 struct Pass {
     /// Its row metadata (see [`MetaBuf`]); the buffers are reused by later passes.
-    meta: [Option<Buf>; 6],
+    meta: [Option<Buf>; 7],
+    /// Token id per row.
+    ids: Vec<u32>,
     rows: usize,
     max_pos: usize,
     /// Attention tiles (see `ATTN_TILE`).
@@ -159,6 +161,8 @@ enum MetaBuf {
     /// qwen35: `(first row, rows, state slot, 0)` per run (the rows of one sequence).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     QwRuns = 5,
+    /// The rows of a `Weight::Lookup` table, decoded on the host.
+    Lookup = 6,
 }
 
 /// Workgroup memory of `attn_tile`: the `var<workgroup>` arrays of `ATTN_TILE` in
@@ -453,6 +457,26 @@ impl GpuBackend {
     /// The embedding rows of the pass's token ids.
     pub fn embed(&mut self, table: &Weight) -> Tensor {
         self.g().embed(table)
+    }
+    /// A table whose rows `lookup` reads from the file (it is not uploaded).
+    pub fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
+        anyhow::ensure!(t.shape.len() == 2, "a lookup table is a matrix, not {:?}", t.shape);
+        Ok(Weight::Lookup { t: t.clone() })
+    }
+    /// The rows of a `load_lookup` table of the pass's token ids.
+    pub fn lookup(&mut self, table: &Weight) -> Tensor {
+        self.g().lookup(table)
+    }
+    /// `x` as rows of `cols` values.
+    pub fn reshape(&mut self, mut x: Tensor, cols: usize) -> Tensor {
+        let n = x.rows * x.cols;
+        assert!(n.is_multiple_of(cols), "{n} values as rows of {cols}");
+        (x.rows, x.cols) = (n / cols, cols);
+        x
+    }
+    /// `a = gelu(a) * p[.., off..off + a.cols]` row by row.
+    pub fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        self.g().gelu_mul_cols(a, p, off)
     }
     /// `x / sqrt(mean(x²) + eps) * (offset + w)` per row.
     pub fn rmsnorm(&mut self, x: &Tensor, w: &Weight, offset: f32, eps: f32) -> Tensor {

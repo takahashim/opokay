@@ -2655,3 +2655,54 @@ uzu と MLX にあり、どちらも 256 次元を 2 つの simdgroup に分け�
 
 **残り**: MLX の attention との差 (3.7 秒対 2.9 秒) はまだある。uzu の BK = 32 (K と V で 1 つの置き場所を使い、V の最初の行列を
 QKᵀ の間にレジスタへ読む)。
+
+### 8.94 Gemma 4 E4B を読む: 密な FFN、層ごとの入力、KV の共有 (2026-12-04)
+
+ユーザーの希望: この Mac (M2、16 GB) で現実的な Gemma として E4B を動かす。それまで Gemma 4 は 26B-A4B (MoE) だけで、
+エキスパートのないもの (12B、31B) と、層ごとの入力と KV の共有を持つもの (E2B、E4B) は読み込みで断っていた。
+
+**E4B の構成** (google/gemma-4-E4B-it-qat-q4_0-gguf、5.15 GB。GGUF の先頭 25 MB だけを先に取って読んだ): 42 層、hidden 2560、
+FFN 10240 (密、GELU)、q 8 ヘッド、KV 2 ヘッド、窓 512 の局所の層 (ヘッド 256) 5 つごとに全文の層 (512、V は K と別)。行列は Q4_0。
+- KV の共有 (`attention.shared_kv_layers` = 18): 層 24〜41 に `attn_k` と `attn_v` が無く、局所の層は層 22 の、全文の層は層 23 の
+  K と V を読む (llama.cpp の `kv_source_impl`)。
+- 層ごとの入力 (`embedding_length_per_layer_input` = 256): `per_layer_token_embd` (語彙 x 10,752 = 42 層 x 256、Q6_K、2.3 GB) の
+  トークンの行に `sqrt(256 / 2)` を掛け、埋め込み (`sqrt(hidden)` 倍済み) を `per_layer_model_proj` (F16) で 10,752 に写して 256
+  ごとに RMSNorm (eps は `eps * hidden`、重みは `per_layer_proj_norm / sqrt(2)`) したものを足す。層 l は MLP の残差の後で
+  `x += rmsnorm(proj · (gelu(inp_gate · x) * 入力[l]), post_norm)`、その後に層の出力のスカラー。
+- 出力行列は埋め込み (Q6_K) と共有。ファイルのうち 2.9 GB は引くだけの表で、1 トークンが読む行列は約 2.3 GB。
+  手順は llama.cpp の `src/models/gemma4.cpp` (GitHub の master) で確かめた。
+
+**実装**:
+- `Config`: `Gemma4::kv_layers` と `kv_source`、`per_layer_dim`、`Config::kv_arenas` (KV の領域は自分の K と V を持つ 24 層分だけ)。
+  `head_count_kv` が 1 つの数のときは全層に配る。エキスパートが無ければ `moe` は None (12B と 31B も読み込みは通るはずだが、
+  ファイルを持っておらず確かめていない)。
+- `QwenOps`: `attention_shared` (K と V を書かずに別の層の領域を読む)、`load_lookup` / `lookup` (ファイルに置いたままの表の行)、
+  `reshape`、`gelu_mul_cols`。`Model`: `Ffn::GemmaDense`、`PerLayer`、`PerLayerInputs`、`Mixer::Attn` の `kv` (自分の K の射影と
+  norm、または読む層)。
+- GPU: 層ごとの表は GPU に載せない (埋め込みと同じ bf16 にすると 5.6 GB)。パスのトークンの行をホストで展開して送る
+  (`Weight::Lookup`、512 行で 22 MB)。共有の層は `gm_prep` を q ヘッドのワークグループだけで動かす。`gelu_mul_cols` のカーネル。
+
+**Metal の fast math で GELU が NaN**: GPU で最初は出力がすべて `<pad>` だった。層ごとの値を CPU と比べると、層 1 の MLP の出力で
+40 行中 13 行が NaN (その手前までは 4 桁一致)。`gelu_glu` の `tanh` の引数が大きいと、wgpu の Metal (fast math) で NaN になる
+(inf / inf と見ている。確かめたのは NaN になることだけ)。`gelu_glu` と `gelu_mul_cols` で引数を ±10 に収めた (f32 では
+`tanh(10)` は 1 なので値は変わらない)。Gemma を Mac で動かしたのはこれが初めてで (26B-A4B は載らない)、それまで出なかった。
+整数のカーネルの GELU (`gemm_int`、`gemv_int`) は Vulkan で動くもので、触っていない。
+
+**確認** (M2):
+- CPU の参照 (`examples/chat`、greedy): 「日本の首都はどこですか。一文で答えてください。」に、思考で `The capital of Japan is Tokyo.`
+  (0.2 tok/s)。
+- `qwen_vs_cpu` の `gpu_matches_cpu` (`OPOKAY_QWEN35` に E4B): 40 行のパスで各層の入力の相対誤差 1.6e-2 以下、logits 4.3e-3、
+  argmax 40/40。3 つに分けたパスも基準の中。デコードの 2 行目が 5.55e-2 で基準 (5e-2) を超えて落ちる (乱数のトークン列。
+  Gemma は丸めを層ごとに増幅する、8.40)。このテストは NaN の層を表示していなかったので表示するようにした。
+- `opokay chat` (GPU、greedy): 上の質問に `日本の首都は東京です。`、Rust の関数の質問に正しいコードと説明。
+- Qwen3.5-0.8B の `qwen_vs_cpu` 13 本、`cargo test --workspace`、clippy、wasm32 の check が通る。
+- **llama.cpp との照合はまだ** (この Mac に llama.cpp が無い)。
+
+**速さ** (`qwen_timing --two-stage`、wgpu の Metal、1 回): プリフィル 512 / 4,096 トークンで 198 / 174 tok/s、デコード 20.1 tok/s
+(文脈 512 の後。4,096 の後は 14.1)。2,048 トークンの内訳は MLP の行列積 (`gemmcoop_q4`、WGSL の 8x8) が 59%、attention
+(行ごとのカーネル) が 15%。行列積は 512 行で約 1.9 TFLOPS。
+
+**残り**: llama.cpp との照合 (greedy と perplexity)。プリフィルで共有の層 (24〜41) を出力の行だけ計算する (llama.cpp の
+`prune_shared`。KV を書かない層なので、計算が約 4 割減る見積もり)。Gemma のプリフィルの attention の MSL 版 (8.92 は Qwen だけ)。
+長い文脈のデコード。小さな演算の融合 (層あたり 9 回)。E4B の GGUF のチャットテンプレート (2026-07-09 版) は、思考なしのとき
+空の思考チャンネルを付けない (`render_gemma4` は 26B-A4B のテンプレートのとおり付ける)。E2B、12B、31B。

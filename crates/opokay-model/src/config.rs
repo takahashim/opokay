@@ -45,7 +45,8 @@ pub struct Moe {
 /// heads of `global_head_dim`, `global_kv_heads` of them, whose values are their keys'
 /// projection (`attention_k_eq_v`), and a RoPE of `global_rope_theta` over the head with
 /// `rope_factors` dividing its frequencies (1e30 for the pairs left unrotated). The MLP and the
-/// experts ([`Config::moe`]) run side by side in every layer, with GELU.
+/// experts ([`Config::moe`]; 26B-A4B) run side by side in every layer, with GELU; without
+/// experts (12B, 31B, E2B, E4B) a layer has the MLP alone.
 #[derive(Debug, Clone)]
 pub struct Gemma4 {
     pub sliding: Vec<bool>,
@@ -56,6 +57,21 @@ pub struct Gemma4 {
     pub rope_factors: Vec<f32>,
     /// `c * tanh(logits / c)`.
     pub logit_softcap: f32,
+    /// Layers `kv_layers..` have no K and V of their own (E2B, E4B): each reads those of
+    /// [`Gemma4::kv_source`]. The number of layers when every layer has its own.
+    pub kv_layers: usize,
+    /// Width of a layer's per-layer input (E2B, E4B): a row of `per_layer_token_embd` holds
+    /// one for every layer. 0 without.
+    pub per_layer_dim: usize,
+}
+
+impl Gemma4 {
+    /// The layer whose K and V layer `i` attends to: itself, or for a layer without its own the
+    /// last one with its own of the same kind (sliding-window or global), as llama.cpp's
+    /// `kv_source_impl`.
+    pub fn kv_source(&self, i: usize) -> usize {
+        if i < self.kv_layers { i } else { self.kv_layers - if self.sliding[i] { 2 } else { 1 } }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -418,17 +434,22 @@ impl Config {
             }
         };
         let n = u("block_count")?;
-        ensure!(
-            num("attention.shared_kv_layers").unwrap_or(0.0) == 0.0,
-            "Gemma 4 with shared KV layers (E2B, E4B) is not supported"
-        );
-        ensure!(
-            num("embedding_length_per_layer_input").unwrap_or(0.0) == 0.0,
-            "Gemma 4 with per-layer inputs (E2B, E4B) is not supported"
-        );
         let sliding: Vec<bool> = list("attention.sliding_window_pattern")?.iter().map(|&v| v != 0.0).collect();
         ensure!(sliding.len() == n, "gemma4.attention.sliding_window_pattern has {} entries", sliding.len());
-        let kv_heads = list("attention.head_count_kv")?;
+        // (E2B, E4B: the last layers read the K and V of the last two that have their own)
+        let shared = num("attention.shared_kv_layers").unwrap_or(0.0) as usize;
+        ensure!(shared < n, "gemma4.attention.shared_kv_layers is {shared} of {n} layers");
+        let kv_layers = n - shared;
+        ensure!(
+            shared == 0 || (kv_layers >= 2 && sliding[kv_layers - 2] && !sliding[kv_layers - 1]),
+            "Gemma 4's shared KV layers need a sliding-window layer and a global one before them"
+        );
+        let per_layer_dim = num("embedding_length_per_layer_input").unwrap_or(0.0) as usize;
+        // (one count for every layer, or one per layer)
+        let mut kv_heads = list("attention.head_count_kv")?;
+        if kv_heads.len() == 1 {
+            kv_heads = vec![kv_heads[0]; n];
+        }
         ensure!(kv_heads.len() == n, "gemma4.attention.head_count_kv is not per layer");
         let swa_kv = (0..n).find(|&i| sliding[i]).map(|i| kv_heads[i] as usize).context("no sliding-window layer")?;
         let glob_kv = (0..n).find(|&i| !sliding[i]).map_or(swa_kv, |i| kv_heads[i] as usize);
@@ -441,7 +462,19 @@ impl Config {
         };
         ensure!(rope_factors.len() == global_head_dim / 2, "rope_freqs.weight has {} entries", rope_factors.len());
         let has_experts = g.tensors.iter().any(|(t, _)| t == "blk.0.ffn_gate_inp.weight");
-        ensure!(has_experts, "Gemma 4 without experts (12B, 31B) is not supported yet");
+        ensure!(
+            per_layer_dim == 0 || tensor("per_layer_token_embd.weight").is_some(),
+            "per_layer_token_embd.weight missing"
+        );
+        let moe = match has_experts {
+            true => Some(Moe {
+                experts: u("expert_count")?,
+                used: u("expert_used_count")?,
+                expert_ff: u("expert_feed_forward_length")?,
+                shared_ff: 0,
+            }),
+            false => None,
+        };
         let cfg = Config {
             hidden_size: u("embedding_length")?,
             intermediate_size: u("feed_forward_length")?,
@@ -461,12 +494,7 @@ impl Config {
             conv_kernel: 1,
             tie_embeddings: tensor("output.weight").is_none(),
             v_order: VOrder::Grouped,
-            moe: Some(Moe {
-                experts: u("expert_count")?,
-                used: u("expert_used_count")?,
-                expert_ff: u("expert_feed_forward_length")?,
-                shared_ff: 0,
-            }),
+            moe,
             gemma: Some(Gemma4 {
                 sliding,
                 window: u("attention.sliding_window")?,
@@ -475,6 +503,8 @@ impl Config {
                 global_rope_theta: num("rope.freq_base")?,
                 rope_factors,
                 logit_softcap: num("final_logit_softcapping").unwrap_or(0.0) as f32,
+                kv_layers,
+                per_layer_dim,
             }),
             qwen2: false,
             qwen2_system: None,
@@ -492,6 +522,15 @@ impl Config {
         }
     }
 
+    /// Attention layers that keep K and V in the arena: the full-attention layers, or for Gemma 4
+    /// those with their own ([`Gemma4::kv_layers`]).
+    pub fn kv_arenas(&self) -> usize {
+        match &self.gemma {
+            Some(g) => g.kv_layers,
+            None => self.layers.iter().filter(|k| **k == LayerKind::Full).count(),
+        }
+    }
+
     /// Values per position of the KV arena (the widest layer's: Gemma 4's layers differ).
     pub fn kv_dim(&self) -> usize {
         (0..self.layers.len())
@@ -500,5 +539,31 @@ impl Config {
             .max()
             .unwrap_or(0)
             .max(self.num_kv_heads * self.head_dim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gemma4;
+
+    /// E4B: 42 layers, a global one after every 5 sliding-window ones, the last 18 without K and
+    /// V. Those read layer 22's (sliding-window) or layer 23's (global), as llama.cpp's
+    /// `kv_source_impl`.
+    #[test]
+    fn gemma4_shared_layers_read_the_last_kv_of_their_kind() {
+        let g = Gemma4 {
+            sliding: (0..42).map(|i| i % 6 != 5).collect(),
+            window: 512,
+            global_head_dim: 512,
+            global_kv_heads: 2,
+            global_rope_theta: 1e6,
+            rope_factors: Vec::new(),
+            logit_softcap: 30.0,
+            kv_layers: 24,
+            per_layer_dim: 256,
+        };
+        assert!((0..24).all(|i| g.kv_source(i) == i));
+        assert_eq!([24, 28, 40].map(|i| g.kv_source(i)), [22; 3]);
+        assert_eq!([29, 35, 41].map(|i| g.kv_source(i)), [23; 3]);
     }
 }
