@@ -7,9 +7,11 @@ use super::{PRELUDE, header};
 use crate::Format;
 use crate::device::AppleTuning;
 
-/// Whether [`gemv2`] has a kernel for `f`.
+/// Whether [`gemv2`] has a kernel for `f`. Not Q4 (Q4_0), which `msl::gemm` reads: its
+/// single-row passes are faster on `gemv_f32` (M2, Gemma 4 E4B, a 20480x2560 matrix: 371 µs
+/// against gemv2's 430; HISTORY 8.96).
 pub(crate) fn gemv2_reads(f: Format) -> bool {
-    access(f).is_some()
+    f != Format::Q4 && access(f).is_some()
 }
 
 /// Simdgroups per threadgroup of the scalar [`gemv2`] kernel (4 outputs a simdgroup, or 2

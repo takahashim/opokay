@@ -50,8 +50,8 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
   デコード 7%、プリフィル 10〜17% 速い (HISTORY 8.78)。プリフィルの attention は Metal の 8x8 の simdgroup 行列で MSL の
   カーネル (0.8B の 16k で行ごとのカーネルの約 2 倍、mlx-lm の 8 ビットの約 94%。512 と 4k は mlx-lm より速い、HISTORY 8.92、8.93)。9B は未確認、載るのは 9B まで。
 - Gemma 4 E4B (google の QAT Q4_0、5.15 GB) も CPU と GPU で動く (HISTORY 8.94): 密な FFN、層ごとの入力、KV の共有 (後ろの 18 層は
-  前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィル 327 tok/s、デコード 21 tok/s
-  (llama.cpp 532 と 27)。26B-A4B はこの Mac に載らないので、Gemma の経路を変えたら 780M で確かめる。
+  前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィル 388〜404 tok/s、デコード 25〜26 tok/s
+  (llama.cpp 532 と 27、HISTORY 8.96)。26B-A4B はこの Mac に載らないので、Gemma の経路を変えたら 780M で確かめる。
 - Mac には llama.cpp が Homebrew で入っている (`llama-server`、`llama-bench`。照合は `/completion` に生のプロンプトと温度 0)。
 - 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
@@ -147,6 +147,8 @@ golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):
   4〜5 回ずつ測る (HISTORY 8.78)。
 - Metal (wgpu 経由は fast math) では、引数の大きい `tanh` が NaN になる (Gemma の GELU で出た、HISTORY 8.94)。`tanh` の引数は
   ±10 に収める。CPU との食い違いは、層ごとの値を両方で出して最初にずれる所を探すのが早い。
+- デコードの速さは文脈の長さで変わる。llama-bench の `tg64` は文脈が 64 トークンまでの値なので、比べるときは文脈を揃える
+  (揃えずに「8 割」と読んだ失敗がある、HISTORY 8.96)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方

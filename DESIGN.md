@@ -79,7 +79,7 @@ simdgroup 行列で MSL のカーネル (`qw_attn_msl_*`、0.8B の 16,384 ト�
   載せず、パスの行をホストで展開して送る (`Weight::Lookup`)。KV を書かない層 24 以降は logits の要る行だけを通し、プリフィルの
   途中のパスでは飛ばす (HISTORY 8.95)。チャットは 26B-A4B と同じ形式で、思考なしのときの空の思考チャンネルだけ GGUF の
   テンプレートに従う (E4B は付けない、`Gemma4::empty_thought`)。greedy の出力は llama.cpp と一字一句同じ (6 つのプロンプト)。
-  M2 でプリフィル 327 tok/s、デコード 21 tok/s (llama.cpp 532 と 27)。12B と 31B (密、共有なし) も同じ経路で読めるはずだが未確認、
+  M2 でプリフィル 388〜404 tok/s (llama.cpp 532)、デコード 25〜26 tok/s (llama.cpp 27、HISTORY 8.96)。12B と 31B (密、共有なし) も同じ経路で読めるはずだが未確認、
   E2B も未確認。
 - **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
   64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm

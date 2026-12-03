@@ -53,6 +53,27 @@ static inline void load32(device const uint* wq, device const uint* wsc, uint k,
 }
 "
         }
+        Format::Q4 => {
+            "// 8 values per u32 (nibbles in order, minus 8); a row's scales as Q8's: one f16 per 32
+// values.
+static inline uint sstride(uint blocks) { return blocks + ((blocks % 256u == 0u) ? SPAD : 0u); }
+static inline uint qstride(uint w) { return w + ((w % QMOD == 0u) ? QPAD : 0u); }
+static inline void load8(device const uint* wq, device const uint* wsc, uint k, uint row, uint kk, thread float* w) {
+    const float s = float(((device const half*)wsc)[row * sstride(k / 32u) + kk / 32u]);
+    const uint u = wq[row * qstride(k / 8u) + kk / 8u];
+    for (uint i = 0; i < 8; i++) { w[i] = (float((u >> (4u * i)) & 15u) - 8.0f) * s; }
+}
+// The 32 values of chunk c, as `load8` gives them, in one read.
+static inline void load32(device const uint* wq, device const uint* wsc, uint k, uint row, uint c, thread float* w) {
+    const float s = float(((device const half*)wsc)[row * sstride(k / 32u) + c]);
+    const uint4 u = *(device const uint4*)(wq + row * qstride(k / 8u) + 4u * c);
+    const uint us[4] = { u.x, u.y, u.z, u.w };
+    for (uint i = 0; i < 4; i++) {
+        for (uint e = 0; e < 8; e++) { w[8 * i + e] = (float((us[i] >> (4u * e)) & 15u) - 8.0f) * s; }
+    }
+}
+"
+        }
         Format::Q4K => {
             "// GGUF Q4_K blocks: 36 u32 per 256 values (d and dmin as f16, 12 bytes of packed 6-bit
 // scales and mins, then 32 u32 of nibbles in order); `wsc` is the same buffer.

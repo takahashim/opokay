@@ -441,16 +441,20 @@ impl KernelId {
             QwRecurrence { cols } => crate::qwen::shaders::recurrence(cols),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
-            QwAttention { g, hd, f16, r, sg } => {
-                crate::qwen::shaders::attention_with(g, hd, f16, r, sg, crate::qwen::shaders::scalar_pw(caps))
-            }
+            QwAttention { g, hd, f16, r, sg } => crate::qwen::shaders::with_min_span(
+                crate::qwen::shaders::attention_with(g, hd, f16, r, sg, crate::qwen::shaders::scalar_pw(caps)),
+                tuning.attn_min_span,
+            ),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
             QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
             QwVTail => crate::qwen::shaders::V_TAIL.into(),
             QwAttnMsl(k) => k.source(),
             GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
-            GmAttention { g, hd, f16 } => crate::qwen::shaders::attention_plain(g, hd, f16),
+            GmAttention { g, hd, f16 } => crate::qwen::shaders::with_min_span(
+                crate::qwen::shaders::attention_plain(g, hd, f16),
+                tuning.attn_min_span,
+            ),
             GmAttnCombine => crate::qwen::shaders::ATTN_COMBINE_PLAIN.into(),
         };
         fill_pads(&src)

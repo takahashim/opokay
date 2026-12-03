@@ -266,9 +266,8 @@ impl QwenGpu {
         }
         // Split the keys when the rows alone give few workgroups (decode).
         const TARGET_WGS: usize = 256;
-        const MIN_SPAN: usize = 256;
         let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
-        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, MIN_SPAN);
+        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, g.tuning.attn_min_span);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
         } else {
@@ -786,12 +785,11 @@ impl QwenOps for QwenGpu {
             return o;
         }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
-        // least `MIN_SPAN` keys.
-        const MIN_SPAN: usize = 256;
+        // least `Tuning::attn_min_span` keys.
         let sg = g.caps.subgroups;
         let target_wgs = if sg { super::shaders::SG_WGS } else { 256 };
         let keys = g.pass.max_pos + 1;
-        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, MIN_SPAN);
+        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, g.tuning.attn_min_span);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
         } else {

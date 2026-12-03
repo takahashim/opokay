@@ -146,6 +146,11 @@ pub struct Tuning {
     /// with it against 38 ms (2B), so this covers every pass the decode kernels take in
     /// one dispatch.
     pub split_attn_max_rows: usize,
+    /// The fewest keys of a span of the decode attention of qwen35 and Gemma 4 (`row_span`), a
+    /// multiple of 32: a row's keys go to one workgroup per KV head and span. 256 on the 780M;
+    /// on an M2 that left 4 workgroups a layer at 512 keys, and 64 takes 4.7 ms off a token of
+    /// Gemma 4 E4B there (HISTORY 8.96).
+    pub attn_min_span: usize,
     /// Workgroups the split attention aims for at most when it splits heads: few
     /// workgroups (short contexts, one KV head) leave the GPU idle, more reread the keys
     /// for little gain (780M: 0.8B at 64 keys 26 -> 8.6 us per layer; 2B and 8B at 1024
@@ -234,6 +239,7 @@ impl Tuning {
             apple: AppleTuning::default(),
             gemvi_rows: 4,
             split_attn_max_rows: 16,
+            attn_min_span: 256,
             attn_split_wgs: 64,
             short_context: 64,
             tile_wgs: 384,
@@ -280,6 +286,7 @@ impl Tuning {
             // 512 / 1024 rows with 64 / 128 / 192 / 384 workgroups 677 / 686 / 678 / 716,
             // 1403 / 1399 / 1396 / 1427, 2931 / 2933 / 2933 / 2996; per-row 732 / 1628 / 3886)
             t.tile_wgs = 128;
+            t.attn_min_span = 64;
             if caps.coop_size == 8 {
                 // The 8x8 matrix GEMM in f32: 2.1x the f32 GEMM (256 rows 1744 -> 809 ms),
                 // and a whole 64-row tile (32 rows: 197 ms) costs less than two 16-row
