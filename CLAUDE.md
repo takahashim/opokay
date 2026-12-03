@@ -48,7 +48,7 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
 - Mac (Apple M2、16 GB) でも動く (HISTORY 8.77): macOS では wgpu の Metal が既定、`OPOKAY_DEVICE=metal` で wgpu を通さない
   Metal。0.8B でカーネルテスト、`qwen_vs_cpu`、chat と serve を確かめた。DeltaNet の更新を Apple では 32 列ずつに分けて
   デコード 7%、プリフィル 10〜17% 速い (HISTORY 8.78)。プリフィルの attention は Metal の 8x8 の simdgroup 行列で MSL の
-  カーネル (0.8B の 16k で 2.0 倍、mlx-lm の 8 ビットの 92%。512 と 4k は mlx-lm より速い、HISTORY 8.92)。9B は未確認、載るのは 9B まで。
+  カーネル (0.8B の 16k で行ごとのカーネルの約 2 倍、mlx-lm の 8 ビットの約 94%。512 と 4k は mlx-lm より速い、HISTORY 8.92、8.93)。9B は未確認、載るのは 9B まで。
 - 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 

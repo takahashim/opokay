@@ -186,9 +186,7 @@ pub(crate) enum KernelId {
     },
     QwVTail,
     /// qwen35: the prefill attention of `QwAttnCoop` in MSL on Apple GPUs (`msl::attn`).
-    QwAttnMsl {
-        hd: usize,
-    },
+    QwAttnMsl(msl::Attn),
     /// Gemma 4: q/k/v norms, RoPE and the KV write; the attention without a gate, within a
     /// window, for `g` query heads per KV head and head size `hd`; its merge.
     GmPrep {
@@ -284,7 +282,7 @@ impl KernelId {
             QwAttnCoop { hd: 256 } => "qw_attn_coop".into(),
             QwAttnCoop { hd } => format!("qw_attn_coop_d{hd}"),
             QwVTail => "qw_v_tail".into(),
-            QwAttnMsl { hd } => format!("qw_attn_msl_d{hd}"),
+            QwAttnMsl(k) => format!("qw_attn_msl_d{}_g{}_h{}_r{}", k.hd, k.g, k.gt, k.r),
             GmPrep { f16 } => format!("gm_prep{}", kv(f16)),
             GmAttention { g, hd, f16 } => format!("gm_attention_g{g}_d{hd}{}", kv(f16)),
             GmAttnCombine => "gm_attn_combine".into(),
@@ -337,7 +335,7 @@ impl KernelId {
             // (and the queries in f16)
             QwAttnCoop { .. } => &[false, true, true, true, true, true, true, true, false],
             QwVTail => &[false, true, true, true],
-            QwAttnMsl { .. } => &[false, true, true, true, true, true, true, true],
+            QwAttnMsl(_) => &[false, true, true, true, true, true, true, true],
             GmPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
             GmAttention { .. } => &[false, true, true, true, true, true, false, false],
             GmAttnCombine => &[false, true, true],
@@ -446,7 +444,7 @@ impl KernelId {
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
             QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
             QwVTail => crate::qwen::shaders::V_TAIL.into(),
-            QwAttnMsl { hd } => msl::attn_source(hd),
+            QwAttnMsl(k) => k.source(),
             GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
             GmAttention { g, hd, f16 } => crate::qwen::shaders::attention_plain(g, hd, f16),
             GmAttnCombine => crate::qwen::shaders::ATTN_COMBINE_PLAIN.into(),
@@ -575,9 +573,11 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     if caps.subgroups && caps.coop_size == 16 && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_COOP_BYTES {
         out.extend([QwAttnCoop { hd: 256 }, QwVTail]);
     }
-    // (chosen at dispatch where `AppleTuning::attn_msl`)
+    // (chosen at dispatch where `AppleTuning::attn_msl`; those of Qwen3.5-0.8B/9B and Qwen3.8-27B)
     if caps.msl {
-        out.extend([QwAttnMsl { hd: 256 }, QwVTail]);
+        let t = crate::device::AppleTuning::default();
+        out.extend([4, 6].map(|g| QwAttnMsl(msl::Attn::new(256, g, t.attn_msl_heads, t.attn_msl_rows))));
+        out.push(QwVTail);
     }
     out
 }

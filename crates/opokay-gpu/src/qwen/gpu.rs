@@ -698,7 +698,7 @@ impl QwenOps for QwenGpu {
             && g.caps.msl
             && g.tuning.apple.attn_msl
             && !attn_matrices_off()
-            && crate::msl::attn_takes(hd)
+            && crate::msl::attn_takes(hd, nh / nkv)
         {
             let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
             let runs = g.meta_buf(MetaBuf::QwRuns);
@@ -709,11 +709,13 @@ impl QwenOps for QwenGpu {
                 &[(nkv * hd / 2) as u32, first_key as u32],
                 (self.runs as u32, 1),
             );
+            let a = g.tuning.apple;
+            let k = crate::msl::Attn::new(hd, nh / nkv, a.attn_msl_heads, a.attn_msl_rows);
             g.dispatch(
-                KernelId::QwAttnMsl { hd },
+                KernelId::QwAttnMsl(k),
                 &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles],
                 &[nh as u32, nkv as u32, first_key as u32, scale.to_bits(), 0, (nkv * hd) as u32, 1],
-                (nh as u32, n_tiles),
+                (k.head_groups(nh) as u32, n_tiles * k.parts() as u32),
             );
             return o;
         }

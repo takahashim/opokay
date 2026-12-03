@@ -194,6 +194,11 @@ pub struct AppleTuning {
     /// The prefill attention of qwen35 (head size 256, f16 KV) on `msl::attn` in place of
     /// the per-row kernel.
     pub attn_msl: bool,
+    /// Rows of a tile an `msl::attn` threadgroup takes (8, 16 or 32), and at most how many
+    /// query heads (M2, 0.8B, 16,384 tokens: 1 head and 16 rows 3.70 s, 2 and 16 3.81, 4 and 8
+    /// 3.71, 1 and 32 3.71; HISTORY 8.93).
+    pub attn_msl_rows: usize,
+    pub attn_msl_heads: usize,
 }
 
 impl Default for AppleTuning {
@@ -207,6 +212,8 @@ impl Default for AppleTuning {
             gemv2_tail_rows: 40,
             gemm_msl: false,
             attn_msl: false,
+            attn_msl_rows: 16,
+            attn_msl_heads: 1,
         }
     }
 }
