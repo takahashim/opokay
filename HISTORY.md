@@ -2565,3 +2565,57 @@ Transformers は ` To find the minimum value...` を返し、opokay は `To find
 書かせると、` To find` から始まり、`delta` をつなげたものと `text` が一致する。チャットの返答は前後が削られたまま。
 `reply_text` の単体テスト (Qwen2 の空白、Qwen3.5 の `</think>`) を足した。
 
+
+### 8.92 Apple の GPU でプリフィルの attention を simdgroup 行列で (2026-12-04)
+
+ユーザーの希望: Mac で、wgpu を通す今の作りと MLX (mlx-c) のどちらがよいかを見るため、mlx-lm と比べる。比べた結果、差は長い
+プリフィルの attention に集まっていたので、そこを詰めた。機械は M2 (8.77 と同じ)。
+
+**mlx-lm との比較** (Qwen3.5-0.8B、HF の safetensors から。opokay は既定の経路で bf16 を Q8_0 に、mlx-lm 0.32.2 / MLX 0.32.5 は
+`mlx_lm convert -q` で 8 ビット (グループ 64) と 4 ビット。どちらも約 8.5 ビット / 重み。`qwen_timing` と `mlx_lm benchmark -g 64`
+を交互に 3 回、表は 1〜2 回目。3 回目は両方そろって 1〜3 割遅かった):
+
+| tok/s | opokay (Q8_0) | MLX 8 ビット | MLX 4 ビット | MLX bf16 |
+|---|---|---|---|---|
+| プリフィル 512 | 1,585 | 1,471〜1,496 | 1,510〜1,522 | 1,580〜1,672 |
+| プリフィル 4,096 | 1,208〜1,226 | 1,501〜1,508 | 1,496〜1,502 | 1,729〜1,745 |
+| プリフィル 16,384 | 559〜570 | 1,248〜1,271 | 1,244〜1,263 | 1,181〜1,446 |
+| デコード (512 の後) | 72〜82 | 82 | 143 | 50〜52 |
+
+短いプリフィルとデコードは Q8 同士で互角、16,384 で MLX が 2.2 倍。16,384 のプリフィルの内訳 (`OPOKAY_PROFILE=2 --sync-chunks`) は
+行ごとの attention (`qw_attention_g4_d256_r4_sg_kvh`) が 65% (29 秒のうち 18.9 秒) で、8.77 の残り (長いプリフィルの attention)
+がそのまま差だった。MLX の 4 ビットのデコードが速いのは重みが半分だから (opokay の 4 ビットは GGUF で読むが、この Mac に
+Qwen3.5 の GGUF が無く比べていない)。
+
+**MSL の attention** (`msl::attn`、`QwAttnMsl`、`AppleTuning::attn_msl`): `qw_attn_coop` と同じ入出力 (32 行のタイル, q ヘッド)
+を Metal の 8x8 の simdgroup 行列で。配置は mlx の `steel_attention` (MIT) にならった。
+
+- 128 スレッド (4 simdgroup)。タイルの Q を half でスレッドグループのメモリに、16 キーのブロックの K、続いて V を同じ場所に
+  (Q 16.5 KiB + KV 8.25 KiB、行は 8 要素ずつずらしてバンク衝突を避ける)。simdgroup が 8 行ずつ `S = Q Kᵀ` (8x8 を 2 つ、f32) と
+  `O += P V` (8 行 x 256 次元を 32 個の f32 行列でレジスタに)。
+- 8x8 の行列でレーンが持つ要素の位置 (行 `fm`、列 `fn` と `fn + 1`、MLX の `MMAFrag::get_coord`) を使い、行の最大値と和は
+  `simd_shuffle_xor` (1 と 8)、O と和の掛け直しはレーンの上で毎ブロック行う。`qw_attn_coop` の「最大値が e^8 を超えて伸びたら
+  ワークグループのメモリを通して掛け直す」は要らない。`thread_elements()` の型は `vec<T, 64>` なので `vec<T, 2>&` に読み替える
+  (そのままでは代入できず、MLX も読み替えている)。
+- 数えないキー (`first` や窓より前、行の位置や最後の行より後) は確率を選択で 0 にする。系列の終わりより後の V は `qw_v_tail`
+  で 0 にしてから読む (0 と NaN の積を避ける)。
+- `OPOKAY_ATTN_COOP=0` で切れる (`qw_attn_coop` と同じスイッチ)。Gemma 4 と Qwen2 (ゲートなし、256 以外の次元) には使わない。
+
+**確認**: `coop_attention_matches_the_other_kernels` (1,500 行のパス、行ごとのカーネルと各層の入力を比べる) で、最初の attention
+の層までは同じ、その後の中央の行の相対誤差 4e-5〜1.2e-4 (基準 5e-2)。`OPOKAY_GPU_TUNED=1` の `qwen_vs_cpu` は wgpu の Metal と
+`OPOKAY_DEVICE=metal` の両方で 12 本が通り、`two_stage_head_keeps_the_top` だけ落ちる (3.3e-3。MSL 版を切っても同じ値で、8.77 に
+書いた前からの失敗)。`cargo test --workspace`、clippy、wasm32 の check が通る。
+
+**速さ** (`qwen_timing`、0.8B、`OPOKAY_ATTN_COOP=0` と交互に 3 回):
+
+| プリフィル tok/s | 行ごと | MSL | 比 |
+|---|---|---|---|
+| 512 | 1,529〜1,679 | 1,712〜1,731 | 約 1.04 |
+| 4,096 | 1,193〜1,227 | 1,565〜1,588 | 1.31 |
+| 16,384 | 577〜586 | 1,149〜1,165 | 2.0 |
+
+512 と 4,096 は MLX の 8 ビットより速く、16,384 は MLX の約 92%。16,384 の attention は 18.9 秒から 5.1 秒 (全体の 34%) になった。
+計算量 (因果の半分、8 ヘッド x 6 層、QKᵀ と PV) から約 1.3 TFLOPS で、M2 の上限 (約 3.6 TFLOPS、見積もり) の 4 割弱。
+
+**残り**: KV ヘッドを共有する 4 つの q ヘッドで K と V のブロックを分け合う (いまは q ヘッドごとに読む)。Gemma 4 (窓つきの 256、
+全文の 512)。9B での確認と計測 (この Mac に 9B が無い)。残りの 42% は f32 の GEMM (`gemmf2_q8`)。

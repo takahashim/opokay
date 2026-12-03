@@ -15,11 +15,16 @@ use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
 /// (decode, verification) the per-row one, with its keys split over workgroups.
 const TILE_MIN_ROWS: usize = 16;
 
+/// `OPOKAY_ATTN_COOP=0`: the prefill attention on neither cooperative matrices nor Apple's
+/// simdgroup matrices (to compare with the other kernels).
+fn attn_matrices_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("OPOKAY_ATTN_COOP").is_ok_and(|v| v == "0"))
+}
+
 /// Whether the prefill attention runs on cooperative matrices (`shaders::attn_coop`).
 fn attn_coop(caps: &crate::DeviceCaps) -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let off = *OFF.get_or_init(|| std::env::var("OPOKAY_ATTN_COOP").is_ok_and(|v| v == "0"));
-    caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES && !off
+    caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES && !attn_matrices_off()
 }
 
 /// A GPU context running qwen35 models, with the format its matrices are kept in.
@@ -34,8 +39,9 @@ pub struct QwenGpu {
     /// Keep the KV cache in f16 (the default: half the memory, and long prompts 6-8% faster;
     /// the logits move by about 5e-4 against f32, HISTORY 8.21). Set before loading.
     pub kv_f16: bool,
-    /// Prefill attention on cooperative matrices where the device has them (the default;
-    /// `OPOKAY_ATTN_COOP=0` also turns it off): to compare with the other kernels.
+    /// Prefill attention on cooperative matrices, or Apple's simdgroup matrices, where the
+    /// device has them (the default; `OPOKAY_ATTN_COOP=0` also turns it off): to compare with
+    /// the other kernels.
     pub coop_attention: bool,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`), and the rows of the longest.
     runs: usize,
@@ -679,6 +685,33 @@ impl QwenOps for QwenGpu {
             g.dispatch(
                 KernelId::QwAttnCoop { hd: 256 },
                 &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles, qh.buf()],
+                &[nh as u32, nkv as u32, first_key as u32, scale.to_bits(), 0, (nkv * hd) as u32, 1],
+                (nh as u32, n_tiles),
+            );
+            return o;
+        }
+        // Apple GPUs: the same on Metal's 8x8 simdgroup matrices, in MSL.
+        if t > TILE_MIN_ROWS
+            && gated
+            && store.kv.f16
+            && self.coop_attention
+            && g.caps.msl
+            && g.tuning.apple.attn_msl
+            && !attn_matrices_off()
+            && crate::msl::attn_takes(hd)
+        {
+            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
+            let runs = g.meta_buf(MetaBuf::QwRuns);
+            // (V past the sequences' ends is read with probability 0: zeroed, as for `attn_coop`)
+            g.dispatch(
+                KernelId::QwVTail,
+                &[&vc, &rows, &runs, &pages],
+                &[(nkv * hd / 2) as u32, first_key as u32],
+                (self.runs as u32, 1),
+            );
+            g.dispatch(
+                KernelId::QwAttnMsl { hd },
+                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles],
                 &[nh as u32, nkv as u32, first_key as u32, scale.to_bits(), 0, (nkv * hd) as u32, 1],
                 (nh as u32, n_tiles),
             );

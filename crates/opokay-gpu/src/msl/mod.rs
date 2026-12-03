@@ -9,10 +9,12 @@
 //! so kernels agree to the bit without the `keep` and `fma` precautions of the WGSL ones.
 
 mod access;
+mod attention;
 mod gemm;
 mod gemv2;
 mod small;
 
+pub(crate) use attention::{attn as attn_source, attn_takes};
 pub(crate) use gemm::{Gemm, gemm_reads};
 pub(crate) use gemv2::{Gemv2, gemv2_reads};
 pub(crate) use small::{add_norm as add_norm_source, rmsnorm as rmsnorm_source};
