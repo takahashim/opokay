@@ -100,7 +100,7 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
         Format::Qwen => (tok.token_id("</think>"), None),
         // (no thinking)
         Format::Qwen2 { .. } => (None, None),
-        Format::Gemma4 => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
+        Format::Gemma4 { .. } => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
     };
     let app =
         Arc::new(App { jobs, tok, name, context, stops, format, think_end, think_start, next_id: AtomicU64::new(0) });
@@ -244,7 +244,7 @@ impl Splitter {
             tok: app.tok.clone(),
             think_end: app.think_end,
             think_start: app.think_start,
-            think_word: if app.format == Format::Gemma4 { "thought" } else { "" },
+            think_word: if matches!(app.format, Format::Gemma4 { .. }) { "thought" } else { "" },
             // (a model with no end of thinking has none)
             reasoning: thinking && app.think_end.is_some(),
             dec: StreamDecoder::new(),

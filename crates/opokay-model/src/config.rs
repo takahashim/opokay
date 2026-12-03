@@ -60,6 +60,9 @@ pub struct Gemma4 {
     /// Layers `kv_layers..` have no K and V of their own (E2B, E4B): each reads those of
     /// [`Gemma4::kv_source`]. The number of layers when every layer has its own.
     pub kv_layers: usize,
+    /// The chat template opens the model's turn with an empty thought channel when thinking is
+    /// off (26B-A4B's does, E4B's does not; true without a template).
+    pub empty_thought: bool,
     /// Width of a layer's per-layer input (E2B, E4B): a row of `per_layer_token_embd` holds
     /// one for every layer. 0 without.
     pub per_layer_dim: usize,
@@ -505,6 +508,11 @@ impl Config {
                 logit_softcap: num("final_logit_softcapping").unwrap_or(0.0) as f32,
                 kv_layers,
                 per_layer_dim,
+                empty_thought: g
+                    .meta
+                    .get("tokenizer.chat_template")
+                    .and_then(Meta::as_str)
+                    .is_none_or(crate::chat::gemma4_empty_thought),
             }),
             qwen2: false,
             qwen2_system: None,
@@ -561,6 +569,7 @@ mod tests {
             logit_softcap: 30.0,
             kv_layers: 24,
             per_layer_dim: 256,
+            empty_thought: false,
         };
         assert!((0..24).all(|i| g.kv_source(i) == i));
         assert_eq!([24, 28, 40].map(|i| g.kv_source(i)), [22; 3]);

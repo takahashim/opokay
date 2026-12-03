@@ -2706,3 +2706,40 @@ FFN 10240 (密、GELU)、q 8 ヘッド、KV 2 ヘッド、窓 512 の局所の�
 `prune_shared`。KV を書かない層なので、計算が約 4 割減る見積もり)。Gemma のプリフィルの attention の MSL 版 (8.92 は Qwen だけ)。
 長い文脈のデコード。小さな演算の融合 (層あたり 9 回)。E4B の GGUF のチャットテンプレート (2026-07-09 版) は、思考なしのとき
 空の思考チャンネルを付けない (`render_gemma4` は 26B-A4B のテンプレートのとおり付ける)。E2B、12B、31B。
+
+### 8.95 E4B: llama.cpp との照合、共有の層の行の省略、テンプレートの空の思考チャンネル (2026-12-04)
+
+8.94 の続き。ユーザーが Mac に llama.cpp を入れた (Homebrew、build 12774、Metal)。26B-A4B は Mac では動かさないが、動くままにする。
+
+**llama.cpp との照合** (同じ GGUF、温度 0。`llama-server` の `/completion` に生のプロンプト、opokay は worker の `prompt`。BOS は
+llama.cpp がトークン化で足すので opokay 側の文字列にだけ `<bos>` を付ける):
+- 短いプロンプト 4 つ (日本語の質問、Rust の関数、英語の説明、翻訳。各 96 トークン): 4 つとも一字一句同じ。
+- 長いプロンプト 2 つ (README の先頭 6,000 字の要約 1,636 トークン、3,500 字 1,157 トークン。opokay では複数のパスに分かれる):
+  2 つとも同じ。下の行の省略を入れた後に確かめた。
+
+**共有の層の行の省略** (`Model::pass`): 層 24〜41 は KV を書かないので、後のパスが読むものを何も残さない。logits の要る行
+(`out`) だけを層 24 以降に通し (`select_rows` と、選んだ行の `PassMeta` で `begin_pass` をやり直す)、`out` が空のパス
+(プリフィルの途中) では層 24 以降を飛ばす。llama.cpp の `prune_shared` と同じ。`trace` と `keep_h` のパス、全行の logits の
+パスは全行で計算する。`gemma_layers` は層の範囲を受け取る。
+
+| `qwen_timing --two-stage` (M2、1 回) | 前 (8.94) | 後 | llama-bench (2 回) |
+|---|---|---|---|
+| プリフィル 512 | 198 tok/s | 327 | 532.3 ± 0.9 |
+| プリフィル 4,096 | 174 | 305 | 469.5 ± 1.3 |
+| デコード | 20.1 | 21.4 | 27.3 ± 0.2 |
+
+opokay はプリフィルが llama.cpp の 61〜65%、デコードが 78%。8.94 の内訳では MLP の行列積が WGSL の 8x8 のカーネル
+(`gemmcoop_q4`) で、Q4_0 を読む MSL の GEMM が無い。attention も行ごとのカーネル。
+
+**チャットテンプレート**: Hugging Face の 26B-A4B と E4B の GGUF のテンプレートはどちらも 2026-07-09 版で、違いは 1 か所。26B-A4B は
+思考なしのとき生成の頭に `<|channel>thought\n<channel|>` を付け、E4B は付けない (GGUF の先頭だけを取って diff で見た)。
+`Gemma4::empty_thought` を GGUF のテンプレートにその記述があるかで決め (`chat::gemma4_empty_thought`、テンプレートが無ければ
+付ける)、`Format::Gemma4 { empty_thought }` にした。26B-A4B はこれまでどおり。E4B で `render` と llama-server の
+`/apply-template` を 5 通り (思考の有無、system の有無、複数ターン) 比べ、先頭の `<bos>` (llama.cpp はトークン化で足す) 以外は同じ。
+
+**確認**: `cargo test --workspace`、clippy、wasm32 の check、Qwen3.5-0.8B の `qwen_vs_cpu` 13 本、`ruby/test/test_bin.rb`。
+26B-A4B はこの Mac に載らないので動かしていない (変えたのは、テンプレートの判定、`Mixer::Attn` と `gemma_layers` の形、GELU の
+`tanh` の引数の上限で、26B-A4B の経路では値が変わらないはず。780M での確認が要る)。
+
+**残り**: llama.cpp との速さの差 (Q4_0 の MSL の GEMM、Gemma のプリフィルの attention、デコード)。perplexity の照合。
+780M での 26B-A4B と E4B の確認。

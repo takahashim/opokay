@@ -6,8 +6,8 @@ What changed, for somebody deciding whether to upgrade.
 
 - Gemma 4 E4B (Google's QAT Q4_0 GGUF, 5.15 GB) loads and runs on the CPU and the GPU: its
   layers without experts, its per-layer inputs and the layers that share another layer's keys
-  and values. On an M2 it prefills at about 200 tok/s and decodes at 20 tok/s. Its output has
-  not been compared with llama.cpp's yet.
+  and values. Its greedy output is llama.cpp's, word for word. On an M2 it prefills at about 330
+  tok/s and decodes at 21 tok/s (llama.cpp: 530 and 27).
 - On Apple GPUs, long prompts are processed about twice as fast (Qwen3.5-0.8B, 16,384 tokens:
   580 to 1,190 tok/s on an M2): the attention of prompt processing runs on Metal's matrix
   instructions.

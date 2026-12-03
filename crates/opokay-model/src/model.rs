@@ -1369,20 +1369,41 @@ impl<B: QwenOps> Model<B> {
         for c in copies {
             b.copy_kv_page(&mut self.store, c.src, c.dst);
         }
-        b.begin_pass(&Pass { meta: rows.meta, slot, ckpt: self.ckpt_next });
+        let pass = Pass { meta: rows.meta, slot, ckpt: self.ckpt_next };
+        b.begin_pass(&pass);
 
         let mut x = b.embed(&self.embed);
         if self.embed_scale != 1.0 {
             b.scale(&mut x, self.embed_scale);
         }
         let mut hidden = Vec::new();
+        // (`x` holds the rows `out` alone, in that order)
+        let mut pruned = false;
         if self.cfg.gemma.is_some() {
             let per_layer = self.per_layer.as_ref().map(|p| {
                 let all = per_layer_inputs(b, p, &x, self.layers.len(), eps * self.cfg.hidden_size as f32);
                 (all, p.dim)
             });
             let per_layer = per_layer.as_ref().map(|(all, dim)| (all, *dim));
-            gemma_layers(b, &mut self.store, &self.layers, eps, &mut x, per_layer, trace.then_some(&mut hidden));
+            // The layers without K and V of their own (E2B, E4B's last ones) write nothing a later
+            // pass reads: only the rows whose logits are asked go through them, and a pass with
+            // none skips them (as llama.cpp prunes the rows before its first KV-shared layer).
+            let own = self.cfg.gemma.as_ref().map_or(self.layers.len(), |g| g.kv_layers);
+            if trace || keep_h || own == self.layers.len() || out.len() == t {
+                let h = trace.then_some(&mut hidden);
+                gemma_layers(b, &mut self.store, &self.layers, 0, eps, &mut x, per_layer, h);
+            } else {
+                gemma_layers(b, &mut self.store, &self.layers[..own], 0, eps, &mut x, per_layer, None);
+                if !out.is_empty() {
+                    x = b.select_rows(&x, out);
+                    let picked = per_layer.map(|(all, dim)| (b.select_rows(all, out), dim));
+                    let picked = picked.as_ref().map(|(all, dim)| (all, *dim));
+                    let slot = out.iter().map(|&r| pass.slot[r]).collect();
+                    b.begin_pass(&Pass { meta: pass.meta.select(out), slot, ckpt: false });
+                    gemma_layers(b, &mut self.store, &self.layers[own..], own, eps, &mut x, picked, None);
+                }
+                pruned = true;
+            }
         } else {
             let mut n = b.rmsnorm(&x, &self.layers[0].in_norm, eps);
             let (mut lin, mut full) = (0, 0);
@@ -1438,7 +1459,11 @@ impl<B: QwenOps> Model<B> {
         if out.is_empty() && !trace && !keep_h {
             return Ok((Vec::new(), hidden, None));
         }
-        let all: Vec<usize> = (0..t).collect();
+        let (all, out): (Vec<usize>, Vec<usize>) = match pruned {
+            true => ((0..out.len()).collect(), (0..out.len()).collect()),
+            false => ((0..t).collect(), out.to_vec()),
+        };
+        let out = &out[..];
         if trace || keep_h {
             let xn = b.rmsnorm(&x, &self.final_norm, eps);
             if trace {
@@ -1615,21 +1640,25 @@ fn per_layer_inputs<B: QwenOps>(
     all
 }
 
-/// Gemma 4's layers on `x` (the scaled embeddings), which becomes the last layer's output.
-/// `per_layer`: the per-layer inputs and their width (E2B, E4B).
+/// Gemma 4's layers `layers` (the model's from its layer `first` on) on `x` (the scaled
+/// embeddings, or the output of the layer before), which becomes the last one's output.
+/// `per_layer`: the rows' per-layer inputs and their width (E2B, E4B).
+#[allow(clippy::too_many_arguments)]
 fn gemma_layers<B: QwenOps>(
     b: &mut B,
     store: &mut B::Store,
     layers: &[Layer<B::Weight>],
+    first: usize,
     eps: f32,
     x: &mut B::Tensor,
     per_layer: Option<(&B::Tensor, usize)>,
     mut hidden: Option<&mut Vec<Vec<f32>>>,
 ) {
     // (each layer's input norm is taken by the end of the layer before: `gemma_tail`)
-    let Some(first) = layers.first() else { return };
-    let mut n = b.rmsnorm(x, &first.in_norm, eps);
-    for (li, layer) in layers.iter().enumerate() {
+    let Some(head) = layers.first() else { return };
+    let mut n = b.rmsnorm(x, &head.in_norm, eps);
+    for (i, layer) in layers.iter().enumerate() {
+        let li = first + i;
         if let Some(h) = hidden.as_deref_mut() {
             h.push(b.to_host(x));
         }
@@ -1648,7 +1677,7 @@ fn gemma_layers<B: QwenOps>(
         let a = b.matmul(&att, o);
         let ffn_norm = layer.ffn_norm.as_ref().expect("a Gemma 4 layer's ffn_norm");
         let m_in = b.add_normed_rmsnorm(x, &a, &layer.post_norm, ffn_norm, eps);
-        let next = layers.get(li + 1).map(|l| &l.in_norm);
+        let next = layers.get(i + 1).map(|l| &l.in_norm);
         match &layer.ffn {
             Ffn::Gemma { gate_up, down, post_mlp, experts, router_norm, pre_moe, post_moe, post } => {
                 let m = b.matmul_glu_act(&m_in, gate_up, Act::Gelu);
