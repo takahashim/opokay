@@ -142,6 +142,8 @@ golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):
 - int8 の内積 (`v_dot4_i32_iu8`) は、入力 2 つと累積が別々のレジスタのとき、レジスタの番号の組み合わせで 1 命令 2.0〜4.0 サイクルと
   変わる (HISTORY 8.61)。合成カーネルの「内積だけ」の速さを内積の上限と読まない。
 - `OPOKAY_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
+- `OPOKAY_PROFILE=2` はディスパッチを 1 つずつ測るので、小さなカーネルの時間が大きく出る。種類ごとの壁時計の重さは
+  `OPOKAY_ABLATE=名前の接頭辞,..` (そのディスパッチを飛ばす。`only:` でそれだけ残す。値は壊れる) で qwen_timing を測る (HISTORY 8.98)。
 - `qwen_timing` のプリフィルには、`precompile` に入っていないカーネルの初回のコンパイルが入る (`OPOKAY_COMPILE_LOG=1` で見える)。
   新しいカーネルの比較が逆に出たらまずこれを疑う (HISTORY 8.43)。
 - Mac の GPU のカーネルテストは長い (初回、wgpu の Metal で時間を測る 2 本を含め 28 分。ほとんどが Metal のシェーダの
