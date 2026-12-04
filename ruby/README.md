@@ -1,35 +1,49 @@
-# opokay の Ruby 版
+# opokay for Ruby
 
-モデルは `opokay worker` (Rust、子プロセス) が動かし、Ruby とは標準入出力の JSON の行でやり取りする (ネットワークは
-使わない)。`require "opokay"` が読むのはその要求 (`Opokay::Worker`) だけで、プロンプトを自分で書くプログラムは
-これだけを使う。
-文書のコマンドは `require "opokay/commands"` で、プロンプト、部分への分け方、出力の形、並べ方は Ruby の側にある。
+The model runs in `opokay worker` (Rust, a child process), which talks to Ruby in lines of JSON over
+standard input and output (no network). `require "opokay"` loads only those requests (`Opokay::Worker`);
+a program that writes its own prompts needs nothing else.
+The document commands are `require "opokay/commands"`: their prompts, how a document is split into
+parts, the output's form and how documents run side by side live on the Ruby side.
 
-worker の本体は `OPOKAY_BIN`、なければリポジトリのリリースビルド (`target/release/opokay`)、なければ gem が持つもの
-(`libexec/opokay`)、なければ PATH の `opokay`。
-gem が持つものは PATH より先なので、PATH に置いた新しい `opokay` を使うときは `OPOKAY_BIN` で指す (gem のものが動かない機械、AVX2 のない CPU や古い glibc では、`--version` が通らないので PATH に回る)。
-gem は arm64-darwin と x86_64-linux-gnu の platform gem が同じ版の本体を持ち、それ以外の platform の gem (`ruby`) は持たない。
-gem は `.github/workflows/release.yml` がタグで作る (`script/build_gem.rb`。本体の `--version` が gem の版と違えば作らない)。
-RubyGems へ出すのは、変数 `PUBLISH_GEMS` が `true` のときのタグか、手で起動して `publish_gems` を選んだときだけ。
+The worker binary is `OPOKAY_BIN`, else the repository's release build (`target/release/opokay`), else
+the one the gem carries (`libexec/opokay`), else `opokay` on the PATH.
+The gem's binary comes before the PATH, so to use a newer `opokay` on the PATH, point `OPOKAY_BIN` at
+it. (On a machine where the gem's binary does not run, such as a CPU without AVX2 or an old glibc, its
+`--version` fails and the PATH is used.)
+The platform gems for arm64-darwin and x86_64-linux-gnu carry the binary of the same version; the gem
+for other platforms (`ruby`) carries none.
+`.github/workflows/release.yml` builds the gems on a tag (`script/build_gem.rb`; it refuses when the
+binary's `--version` differs from the gem's version).
+They go to RubyGems only for a tag when the variable `PUBLISH_GEMS` is `true`, or when the workflow is
+started by hand with `publish_gems` chosen.
 
 ```sh
-cargo build --release -p opokay                        # worker を含む本体
-ruby/exe/opokay-summarize MODEL.gguf BOOK.pdf -o OUT.md   # opokay summarize と同じ要約 (オプションも同じ)
-ruby/exe/opokay-review MODEL.gguf ARTICLE.md [--prompt P.md]   # opokay review と同じ (既定のプロンプトは lib/opokay/prompts/review.md)
-scripts/docs.sh run DIR review MODEL --ruby   # docs.sh から Ruby 版で (bwrap の中で Ruby ごと動く)
-ruby -Iruby/lib ruby/test/test_worker.rb               # worker の要求のテスト (0.8B、CPU、約 2 秒)
-ruby -Iruby/lib ruby/test/test_bin.rb                  # 本体の探し方、require の範囲、gem の組み立て (モデル不要)
-ruby ruby/script/build_gem.rb arm64-darwin target/release/opokay -o pkg   # 本体を持つ gem (pkg/opokay-0.1.2-arm64-darwin.gem)
+cargo build --release -p opokay                        # the binary, worker included
+ruby/exe/opokay-summarize MODEL.gguf BOOK.pdf -o OUT.md   # the summary of opokay summarize (same options)
+ruby/exe/opokay-review MODEL.gguf ARTICLE.md [--prompt P.md]   # as opokay review (default prompt: lib/opokay/prompts/review.md)
+scripts/docs.sh run DIR review MODEL --ruby   # the Ruby version from docs.sh (Ruby runs inside bwrap too)
+ruby -Iruby/lib ruby/test/test_worker.rb               # tests of the worker's requests (0.8B, CPU, about 2 s)
+ruby -Iruby/lib ruby/test/test_bin.rb                  # finding the binary, what require loads, building the gem (no model)
+ruby ruby/script/build_gem.rb arm64-darwin target/release/opokay -o pkg   # a gem with the binary (pkg/opokay-0.1.2-arm64-darwin.gem)
 ```
 
-- `lib/opokay/worker.rb`: `Opokay::Worker` (子プロセスと要求)。`extract`、`count`、`tokenize` (トークン列)、`split`、`render` (`generation_prompt: false` で assistant の始まりを付けない)、`load`、
-  `submit` / `generate` (ブロックで生成中の文字)、`Reply#cancel`。要求はどのスレッドからでも出せ、生成中のものは
-  エンジンがスロットの数まで並べる。
-- `lib/opokay/commands.rb`: 文書のコマンドで使う以下のものをまとめて読む (`exe/` はこれを読む)。
-- `lib/opokay/gen.rb`: 1 文書の問い合わせ (システムプロンプトの状態の使い回し、ログ、メモ)。
-- `lib/opokay/command.rb`: 文書のコマンドの共通部分 (オプション、読み込む前に文書を開いて分ける、KV の大きさ、文書を並べる)。
-- `lib/opokay/summarize.rb`、`review.rb`: 要約と講評のプロンプトと段取り (Rust の `summarize.rs`、`review.rs` を写したもの)。
-  講評の既定のプロンプトは `lib/opokay/prompts/review.md` (Rust の `review_prompt.md` の写し。これから先は Ruby の側を直す)。
-- `lib/opokay/documents.rb`: 出力の置き場所、書名。`lib/opokay/run_log.rb`: `--log` (Rust と同じ形、`impl: "ruby"`)。
+- `lib/opokay/worker.rb`: `Opokay::Worker` (the child process and its requests). `extract`, `count`,
+  `tokenize` (token ids), `split`, `render` (`generation_prompt: false` leaves out the start of the
+  assistant's turn), `load`, `submit` / `generate` (the text as it is generated, to a block),
+  `Reply#cancel`. Requests may come from any thread; the engine runs those generating side by side,
+  up to its number of slots.
+- `lib/opokay/commands.rb`: loads all of the following that the document commands use (`exe/` loads
+  this).
+- `lib/opokay/gen.rb`: the queries about one document (reusing the system prompt's state, the log,
+  notes).
+- `lib/opokay/command.rb`: what the document commands share (options, opening and splitting the
+  documents before the model loads, the KV size, running documents side by side).
+- `lib/opokay/summarize.rb`, `review.rb`: the prompts and steps of the summary and the review (copied
+  from Rust's `summarize.rs` and `review.rs`).
+  The review's default prompt is `lib/opokay/prompts/review.md` (a copy of Rust's `review_prompt.md`;
+  from now on it is edited on the Ruby side).
+- `lib/opokay/documents.rb`: where outputs go, document titles. `lib/opokay/run_log.rb`: `--log` (the
+  same form as Rust's, with `impl: "ruby"`).
 
-要求と応答の形は `crates/opokay/src/worker.rs` の冒頭にある。
+The requests and replies are described at the top of `crates/opokay/src/worker.rs`.
