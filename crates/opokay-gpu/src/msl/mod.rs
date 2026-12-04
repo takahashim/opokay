@@ -14,7 +14,7 @@ mod gemm;
 mod gemv2;
 mod small;
 
-pub(crate) use attention::{Attn, attn_takes};
+pub(crate) use attention::{Attn, AttnDec, attn_takes};
 pub(crate) use gemm::{Gemm, GluAct, gemm_reads};
 pub(crate) use gemv2::{Gemv2, gather_source as gemv2_gather_source, gemv2_reads};
 pub(crate) use small::{add_norm as add_norm_source, rmsnorm as rmsnorm_source};

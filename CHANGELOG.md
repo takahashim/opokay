@@ -20,6 +20,9 @@ What changed, for somebody deciding whether to upgrade.
 - On Apple GPUs, the exact logits of the two-stage output's candidates are computed on the GPU
   from the output matrix it holds (Gemma 4 E4B: about 2 ms less a token), and are then the
   same bits as the full output's.
+- On Apple GPUs, Gemma 4's attention of generation runs as one kernel that does not split the
+  keys (Gemma 4 E4B: its attention takes about 0.9 ms a token instead of 3 to 4.7 at short
+  contexts).
 - Gemma 4's GELU no longer turns into NaN on Metal for large activations.
 
 ## 0.1.2 - 2026-12-02
