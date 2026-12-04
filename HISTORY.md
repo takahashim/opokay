@@ -3092,3 +3092,18 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
 **残り**: 26B-A4B の llama.cpp との差 (思考オン 0/5)。int8 を int16 にしたときの一致と速さ。ほかのカーネルのテストにも
 `f32::max` で NaN を落とす形が残っていないか。
 
+
+### 8.104 NaN を落とす比べ方の洗い出しと、端数の K だけの select (2026-12-04)
+
+8.102、8.103 の「残り」。
+
+**`f32::max` で NaN を落とす比べ方**: `fold(0f32, f32::max)` は NaN を無視するので、結果に NaN があっても誤差が小さく出て基準を通る。
+カーネルのテスト 7 か所 (`kernels.rs`)、`gpu_probe`、`golden`、example 2 つを `opokay_core::max_abs_diff` (NaN があれば NaN を返す) に替えた。
+`m.max(d)` の形のもの (`qwen2.rs`、`qwen_vs_cpu` の top-10 logits、`deltanet_recurrence`) は有限の検査を足した
+(`attn_check` は NaN を別に数えていた)。8.102 のあとに全カーネルテストと `qwen_vs_cpu` が通る (NaN の見落としは他に無かった)。
+
+**端数の K だけの select**: 8.102 の `select` は、K が `KC` (4 ブロック) の倍数でも入っていて、9B Q4_K_S のプリフィルを 0.6% 遅くしていた。
+`KernelId::GemmInt` に `tail` (K が `KC` ブロックの倍数でない) を持たせ、`select` は `tail` のカーネルだけに入れた (カーネル名は `_tail`)。
+プリフィル 512 トークン (tok/s、交互に 4 回): 9B Q4_K_S は修正前 381.2〜382.2、常に select 377.8〜379.4、`tail` のみ 381.5〜382.1 (修正前と同じ)。
+26B-A4B は 600.6〜605.5 / 602.2〜603.9 / 605.0〜606.9。26B-A4B のトレースは NaN が出ないまま (`ffn_down` の K=2112 は `tail`)、
+`ggml_matmul_kernels_match_host` (K=1120) も通る。

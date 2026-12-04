@@ -87,6 +87,8 @@ fn matches_hf() {
             .map(|v| v.as_f64().unwrap())
             .collect();
         let scale = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+        // (`f64::max` below drops a NaN)
+        assert!(got.iter().all(|g| g.is_finite()), "{:?}: values not finite", c["text"].as_str().unwrap());
         let err = got.iter().zip(&want).fold(0f64, |m, (&g, &w)| m.max((g as f64 - w).abs())) / scale;
         eprintln!("{:?}: hidden error {err:.2e} (of {scale:.1})", c["text"].as_str().unwrap());
         worst_hidden = worst_hidden.max(err);

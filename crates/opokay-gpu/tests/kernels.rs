@@ -148,7 +148,7 @@ fn matmul_kernels_match_host() {
                         gpu.set_gemv(Gemv { planes: gemv, single_f32: false });
                         let got = gpu.debug_matmul(&x, t, &w, n, k, quant, glu);
                         assert_eq!(got.len(), want.len());
-                        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        let err = opokay_core::max_abs_diff(&got, &want);
                         // bf16 weights have no integer form: the f16 or f32 kernels take them.
                         let tol = if t > 16 && quant == Quant::Bf16 && kind != GemmKind::F32 { 3e-3 } else { tol };
                         let tol = if quant == Quant::Bf16 && t <= 16 { 0.0 } else { tol };
@@ -279,7 +279,7 @@ fn ggml_matmul_kernels_match_host() {
                             not_finite.push(format!("{dtype:?} {kind:?} {gemv:?} n={n} k={k} t={t} glu={glu}: {nans}"));
                             continue;
                         }
-                        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        let err = opokay_core::max_abs_diff(&got, &want);
                         // Q4_K/Q6_K scales are rounded to f16 on the GPU (~5e-4 relative).
                         let tol = tol.max(1e-3);
                         assert!(
@@ -322,7 +322,7 @@ fn gelu_glu_matches_host() {
                 gpu.set_gemm(kind);
                 gpu.set_gemv(Gemv { planes: None, single_f32: false });
                 let got = gpu.debug_matmul_ggml_gelu(&x, t, dtype, &bytes, n, k);
-                let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                let err = opokay_core::max_abs_diff(&got, &want);
                 let tol = tol.max(1e-3);
                 assert!(err <= tol * scale.max(1.0), "{dtype:?} {kind:?} t={t}: err {err} (scale {scale})");
             }
@@ -363,7 +363,7 @@ fn gemm_glu_rows_do_not_depend_on_the_pass() {
                 })
                 .collect();
             let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
-            let err = part.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+            let err = opokay_core::max_abs_diff(&part, &want) / scale;
             // (Metal's tanh against the host's)
             assert!(err < 1e-6, "{dtype:?} {kind:?}: err {err:e} of the largest from the product's gate and up");
         }
@@ -488,7 +488,7 @@ fn embedding_rows_match_the_table() {
     let want: Vec<f32> = ids.iter().flat_map(|&i| all[i as usize * h..][..h].to_vec()).collect();
     let got = gpu.debug_embed(&bytes, GgmlType::Q4K, h, &ids);
     let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1.0);
-    let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let err = opokay_core::max_abs_diff(&got, &want);
     assert!(err <= 1e-4 * scale, "Q4_K embedding: err {err} (scale {scale})");
 
     let bf: Vec<u16> = values(rows * h, 11).iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
@@ -553,7 +553,7 @@ fn moe_matches_host() {
             let got = gpu.debug_moe(&x, t, &router, (gu_type, &gu), (down_type, &dn), (experts, used, ff), &shared);
             assert_eq!(got.len(), want.len());
             let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
-            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let err = opokay_core::max_abs_diff(&got, &want);
             // (from 6 pairs per expert, the expert GEMM rounds the activations to int8)
             let tol = if t >= 16 && t * used >= 6 * experts { 1.5e-2 } else { 3e-3 };
             assert!(err <= tol * scale.max(1.0), "{gu_type:?}/{down_type:?} t={t}: err {err} (scale {scale})");
@@ -627,7 +627,7 @@ fn gemma_moe_case(gpu: &mut GpuBackend, experts: usize, h: usize, ts: &[usize]) 
         let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
         // (`f32::max` drops a NaN: count them apart)
         let nans = got.iter().filter(|v| !v.is_finite()).count();
-        let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let err = opokay_core::max_abs_diff(&got, &want);
         eprintln!("experts={experts} h={h} t={t}: err {err} (scale {scale}), {nans} not finite");
         assert_eq!(nans, 0, "experts={experts} h={h} t={t}: {nans} values not finite");
         let tol = if t >= 16 && t * used >= 6 * experts { 1.5e-2 } else { 3e-3 };

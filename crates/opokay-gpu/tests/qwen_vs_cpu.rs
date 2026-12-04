@@ -656,6 +656,7 @@ fn qwen2_default_gpu_matches_hf() {
         let mut worst = 0f64;
         for t in top {
             let (id, v) = (t["id"].as_u64().unwrap() as usize, t["value"].as_f64().unwrap());
+            assert!(logits[id].is_finite(), "{}: logit of token {id} is {}", c["text"], logits[id]);
             worst = worst.max((logits[id] as f64 - v).abs());
         }
         eprintln!("{}: worst error of the top 10 logits {worst:.3} (the top one {})", c["text"], top[0]["value"]);

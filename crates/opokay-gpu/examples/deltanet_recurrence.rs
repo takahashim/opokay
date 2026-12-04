@@ -305,6 +305,8 @@ fn main() {
         let want = cpu(&x, t, nv, nk, &mut s_cpu);
         let got = gpu.read(&o);
         let scale = want.iter().fold(0f32, |m, e| m.max(e.abs()));
+        // (`f32::max` below drops a NaN)
+        assert!(got.iter().all(|v| v.is_finite()), "values not finite");
         let err = want.iter().zip(&got).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
         worst = worst.max(err);
     }
