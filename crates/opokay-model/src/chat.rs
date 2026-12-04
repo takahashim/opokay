@@ -66,8 +66,10 @@ pub enum Format {
     /// Qwen3.5 / Qwen3.8 (`<|im_start|>`, `<think>`).
     #[default]
     Qwen,
-    /// Gemma 4 (`<|turn>`, `<|channel>thought`).
-    Gemma4,
+    /// Gemma 4 (`<|turn>`, `<|channel>thought`). `empty_thought`: the model's turn opens with
+    /// an empty thought channel when thinking is off, as its template has it
+    /// ([`gemma4_empty_thought`]).
+    Gemma4 { empty_thought: bool },
     /// Qwen2 / Qwen2.5 (ChatML, no `<think>`). `system` is what the template puts in a system turn
     /// when the conversation has none (`None`: no system turn); it is read from the checkpoint's
     /// template once and kept for the life of the process (`Config::from_hf_dir`).
@@ -77,8 +79,8 @@ pub enum Format {
 impl Format {
     /// The format of the model `cfg` describes.
     pub fn of(cfg: &crate::Config) -> Self {
-        if cfg.gemma.is_some() {
-            Format::Gemma4
+        if let Some(g) = &cfg.gemma {
+            Format::Gemma4 { empty_thought: g.empty_thought }
         } else if cfg.qwen2 {
             Format::Qwen2 { system: cfg.qwen2_system }
         } else {
@@ -90,7 +92,7 @@ impl Format {
     pub fn name(self) -> &'static str {
         match self {
             Format::Qwen => "qwen",
-            Format::Gemma4 => "gemma4",
+            Format::Gemma4 { .. } => "gemma4",
             Format::Qwen2 { .. } => "qwen2",
         }
     }
@@ -99,7 +101,7 @@ impl Format {
     pub fn stop_tokens(self) -> &'static [&'static str] {
         match self {
             Format::Qwen | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
-            Format::Gemma4 => &["<turn|>", "<eos>"],
+            Format::Gemma4 { .. } => &["<turn|>", "<eos>"],
         }
     }
 
@@ -109,7 +111,7 @@ impl Format {
             // (no thinking: a `</think>` in the text is the text's)
             Format::Qwen2 { .. } => return (None, text.trim().to_string()),
             Format::Qwen => "</think>",
-            Format::Gemma4 => "<channel|>",
+            Format::Gemma4 { .. } => "<channel|>",
         };
         match text.split_once(end) {
             Some((r, c)) => {
@@ -160,7 +162,7 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
         bail!("No messages provided.");
     }
     match opts.format {
-        Format::Gemma4 => return render_gemma4(messages, opts),
+        Format::Gemma4 { empty_thought } => return render_gemma4(messages, opts, empty_thought),
         Format::Qwen2 { system } => return Ok(render_qwen2(messages, opts, system)),
         Format::Qwen => {}
     }
@@ -288,9 +290,9 @@ fn render_qwen2(messages: &[Message], opts: &ChatOptions, default: Option<&str>)
 
 /// Gemma 4's template (its `chat_template` without tools and media): `<bos>`, a system turn
 /// when there is a system message or thinking (`<|think|>` first), the turns, and the model's
-/// turn to come, with an empty thought channel when not thinking. A model turn after the
-/// last user turn shows its thinking (as `<|channel>thought\n..<channel|>`).
-fn render_gemma4(messages: &[Message], opts: &ChatOptions) -> Result<String> {
+/// turn to come, with an empty thought channel when not thinking and `empty_thought`. A model
+/// turn after the last user turn shows its thinking (as `<|channel>thought\n..<channel|>`).
+fn render_gemma4(messages: &[Message], opts: &ChatOptions, empty_thought: bool) -> Result<String> {
     let mut out = String::from("<bos>");
     let (system, rest) = match messages.split_first() {
         Some((m, rest)) if m.role == Role::System => (Some(m.content.trim()), rest),
@@ -323,18 +325,25 @@ fn render_gemma4(messages: &[Message], opts: &ChatOptions) -> Result<String> {
                     out += r;
                     out += "\n<channel|>";
                 }
-                out += &Format::Gemma4.split_reasoning(&m.content).1;
+                out += &opts.format.split_reasoning(&m.content).1;
                 out += "<turn|>\n";
             }
         }
     }
     if opts.add_generation_prompt {
         out += "<|turn>model\n";
-        if !opts.enable_thinking {
+        if !opts.enable_thinking && empty_thought {
             out += "<|channel>thought\n<channel|>";
         }
     }
     Ok(out)
+}
+
+/// Whether a Gemma 4 chat template opens the model's turn with an empty thought channel when
+/// thinking is off: 26B-A4B's has `'<|channel>thought\n<channel|>'` in its generation prompt,
+/// E4B's (the same template otherwise) does not.
+pub fn gemma4_empty_thought(template: &str) -> bool {
+    template.contains(r"'<|channel>thought\n<channel|>'")
 }
 
 #[cfg(test)]
@@ -343,7 +352,8 @@ mod tests {
 
     #[test]
     fn gemma4_turns() {
-        let opts = ChatOptions { format: Format::Gemma4, enable_thinking: false, ..Default::default() };
+        let format = Format::Gemma4 { empty_thought: true };
+        let opts = ChatOptions { format, enable_thinking: false, ..Default::default() };
         let m =
             [Message::system(" You help. "), Message::user("Hi "), Message::assistant("Hello"), Message::user("Bye")];
         assert_eq!(
@@ -357,9 +367,18 @@ mod tests {
             "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
         );
         assert_eq!(
-            Format::Gemma4.split_reasoning("<|channel>thought\nhmm\n<channel|>Yes."),
+            format.split_reasoning("<|channel>thought\nhmm\n<channel|>Yes."),
             (Some("hmm".to_string()), "Yes.".to_string())
         );
+        // E4B's template: no empty thought channel.
+        let e4b = ChatOptions { format: Format::Gemma4 { empty_thought: false }, ..opts };
+        assert_eq!(render(&m[1..2], &e4b).unwrap(), "<bos><|turn>user\nHi<turn|>\n<|turn>model\n");
+        assert!(gemma4_empty_thought(
+            r"{{- '<|turn>model\n' -}}{%- if not enable_thinking -%}{{- '<|channel>thought\n<channel|>' -}}"
+        ));
+        assert!(!gemma4_empty_thought(
+            r"{{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}{{- '<|turn>model\n' -}}"
+        ));
     }
 
     #[test]

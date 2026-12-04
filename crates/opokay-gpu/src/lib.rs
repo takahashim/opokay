@@ -135,7 +135,9 @@ pub struct Gpu {
 #[derive(Default)]
 struct Pass {
     /// Its row metadata (see [`MetaBuf`]); the buffers are reused by later passes.
-    meta: [Option<Buf>; 6],
+    meta: [Option<Buf>; 7],
+    /// Token id per row.
+    ids: Vec<u32>,
     rows: usize,
     max_pos: usize,
     /// Attention tiles (see `ATTN_TILE`).
@@ -159,6 +161,8 @@ enum MetaBuf {
     /// qwen35: `(first row, rows, state slot, 0)` per run (the rows of one sequence).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     QwRuns = 5,
+    /// The rows of a `Weight::Lookup` table, decoded on the host.
+    Lookup = 6,
 }
 
 /// Workgroup memory of `attn_tile`: the `var<workgroup>` arrays of `ATTN_TILE` in
@@ -454,6 +458,29 @@ impl GpuBackend {
     pub fn embed(&mut self, table: &Weight) -> Tensor {
         self.g().embed(table)
     }
+    /// A table whose rows `lookup` reads from the file (it is not uploaded).
+    pub fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
+        anyhow::ensure!(t.shape.len() == 2, "a lookup table is a matrix, not {:?}", t.shape);
+        // (its rows are read from the file as passes ask for them: have the file's pages read
+        // now, or a first 512-row pass waits 60 to 90 ms for the disk)
+        t.prefetch();
+        Ok(Weight::Lookup { t: t.clone() })
+    }
+    /// The rows of a `load_lookup` table of the pass's token ids.
+    pub fn lookup(&mut self, table: &Weight) -> Tensor {
+        self.g().lookup(table)
+    }
+    /// `x` as rows of `cols` values.
+    pub fn reshape(&mut self, mut x: Tensor, cols: usize) -> Tensor {
+        let n = x.rows * x.cols;
+        assert!(n.is_multiple_of(cols), "{n} values as rows of {cols}");
+        (x.rows, x.cols) = (n / cols, cols);
+        x
+    }
+    /// `a = gelu(a) * p[.., off..off + a.cols]` row by row.
+    pub fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        self.g().gelu_mul_cols(a, p, off)
+    }
     /// `x / sqrt(mean(x²) + eps) * (offset + w)` per row.
     pub fn rmsnorm(&mut self, x: &Tensor, w: &Weight, offset: f32, eps: f32) -> Tensor {
         self.g().rmsnorm(x, w, offset, eps)
@@ -510,7 +537,19 @@ impl GpuBackend {
     /// `swiglu(x · wᵀ)` for a matrix of rows `[gate | up]`, in one kernel where it can.
     pub fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let gemv = self.gemv;
-        self.g().matmul_glu(x, w, gemv)
+        self.g().matmul_glu(x, w, gemv, msl::GluAct::Silu)
+    }
+    /// `gelu(gate) * up` of `x · wᵀ` for a matrix of rows `[gate | up]`, in one kernel where it
+    /// can.
+    pub fn matmul_gelu_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+        let gemv = self.gemv;
+        self.g().matmul_glu(x, w, gemv, msl::GluAct::Gelu)
+    }
+    /// Row `r` of `x` times the weight rows `ids[r c .. (r + 1) c]` of `w`, read back, where
+    /// the device has a kernel for it (see `opokay_model::QwenOps::candidate_logits`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn gathered_logits(&mut self, x: &Tensor, w: &Weight, ids: &[u32]) -> Option<Vec<f32>> {
+        self.g().gathered_logits(x, w, ids)
     }
     /// The given rows of `x`.
     pub fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {

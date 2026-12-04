@@ -167,6 +167,26 @@ impl GpuBackend {
         (g.to_host(&xt), g.to_host(&h))
     }
 
+    /// Test hook: `gelu(gate) * up` of `x · W^T` for `W` (rows `[gate | up]`) given as raw
+    /// GGML blocks, as Gemma 4's MLP takes it.
+    #[doc(hidden)]
+    pub fn debug_matmul_ggml_gelu(
+        &mut self,
+        x: &[f32],
+        t: usize,
+        dtype: GgmlType,
+        bytes: &[u8],
+        n: usize,
+        k: usize,
+    ) -> Vec<f32> {
+        let gemv = self.gemv;
+        let mut g = self.g();
+        let w = Weight::Matrix(g.load_ggml(dtype, bytes, n, k).expect("a type with a GPU layout"));
+        let xt = g.tensor_of(t, x);
+        let y = g.matmul_glu(&xt, &w, gemv, crate::msl::GluAct::Gelu);
+        g.to_host(&y)
+    }
+
     /// Test hook: like `debug_matmul` for a matrix given as raw GGML blocks, kept in its
     /// GPU layout (Q8_0, Q4_0, Q2_K, Q3_K, Q4_K, Q6_K).
     #[doc(hidden)]
@@ -185,7 +205,7 @@ impl GpuBackend {
         let mut g = self.g();
         let w = Weight::Matrix(g.load_ggml(dtype, bytes, n, k).expect("a type with a GPU layout"));
         let xt = g.tensor_of(t, x);
-        let y = if glu { g.matmul_glu(&xt, &w, gemv) } else { g.matmul(&xt, &w, gemv) };
+        let y = if glu { g.matmul_glu(&xt, &w, gemv, crate::msl::GluAct::Silu) } else { g.matmul(&xt, &w, gemv) };
         g.to_host(&y)
     }
 
@@ -329,7 +349,7 @@ impl GpuBackend {
         let mut g = self.g();
         let w = Weight::Matrix(g.load_matrix(w, n, k, quant).unwrap());
         let xt = g.tensor_of(t, x);
-        let y = if glu { g.matmul_glu(&xt, &w, gemv) } else { g.matmul(&xt, &w, gemv) };
+        let y = if glu { g.matmul_glu(&xt, &w, gemv, crate::msl::GluAct::Silu) } else { g.matmul(&xt, &w, gemv) };
         g.to_host(&y)
     }
 

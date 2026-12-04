@@ -1,14 +1,15 @@
-//! `attn`: the prefill attention of qwen35 on Apple GPUs.
+//! `attn`: the prefill attention of qwen35 and Gemma 4 on Apple GPUs.
 
 use super::{PRELUDE, header};
 
 /// Whether [`Attn`] has a kernel for head size `hd` and `g` query heads per KV head.
 pub(crate) fn attn_takes(hd: usize, g: usize) -> bool {
-    hd == 256 && (1..=8).contains(&g)
+    (hd == 256 || hd == 512) && (1..=8).contains(&g)
 }
 
 /// An [`attn`] kernel: a threadgroup takes `gt` query heads (of one KV head: `gt` divides the
-/// model's `g`) and `r` rows (8, 16 or 32) of a tile, two simdgroups per head and 8 rows.
+/// model's `g`) and `r` rows (8, 16 or 32) of a tile, a simdgroup per head, 8 rows and 128
+/// dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Attn {
     pub(crate) hd: usize,
@@ -25,8 +26,13 @@ impl Attn {
         Attn { hd, g, gt, r }
     }
 
+    /// Simdgroups that share a head's 8 rows, 128 dimensions each.
+    fn slices(self) -> usize {
+        self.hd / 128
+    }
+
     fn simdgroups(self) -> usize {
-        2 * self.gt * self.r / 8
+        self.slices() * self.gt * self.r / 8
     }
 
     /// Threadgroups along a tile's 32 rows.
@@ -46,17 +52,18 @@ impl Attn {
 
 /// The prefill attention of `qwen::shaders::attn_coop` (tiles of up to 32 rows of one
 /// sequence, f16 KV) on Metal's 8x8 simdgroup matrices, after MLX's `steel_attention` (MIT,
-/// the MLX authors) for head size 256: the dimensions split over two simdgroups. A
-/// threadgroup takes query heads `gt x .. gt x + gt` (`x = wg.x`, of one KV head) and rows
+/// the MLX authors) for head sizes 256 and 512: the dimensions split over simdgroups, 128
+/// each (`SL` of them: 2 or 4). A threadgroup takes query heads `gt x .. gt x + gt` (`x = wg.x`, of one KV head) and rows
 /// `r p .. r p + r` of tile `wg.y / parts` (`p = wg.y % parts`).
 ///
-/// - A pair of simdgroups takes a head and 8 rows, each simdgroup half of the dimensions: its
-///   Q (16 half matrices, loaded once from the device) and its sums of O (16 f32 matrices) in
-///   registers. Half the registers of a simdgroup that holds all 256 dimensions, and more of
-///   them run at once: 1.4x (M2, 0.8B, 16,384 tokens; HISTORY 8.93). The keys go in blocks of
-///   16 through threadgroup memory, K and V of a block loaded together.
-/// - Per block each simdgroup takes its half of `S = Q Kᵀ` (2 f32 matrices of 8 keys), and the
-///   pair add their halves through threadgroup memory, in the same order on both, so that both
+/// - A set of `SL` simdgroups takes a head and 8 rows, each simdgroup 128 of the dimensions:
+///   its Q (16 half matrices, loaded once from the device) and its sums of O (16 f32 matrices)
+///   in registers. Half the registers of a simdgroup that holds all 256 dimensions, and more
+///   of them run at once: 1.4x (M2, 0.8B, 16,384 tokens; HISTORY 8.93). The keys go in blocks
+///   of 16 (8 for head size 512: threadgroup memory is 32 KB) through threadgroup memory, K
+///   and V of a block loaded together.
+/// - Per block each simdgroup takes its part of `S = Q Kᵀ` (2 f32 matrices of 8 keys), and the
+///   set add their parts through threadgroup memory, in the same order on all, so that all
 ///   hold S. The softmax runs on the lanes' elements (a lane of an 8x8 matrix holds row `fm`,
 ///   columns `fn` and `fn + 1`; the row's other elements are on the lanes `^ 1` and `^ 8`),
 ///   the running maximum moving with every block and O and the sum scaled by row on the
@@ -69,6 +76,8 @@ impl Attn {
 /// tiles x parts).
 fn attn(k: Attn) -> String {
     assert!(attn_takes(k.hd, k.g) && k.g.is_multiple_of(k.gt) && [8, 16, 32].contains(&k.r), "msl::attn: {k:?}");
+    // (a threadgroup of 512 gave wrong sums on an M2)
+    assert!(k.simdgroups() <= 8, "msl::attn: {k:?} takes more than 256 threads");
     let mut s = header(32 * k.simdgroups() as u32);
     s.push_str(PRELUDE);
     s.push_str(
@@ -77,7 +86,9 @@ fn attn(k: Attn) -> String {
             .replace("{G}", &k.g.to_string())
             .replace("{GT}", &k.gt.to_string())
             .replace("{R}", &k.r.to_string())
-            .replace("{NT}", &(32 * k.simdgroups()).to_string()),
+            .replace("{NT}", &(32 * k.simdgroups()).to_string())
+            // (K and V of a block in threadgroup memory, 32 KB at most)
+            .replace("{BK}", if k.hd == 512 { "8" } else { "16" }),
     );
     s
 }
@@ -90,12 +101,14 @@ constant constexpr uint HD = {HD}u;
 constant constexpr uint G = {G}u;      // query heads per KV head
 constant constexpr uint GT = {GT}u;    // query heads of a threadgroup
 constant constexpr uint R = {R}u;      // rows of a threadgroup
-constant constexpr uint RP = R / 8u;   // pairs of simdgroups per head
-constant constexpr uint NS = 2u * GT * RP;  // simdgroups
+constant constexpr uint SL = HD / 128u;  // simdgroups of a head's 8 rows, 128 dimensions each
+constant constexpr uint RP = R / 8u;   // sets of them per head
+constant constexpr uint NS = SL * GT * RP;  // simdgroups
 constant constexpr uint NT = {NT}u;    // threads: 32 NS (a literal: the step of loops)
-constant constexpr uint BK = 16u;      // keys of a block
+constant constexpr uint BK = {BK}u;    // keys of a block
+constant constexpr uint KB = BK / 8u;  // 8-key matrices of a block
 constant constexpr uint LD = HD + 8u;  // a key's row in `ks` and `vs` (padded against bank conflicts)
-constant constexpr uint TH = HD / 16u; // 8-wide chunks of a simdgroup's half of the dimensions
+constant constexpr uint TH = 16u;       // 8-wide chunks of a simdgroup's dimensions
 struct PA { uint nh; uint nkv; uint first; float scale; uint window; uint kvd; uint gate; uint pad; };
 kernel void k0(constant PA& p [[buffer(0)]],
                device float* o [[buffer(1)]],
@@ -112,17 +125,16 @@ kernel void k0(constant PA& p [[buffer(0)]],
                ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half ks[BK * LD];
     threadgroup half vs[BK * LD];
-    threadgroup float sx[NS * 32u * 4u];  // each simdgroup's half of S, by lane
+    threadgroup float sx[NS * 32u * 4u];  // each simdgroup's part of S, by lane
     const uint4 tile = tiles[wg.y / (32u / R)];
     const uint r0 = R * (wg.y % (32u / R));  // the part's first row in the tile
     const uint n = tile.y;
     if (r0 >= n) { return; }
     const uint nr = min(n - r0, R);          // the part's rows
-    const uint pair = sg / 2u;
-    const uint dh = sg % 2u;                 // which half of the dimensions
-    const uint h = GT * wg.x + pair / RP;    // this simdgroup's query head
+    const uint set = sg / SL;
+    const uint h = GT * wg.x + set / RP;     // this simdgroup's query head
     const uint koff = (GT * wg.x / G) * HD;
-    const uint d0 = dh * (HD / 2u);
+    const uint d0 = (sg % SL) * 128u;        // its dimensions
     const uint pt = rmeta[tile.x].z;
     const uint len = rmeta[tile.x + r0 + nr - 1u].x + 1u;
     // (with a window, from the first key the part's first row sees)
@@ -133,7 +145,7 @@ kernel void k0(constant PA& p [[buffer(0)]],
     const ushort qid = lane / 4u;
     const ushort fm = (qid & 4u) + ((lane / 2u) % 4u);
     const ushort fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
-    const uint rr = 8u * (pair % RP) + fm;
+    const uint rr = 8u * (set % RP) + fm;
     const bool live = rr < nr;
     const uint at = (tile.x + r0 + rr) * p.nh + h;
     const uint rpos = live ? rmeta[tile.x + r0 + rr].x : 0u;
@@ -149,7 +161,7 @@ kernel void k0(constant PA& p [[buffer(0)]],
     simdgroup_float8x8 oc[TH];
     FOR_UNROLL (uint d = 0; d < TH; d++) { oc[d] = make_filled_simdgroup_matrix<float, 8>(0.0f); }
     threadgroup float* mine = sx + (32u * sg + lane) * 4u;
-    threadgroup const float* other = sx + (32u * (sg ^ 1u) + lane) * 4u;
+    threadgroup const float* parts = sx + (32u * SL * set + lane) * 4u;
     for (uint c0 = start; c0 < len; c0 += BK) {
         // (a block of 16 keys is 16 consecutive slots of one page of 128)
         const uint slot = pages[pt + c0 / 128u] * 128u + c0 % 128u;
@@ -163,43 +175,41 @@ kernel void k0(constant PA& p [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // This simdgroup's half of S, 8 keys a matrix.
-        simdgroup_float8x8 s[2];
-        FOR_UNROLL (uint j = 0; j < 2; j++) { s[j] = make_filled_simdgroup_matrix<float, 8>(0.0f); }
+        simdgroup_float8x8 s[KB];
+        FOR_UNROLL (uint j = 0; j < KB; j++) { s[j] = make_filled_simdgroup_matrix<float, 8>(0.0f); }
         FOR_UNROLL (uint d = 0; d < TH; d++) {
-            FOR_UNROLL (uint j = 0; j < 2; j++) {
+            FOR_UNROLL (uint j = 0; j < KB; j++) {
                 simdgroup_half8x8 b;
                 simdgroup_load(b, ks + 8u * j * LD + d0 + 8u * d, LD, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s[j], qm[d], b, s[j]);
             }
         }
-        // The pair's halves added: this lane's 4 scores of its row (keys c0 + fn, + 1, + 8,
-        // + 9).
-        float sv[4];
-        FOR_UNROLL (uint j = 0; j < 2; j++) {
+        // The set's parts added: this lane's scores of its row (keys c0 + fn, + 1 and, with 16
+        // keys a block, + 8, + 9).
+        FOR_UNROLL (uint j = 0; j < KB; j++) {
             const float2 e = E2(float, s[j]);
             mine[2u * j] = e[0];
             mine[2u * j + 1u] = e[1];
-            sv[2u * j] = e[0];
-            sv[2u * j + 1u] = e[1];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        bool ok[4];
+        float sv[2 * KB];
+        bool ok[2 * KB];
         float bm = m;
-        FOR_UNROLL (uint e = 0; e < 4; e++) {
+        FOR_UNROLL (uint e = 0; e < 2 * KB; e++) {
             const uint key = c0 + 8u * (e / 2u) + fn + e % 2u;
             ok[e] = live && key >= p.first && key <= rpos && (p.window == 0u || key + p.window > rpos);
-            const float lo = dh == 0u ? sv[e] : other[e];
-            const float hi = dh == 0u ? other[e] : sv[e];
-            sv[e] = (lo + hi) * p.scale;
+            float sum = parts[e];
+            FOR_UNROLL (uint j = 1; j < SL; j++) { sum += parts[128u * j + e]; }
+            sv[e] = sum * p.scale;
             if (ok[e]) { bm = max(bm, sv[e]); }
         }
         bm = max(bm, simd_shuffle_xor(bm, ushort(1)));
         bm = max(bm, simd_shuffle_xor(bm, ushort(8)));
         const float corr = exp(m - bm);
         m = bm;
-        float pv[4];
+        float pv[2 * KB];
         float ps = 0.0f;
-        FOR_UNROLL (uint e = 0; e < 4; e++) {
+        FOR_UNROLL (uint e = 0; e < 2 * KB; e++) {
             pv[e] = ok[e] ? exp(sv[e] - m) : 0.0f;
             ps += pv[e];
         }
@@ -207,10 +217,10 @@ kernel void k0(constant PA& p [[buffer(0)]],
         ps += simd_shuffle_xor(ps, ushort(8));
         l = l * corr + ps;
         FOR_UNROLL (uint d = 0; d < TH; d++) { E2(float, oc[d]) *= corr; }
-        simdgroup_half8x8 pm[2];
-        FOR_UNROLL (uint j = 0; j < 2; j++) { E2(half, pm[j]) = half2(half(pv[2u * j]), half(pv[2u * j + 1u])); }
+        simdgroup_half8x8 pm[KB];
+        FOR_UNROLL (uint j = 0; j < KB; j++) { E2(half, pm[j]) = half2(half(pv[2u * j]), half(pv[2u * j + 1u])); }
         FOR_UNROLL (uint d = 0; d < TH; d++) {
-            FOR_UNROLL (uint j = 0; j < 2; j++) {
+            FOR_UNROLL (uint j = 0; j < KB; j++) {
                 simdgroup_half8x8 v;
                 simdgroup_load(v, vs + 8u * j * LD + d0 + 8u * d, LD);
                 simdgroup_multiply_accumulate(oc[d], pm[j], v, oc[d]);

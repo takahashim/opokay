@@ -48,7 +48,13 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
 - Mac (Apple M2、16 GB) でも動く (HISTORY 8.77): macOS では wgpu の Metal が既定、`OPOKAY_DEVICE=metal` で wgpu を通さない
   Metal。0.8B でカーネルテスト、`qwen_vs_cpu`、chat と serve を確かめた。DeltaNet の更新を Apple では 32 列ずつに分けて
   デコード 7%、プリフィル 10〜17% 速い (HISTORY 8.78)。プリフィルの attention は Metal の 8x8 の simdgroup 行列で MSL の
-  カーネル (0.8B の 16k で行ごとのカーネルの約 2 倍、mlx-lm の 8 ビットの約 94%。512 と 4k は mlx-lm より速い、HISTORY 8.92、8.93)。9B は未確認、載るのは 9B まで。
+  カーネル (0.8B の 16k で行ごとのカーネルの約 2 倍、mlx-lm の 8 ビットの約 94%。512 と 4k は mlx-lm より速い、HISTORY 8.92、8.93)。
+  プリフィルの行列積は half のタイル (llama.cpp と同じ丸め、f32 のタイルより 11% 速い、`--gemm coop` で f32、HISTORY 8.97)。9B は未確認、載るのは 9B まで。
+- Gemma 4 E4B (google の QAT Q4_0、5.15 GB) も CPU と GPU で動く (HISTORY 8.94): 密な FFN、層ごとの入力、KV の共有 (後ろの 18 層は
+  前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィルは llama.cpp より速い (512 で 542〜552 対
+  531〜537 tok/s、4,096 で 532〜538 対 447〜466、HISTORY 8.99)、デコードは 89% (1 トークン 42.1 対 37.3 ms、HISTORY 8.97)。26B-A4B はこの Mac に
+  載らないので、Gemma の経路を変えたら 780M で確かめる。
+- Mac には llama.cpp が Homebrew で入っている (`llama-server`、`llama-bench`。照合は `/completion` に生のプロンプトと温度 0)。
 - 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。
 
@@ -79,7 +85,8 @@ cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一�
 OPOKAY_REQUIRE_GOLDEN=1 cargo test --release -p opokay-model --test tokenizer
 cargo test --release -p opokay-gpu -- --ignored --test-threads 1   # GPU のテスト (カーネル単体と qwen の GPU 対 CPU、0.8B)
 OPOKAY_QWEN35=MODEL cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture
-cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8]   # GPU の速さ
+cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8] [--steps N]   # GPU の速さ (--steps 0 でプリフィルだけ)
+GEMV_ROWS=1,2,4,8,16 cargo test --release -p opokay-gpu --test kernels gemv_single_timing -- --ignored --nocapture   # 行列 1 つの 16 行までのパスの時間 (gemm_coop_timing は 512 行)
 cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
 cargo run --release -p opokay-gpu --example attn_bench -- [KEYS,..] [ROWS,..]   # デコードと検証の attention だけの時間 (27B の形、CUT=v/k で V か K のループを外す、WGS=N で分割)
 cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
@@ -135,12 +142,22 @@ golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):
 - int8 の内積 (`v_dot4_i32_iu8`) は、入力 2 つと累積が別々のレジスタのとき、レジスタの番号の組み合わせで 1 命令 2.0〜4.0 サイクルと
   変わる (HISTORY 8.61)。合成カーネルの「内積だけ」の速さを内積の上限と読まない。
 - `OPOKAY_PROFILE=2` は同期の間の最初の 2048 ディスパッチしか測らない (長いプリフィルは qwen_timing の `--sync-chunks`)。
+- `OPOKAY_PROFILE=2` はディスパッチを 1 つずつ測るので、小さなカーネルの時間が大きく出る。種類ごとの壁時計の重さは
+  `OPOKAY_ABLATE=名前の接頭辞,..` (そのディスパッチを飛ばす。`only:` でそれだけ残す。値は壊れる) で qwen_timing を測る (HISTORY 8.98)。
 - `qwen_timing` のプリフィルには、`precompile` に入っていないカーネルの初回のコンパイルが入る (`OPOKAY_COMPILE_LOG=1` で見える)。
   新しいカーネルの比較が逆に出たらまずこれを疑う (HISTORY 8.43)。
 - Mac の GPU のカーネルテストは長い (初回、wgpu の Metal で時間を測る 2 本を含め 28 分。ほとんどが Metal のシェーダの
   コンパイル)。16 GB の Mac では `qwen_vs_cpu` は 0.8B で (CPU と GPU の 2 つを持つので大きいモデルはスワップする)。
 - この Mac の速さは時間帯で 2 割ほど揺れる (同じバイナリの chat で 60〜87 tok/s)。比べるときはバイナリを 2 つ作って交互に、
   4〜5 回ずつ測る (HISTORY 8.78)。
+- Metal (wgpu 経由は fast math) では、引数の大きい `tanh` が NaN になる (Gemma の GELU で出た、HISTORY 8.94)。`tanh` の引数は
+  ±10 に収める。CPU との食い違いは、層ごとの値を両方で出して最初にずれる所を探すのが早い。
+- Mac で llama-bench の直後に測ると、ファイルから読む表 (E4B の層ごとの入力) や機械の熱で値が落ちる。比べるときは交互に 3〜5 回、
+  カーネルだけなら `tests/kernels.rs` の `gemm_coop_timing` と `gemv_single_timing` (`GEMV_ROWS=1,2,4,8,16`) が揺れにくい (HISTORY 8.97)。
+- half のタイルの行列積では、入力の最後のビットの違いが丸めをまたいで 1e-4 台の差になる (行ごとの attention はキーの区間の
+  分け方がパスの行数で変わる)。「同じはず」の比較が 1e-4 台でずれたら、まず f32 のタイル (`--gemm coop`) で見る (HISTORY 8.97)。
+- デコードの速さは文脈の長さで変わる。llama-bench の `tg64` は文脈が 64 トークンまでの値なので、比べるときは文脈を揃える
+  (揃えずに「8 割」と読んだ失敗がある、HISTORY 8.96)。
 - 数値を文書に書くときは測ってから。見積もりは「見積もり」と書く。
 
 ## これまでの進め方

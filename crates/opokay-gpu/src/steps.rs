@@ -6,6 +6,7 @@
 use crate::commands::grid;
 use crate::device::{DeviceCaps, Tuning};
 use crate::kernels::KernelId;
+use crate::msl::GluAct;
 use crate::plan::{self, GluPlan, MatmulCase, MatmulPlan, Piece};
 use crate::{Format, GEMVM_MAX_T};
 
@@ -73,8 +74,8 @@ pub(crate) fn matmul(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> M
         MatmulPlan::GemvInt { planes, inline } => s.gemv_int(planes, inline, false, tuning),
         MatmulPlan::GemmInt { planes } => s.gemm_int(planes),
         MatmulPlan::GemvF32 => s.gemv_f32(false, tuning),
-        MatmulPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, false, apple)),
-        MatmulPlan::GemmMsl { f16, gemv2 } => s.pieces(&plan::gemm_msl_pieces(t, f16, gemv2, apple)),
+        MatmulPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, false, apple, fmt)),
+        MatmulPlan::GemmMsl { f16, gemv2 } => s.pieces(&plan::gemm_msl_pieces(t, f16, gemv2, apple, fmt, None)),
         MatmulPlan::GemvMulti { first } => {
             let groups = grid(n.div_ceil(8 * tuning.gemvm_rows) as u32);
             for (r0, rows) in [(0, first), (first, t - first)] {
@@ -92,7 +93,7 @@ pub(crate) fn matmul(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> M
         MatmulPlan::GemmCoop { gemv2_rest } => {
             // The rows past the last whole tile go to gemv2.
             let tiled = t - gemv2_rest;
-            s.pieces(&plan::gemv2_pieces(tiled, gemv2_rest, false, apple));
+            s.pieces(&plan::gemv2_pieces(tiled, gemv2_rest, false, apple, fmt));
             if tiled > 0 {
                 // (`gemm_coop8` reads the decode layout: it decodes through `load16`)
                 let layout = if caps.coop_size == 8 { Layout::Decode } else { Layout::Prefill };
@@ -108,16 +109,26 @@ pub(crate) fn matmul(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> M
     s
 }
 
-/// `swiglu(x · w^T)` over `case` for a fused gate/up matrix, or `None` when it is the
-/// product followed by the `swiglu` kernel.
-pub(crate) fn glu(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> Option<MatmulSteps> {
+/// `act(gate) * up` of `x · w^T` over `case` for a fused gate/up matrix, or `None` when it is
+/// the product followed by the `swiglu` or `gelu_glu` kernel (GELU: but on `msl::gemm`).
+pub(crate) fn glu(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning, act: GluAct) -> Option<MatmulSteps> {
     let &MatmulCase { t, n, k, fmt, .. } = case;
     let inter = n / 2;
-    let mut s = MatmulSteps::new(case, t, inter);
-    match case.plan_glu(caps, tuning) {
+    let plan = case.plan_glu(caps, tuning);
+    // (msl::gemm's tiles store rows past the pass: room for them as for the product)
+    let out_rows = if matches!(plan, GluPlan::GemmMsl { .. }) { case.plan(caps, tuning).output_rows(t) } else { t };
+    let mut s = MatmulSteps::new(case, out_rows, inter);
+    // (the kernels but msl::gemm's store SiLU's)
+    if act == GluAct::Gelu && !matches!(plan, GluPlan::GemmMsl { gemv2: false, .. }) {
+        return None;
+    }
+    match plan {
+        GluPlan::GemmMsl { f16, gemv2 } => {
+            s.pieces(&plan::gemm_msl_pieces(t, f16, gemv2, &tuning.apple, fmt, Some(act)));
+        }
         GluPlan::GemvInt { planes, inline } => s.gemv_int(planes, inline, true, tuning),
         GluPlan::GemvF32 => s.gemv_f32(true, tuning),
-        GluPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, true, &tuning.apple)),
+        GluPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, true, &tuning.apple, fmt)),
         GluPlan::Glu1 => {
             // (for Q4 the block variant `GLU_32` measured slower: 174 vs 138 us on 12288x1536)
             let groups = grid(inter.div_ceil(4) as u32);
@@ -231,7 +242,7 @@ impl MatmulSteps {
                     self.push(KernelId::Gemv2 { fmt, k: kernel }, Binds::Rows(Layout::Decode), imm, groups);
                 }
                 Piece::Gemm { r0, rows, kernel } => {
-                    let groups = (rows.div_ceil(kernel.rows()) as u32, (out / 64) as u32);
+                    let groups = (rows.div_ceil(kernel.rows()) as u32, (out / kernel.cols()) as u32);
                     let imm = [out, k, r0 + rows, r0];
                     self.push(KernelId::GemmMsl { fmt, k: kernel }, Binds::Rows(Layout::Decode), imm, groups);
                 }
@@ -285,9 +296,9 @@ mod tests {
     fn the_glu_of_a_single_f32_row_is_one_dispatch_of_half_the_rows() {
         let (c, tu) = (caps(), Tuning::for_device(&caps()));
         let case = MatmulCase { t: 1, n: 4096, k: 1024, fmt: Format::Bf16, gemm: GemmKind::F32, gemv: Gemv::F32 };
-        let s = glu(&case, &c, &tu).unwrap();
+        let s = glu(&case, &c, &tu, GluAct::Silu).unwrap();
         assert_eq!((s.cols, s.dispatches.len()), (2048, 1));
         assert_eq!(s.dispatches[0].kernel, KernelId::Glu1(Format::Bf16));
-        assert!(glu(&MatmulCase { t: 64, ..case }, &c, &tu).is_none());
+        assert!(glu(&MatmulCase { t: 64, ..case }, &c, &tu, GluAct::Silu).is_none());
     }
 }

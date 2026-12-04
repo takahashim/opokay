@@ -146,6 +146,11 @@ pub struct Tuning {
     /// with it against 38 ms (2B), so this covers every pass the decode kernels take in
     /// one dispatch.
     pub split_attn_max_rows: usize,
+    /// The fewest keys of a span of the decode attention of qwen35 and Gemma 4 (`row_span`), a
+    /// multiple of 32: a row's keys go to one workgroup per KV head and span. 256 on the 780M;
+    /// on an M2 that left 4 workgroups a layer at 512 keys, and 64 takes 4.7 ms off a token of
+    /// Gemma 4 E4B there (HISTORY 8.96).
+    pub attn_min_span: usize,
     /// Workgroups the split attention aims for at most when it splits heads: few
     /// workgroups (short contexts, one KV head) leave the GPU idle, more reread the keys
     /// for little gain (780M: 0.8B at 64 keys 26 -> 8.6 us per layer; 2B and 8B at 1024
@@ -176,7 +181,8 @@ pub struct AppleTuning {
     /// `gemv_f32`.
     pub gemv2: bool,
     /// The most rows gemv2 takes in its scalar kernel; more go to simdgroup matrices (M2,
-    /// 2B Q4_K_M, 2 rows: scalar 26.2 ms, matrices 34.7).
+    /// 2B Q4_K_M, 2 rows: scalar 26.2 ms, matrices 34.7). Q4_0's kernels have their own
+    /// (`msl::gemv2`).
     pub gemv2_scalar_max: usize,
     /// Weight tiles of 8 rows a simdgroup of gemv2's matrix kernel takes, for passes of
     /// up to 8 and up to 16 rows (16 rows with 4: 1470 ms, registers spill). Even and at
@@ -191,6 +197,12 @@ pub struct AppleTuning {
     /// The matrix GEMM (`GemmKind::Coop`, `CoopF16`) on `msl::gemm` in place of
     /// `gemm_coop8`.
     pub gemm_msl: bool,
+    /// GLUs on `msl::gemm` store `act(gate) * up` themselves, in place of the product and
+    /// `swiglu` / `gelu_glu` (HISTORY 8.99).
+    pub gemm_glu: bool,
+    /// A two-stage head's exact logits of its candidates on gemv2's gather kernel, in place
+    /// of the host's dot products (HISTORY 8.100).
+    pub gather_head: bool,
     /// The prefill attention of qwen35 (head size 256, f16 KV) on `msl::attn` in place of
     /// the per-row kernel.
     pub attn_msl: bool,
@@ -211,6 +223,8 @@ impl Default for AppleTuning {
             gemv2_max_rows: 16,
             gemv2_tail_rows: 40,
             gemm_msl: false,
+            gemm_glu: false,
+            gather_head: false,
             attn_msl: false,
             attn_msl_rows: 16,
             attn_msl_heads: 1,
@@ -234,6 +248,7 @@ impl Tuning {
             apple: AppleTuning::default(),
             gemvi_rows: 4,
             split_attn_max_rows: 16,
+            attn_min_span: 256,
             attn_split_wgs: 64,
             short_context: 64,
             tile_wgs: 384,
@@ -275,16 +290,30 @@ impl Tuning {
             // 40.9 / 59.4 / 140, gemv2 21.1 / 26.4 / 34.0 / 34.9 / 55.8; gemv2 is checked
             // at start, `Gpu::gemv2_rows_agree`. 32 / 64 / 256 rows: `gemm_coop8` 161 / 166
             // / 648, MSL f32 tiles about 78 / 136 / 536; llama.cpp, f16 tiles, 71 / 140 / 515)
-            t.apple = AppleTuning { msl_small: true, gemv2: true, gemm_msl: true, attn_msl: true, ..t.apple };
+            t.apple = AppleTuning {
+                msl_small: true,
+                gemv2: true,
+                gemm_msl: true,
+                gemm_glu: true,
+                gather_head: true,
+                attn_msl: true,
+                ..t.apple
+            };
             // (the tiled attention without staged queries: M2, 2B, ms per pass of 256 /
             // 512 / 1024 rows with 64 / 128 / 192 / 384 workgroups 677 / 686 / 678 / 716,
             // 1403 / 1399 / 1396 / 1427, 2931 / 2933 / 2933 / 2996; per-row 732 / 1628 / 3886)
             t.tile_wgs = 128;
+            t.attn_min_span = 64;
             if caps.coop_size == 8 {
                 // The 8x8 matrix GEMM in f32: 2.1x the f32 GEMM (256 rows 1744 -> 809 ms),
                 // and a whole 64-row tile (32 rows: 197 ms) costs less than two 16-row
                 // f32 GEMVs (17 rows: 246 ms), so passes of more than 16 rows take it.
-                t.gemm = GemmKind::Coop;
+                // With `msl::gemm` the tiles are f16 (the weights and the activations
+                // rounded to half, the sums f32), as llama.cpp's: the time is the matrix
+                // multiplies', and half operands take 11% less (M2, 512 rows, Q4_0
+                // 20480x2560: 21.9 -> 19.5 ms, 1.23 -> 1.37 T MAC/s; without the multiplies
+                // 5.3 ms. HISTORY 8.97). `--gemm coop` keeps f32 tiles.
+                t.gemm = GemmKind::CoopF16;
                 t.multi_split_max_rows = GEMVM_MAX_T;
             }
         }

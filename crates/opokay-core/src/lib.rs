@@ -71,6 +71,18 @@ pub struct PassMeta {
 }
 
 impl PassMeta {
+    /// The pass of the rows `rows` alone (in that order), with the same page tables.
+    pub fn select(&self, rows: &[usize]) -> PassMeta {
+        let pick = |v: &[u32]| rows.iter().map(|&r| v[r]).collect();
+        PassMeta {
+            ids: pick(&self.ids),
+            pos: pick(&self.pos),
+            kv_slot: pick(&self.kv_slot),
+            pt_off: pick(&self.pt_off),
+            pages: self.pages.clone(),
+        }
+    }
+
     /// The page table of row `row`'s sequence (followed by those of later sequences).
     pub fn page_table(&self, row: usize) -> &[u32] {
         &self.pages[self.pt_off[row] as usize..]

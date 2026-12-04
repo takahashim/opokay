@@ -89,7 +89,7 @@ fn gpu_matches_cpu() {
     for (i, (a, b)) in fg.hidden.iter().zip(&fc.hidden).enumerate() {
         let e = rel(a, b);
         worst = worst.max(e);
-        if i % 4 == 0 || i + 1 == fg.hidden.len() || e > tol {
+        if i % 4 == 0 || i + 1 == fg.hidden.len() || e > tol || e.is_nan() {
             line += &format!(" {i}:{e:.1e}");
         }
     }
@@ -167,6 +167,10 @@ fn two_sequences_in_one_pass_match_alone() {
 }
 
 /// A prompt longer than `Model::chunk` is fed in pieces, with the result of one pass.
+/// (With the tuned kernels the matrix products round the activations, to half on Apple GPUs,
+/// and the per-row attention sums a row's keys in spans that depend on the pass's rows: a
+/// last bit there moves a rounded value. Gemma 4 E4B on an M2 with an f32 KV: 4.1e-4, and
+/// the same bits with the f16 KV of the default, whose prefill attention does not split.)
 #[test]
 #[ignore]
 fn chunked_prefill_matches_one_pass() {
@@ -185,7 +189,44 @@ fn chunked_prefill_matches_one_pass() {
     let (one, pieces) = (run(&mut g, 512), run(&mut g, 100));
     let e = rel(&pieces, &one);
     eprintln!("chunks of 100 vs one pass: logits rel err {e:.2e}");
-    assert!(e < 1e-4, "{e:.2e}");
+    // (the default path: E4B's chunks of 64 differ by 2.9e-3 with the GELU apart, 1.9e-3 with it
+    // in the GEMM, HISTORY 8.99)
+    let tol = if tuned() { 5e-3 } else { 1e-4 };
+    assert!(e < tol, "{e:.2e}");
+}
+
+/// A pass asked for its last row's logits only gives what a pass asked for all rows' gives in
+/// that row, and writes the same K and V (the next tokens' logits): Gemma 4 E2B and E4B then take
+/// the last layer with K and V of its own on that row alone (HISTORY 8.99). On the CPU the
+/// same bits; on the GPU within rounding (the row goes to the kernels of a 1-row pass).
+#[test]
+#[ignore]
+fn pruned_pass_matches_all_rows() {
+    let Some((mut g, mut c, lossy)) = models() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    fn run<B: QwenOps>(m: &mut Model<B>, ids: &[u32], all: bool) -> Vec<Vec<f32>> {
+        let mut st = m.new_state().unwrap();
+        let f = m.forward(&mut st, ids, all, false).unwrap();
+        let mut out = vec![f.logits[f.logits.len() - f.logits.len() / f.rows..].to_vec()];
+        for _ in 0..2 {
+            let tok = argmax(out.last().unwrap());
+            out.push(m.forward(&mut st, &[tok], false, false).unwrap().logits);
+        }
+        m.free_state(st);
+        out
+    }
+    let ids = prompt(40);
+    let (a, b) = (run(&mut c, &ids, true), run(&mut c, &ids, false));
+    assert!(a == b, "CPU: logits differ ({:.2e})", rel(&a.concat(), &b.concat()));
+    let (a, b) = (run(&mut g, &ids, true), run(&mut g, &ids, false));
+    let tol = if lossy { 1e-3 } else { 1e-4 };
+    for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+        let e = rel(b, a);
+        eprintln!("step {i}: last row alone vs all rows: logits rel err {e:.2e}");
+        assert!(e < tol, "step {i}: {e:.2e}");
+    }
 }
 
 /// Decoding after a long prompt (the attention's keys split over several workgroups, the

@@ -53,6 +53,9 @@ pub(crate) enum KernelId {
         fmt: Format,
         k: msl::Gemv2,
     },
+    /// `msl::gemv2`'s scalar kernel for one row over the weight rows a list names (a two-stage
+    /// head's candidates).
+    Gemv2Gather(Format),
     /// An `msl::gemm` kernel.
     GemmMsl {
         fmt: Format,
@@ -147,6 +150,8 @@ pub(crate) enum KernelId {
     Argmax2,
     Swiglu,
     GeluGlu,
+    /// `a = gelu(a) * p[.., off..]` (Gemma 4's per-layer inputs).
+    GeluMulCols,
     Scale,
     Add,
     /// qwen35 (`qwen::shaders`): the DeltaNet's convolution, its state, the q/k
@@ -218,7 +223,15 @@ impl KernelId {
                 None => format!("gemv2_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
                 Some(nt) => format!("gemv2m{nt}_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
             },
-            GemmMsl { fmt, k } => format!("gemm{}{}_{}", if k.f16 { "h" } else { "f" }, k.rb, fmt.suffix()),
+            Gemv2Gather(f) => format!("gemv2g_{}", f.suffix()),
+            GemmMsl { fmt, k } => {
+                let glu = match k.glu {
+                    None => "",
+                    Some(msl::GluAct::Silu) => "_silu",
+                    Some(msl::GluAct::Gelu) => "_gelu",
+                };
+                format!("gemm{}{}{glu}_{}", if k.f16 { "h" } else { "f" }, k.rb, fmt.suffix())
+            }
             Xquant { planes } => format!("xquant{planes}"),
             XquantRows { planes } => format!("xquantr{planes}"),
             GemmInt { fmt, planes, tn } => format!("gemmint{planes}_{tn}_{}", fmt.suffix()),
@@ -259,6 +272,7 @@ impl KernelId {
             Argmax2 => "argmax2".into(),
             Swiglu => "swiglu".into(),
             GeluGlu => "gelu_glu".into(),
+            GeluMulCols => "gelu_mul_cols".into(),
             Scale => "scale".into(),
             Add => "add".into(),
             QwConv => "qw_conv".into(),
@@ -297,6 +311,13 @@ impl KernelId {
         match self {
             Gemv1(f) | Gemv8(f) | Glu1(f) | GemmCoop(f) | GemmF32(f) => weight_bindings(f),
             Gemvm { fmt, .. } | GemvF32 { fmt, .. } | Gemv2 { fmt, .. } | GemmMsl { fmt, .. } => weight_bindings(fmt),
+            Gemv2Gather(f) => {
+                if f == Format::Bf16 {
+                    &[false, true, true, true]
+                } else {
+                    &[false, true, true, true, true]
+                }
+            }
             Xquant { .. } | XquantRows { .. } => &[false, true, false],
             GemmInt { .. } | GemvInt { inline: false, .. } => PLANES,
             // (the f32 row in place of the planes, and no scales of its own)
@@ -321,7 +342,7 @@ impl KernelId {
             AttnSplit { .. } => &[false, false, true, true, true, true, true],
             AttnTile => &[false, false, false, true, true, true, true, true, true],
             EmbedQ4k => &[false, true, true, true],
-            Argmax1 | Argmax2 | Swiglu | GeluGlu | Add => &[false, true],
+            Argmax1 | Argmax2 | Swiglu | GeluGlu | GeluMulCols | Add => &[false, true],
             Scale => &[false],
             QwConv => &[false, true, true, true, true, false],
             QwConvState => &[false, true, true],
@@ -375,6 +396,7 @@ impl KernelId {
                 format!("{MM_PARAMS}{}{}", w16(fmt), gemv_f32::source(t, rw, glu, stage))
             }
             Gemv2 { fmt, k } => k.source(fmt).expect("the plan takes gemv2 only for its formats"),
+            Gemv2Gather(f) => crate::msl::gemv2_gather_source(f).expect("gathers only where gemv2 reads"),
             GemmMsl { fmt, k } => k.source(fmt).expect("the plan takes msl::gemm only for its formats"),
             Xquant { planes } => gemm_int::xquant_source(planes),
             XquantRows { planes } => gemv_int::xquant_source(planes),
@@ -428,6 +450,7 @@ impl KernelId {
             Argmax2 => ARGMAX2.into(),
             Swiglu => SWIGLU.into(),
             GeluGlu => GELU_GLU.into(),
+            GeluMulCols => GELU_MUL_COLS.into(),
             Scale => SCALE.into(),
             Add => ADD.into(),
             QwConv => crate::qwen::shaders::CONV.into(),
@@ -437,16 +460,20 @@ impl KernelId {
             QwRecurrence { cols } => crate::qwen::shaders::recurrence(cols),
             QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
             QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
-            QwAttention { g, hd, f16, r, sg } => {
-                crate::qwen::shaders::attention_with(g, hd, f16, r, sg, crate::qwen::shaders::scalar_pw(caps))
-            }
+            QwAttention { g, hd, f16, r, sg } => crate::qwen::shaders::with_min_span(
+                crate::qwen::shaders::attention_with(g, hd, f16, r, sg, crate::qwen::shaders::scalar_pw(caps)),
+                tuning.attn_min_span,
+            ),
             QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
             QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
             QwVTail => crate::qwen::shaders::V_TAIL.into(),
             QwAttnMsl(k) => k.source(),
             GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
-            GmAttention { g, hd, f16 } => crate::qwen::shaders::attention_plain(g, hd, f16),
+            GmAttention { g, hd, f16 } => crate::qwen::shaders::with_min_span(
+                crate::qwen::shaders::attention_plain(g, hd, f16),
+                tuning.attn_min_span,
+            ),
             GmAttnCombine => crate::qwen::shaders::ATTN_COMBINE_PLAIN.into(),
         };
         fill_pads(&src)
@@ -609,9 +636,11 @@ pub(crate) fn ahead_kernels(
         for t in 1..=AHEAD_ROWS {
             let case = MatmulCase { t, n, k, fmt, gemm, gemv };
             let mut ids: Vec<KernelId> = steps::matmul(&case, caps, tuning).kernels().collect();
-            match steps::glu(&case, caps, tuning) {
-                Some(s) => ids.extend(s.kernels()),
-                None => ids.push(KernelId::Swiglu),
+            for (act, apart) in [(msl::GluAct::Silu, KernelId::Swiglu), (msl::GluAct::Gelu, KernelId::GeluGlu)] {
+                match steps::glu(&case, caps, tuning, act) {
+                    Some(s) => ids.extend(s.kernels()),
+                    None => ids.push(apart),
+                }
             }
             out.extend(ids.into_iter().filter(|id| seen.insert(*id)));
         }
@@ -999,6 +1028,7 @@ mod tests {
             crate::qwen::shaders::attn_coop(256),
             crate::qwen::shaders::attn_coop(512),
             crate::qwen::shaders::V_TAIL.to_string(),
+            crate::shaders::GELU_MUL_COLS.to_string(),
             crate::qwen::shaders::gemma_prep(false),
             crate::qwen::shaders::gemma_prep(true),
             crate::qwen::shaders::attention_plain(2, 256, true),

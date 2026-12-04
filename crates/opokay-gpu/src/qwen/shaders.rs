@@ -1734,6 +1734,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// A decode attention kernel (`attention`, `attention_plain`) whose rows split their keys into
+/// spans of at least `span` (`Tuning::attn_min_span`) in place of the 256 its source is written
+/// with (`row_span`).
+pub fn with_min_span(src: String, span: usize) -> String {
+    const WRITTEN: &str = "(keys + 255u) / 256u";
+    assert!(src.contains(WRITTEN) && span.is_multiple_of(32), "a decode attention's row_span, a span of whole blocks");
+    src.replace(WRITTEN, &format!("(keys + {}u) / {span}u", span - 1))
+}
+
 /// [`ATTENTION_PLAIN`] for `g` query heads per KV head and head size `hd` (256 or 512), the
 /// KV arena in f32 or f16 pairs.
 pub fn attention_plain(g: usize, hd: usize, f16: bool) -> String {

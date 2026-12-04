@@ -286,6 +286,82 @@ fn ggml_matmul_kernels_match_host() {
     }
 }
 
+/// `gelu(gate) * up` of a fused gate/up matrix (Gemma 4's MLP: on Apple GPUs stored by the
+/// GEMM itself for passes of more than 16 rows) against the host.
+#[test]
+#[ignore]
+fn gelu_glu_matches_host() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let (n, k) = (256, 1536);
+    for dtype in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K] {
+        let bytes = ggml_blocks(dtype, n, k, 5);
+        let wd = opokay_core::ggml::dequantize(dtype, &bytes, n * k);
+        for t in [1, 5, 20, 70, 150] {
+            let x = values(t * k, 41 + t as u64);
+            let y = reference(&x, t, &wd, n, k, false);
+            let h = n / 2;
+            let want: Vec<f32> = (0..t * h)
+                .map(|idx| {
+                    let (i, j) = (idx / h, idx % h);
+                    let g = y[i * n + j];
+                    let z = (0.797_884_6 * (g + 0.044715 * g * g * g)).clamp(-10.0, 10.0);
+                    0.5 * g * (1.0 + z.tanh()) * y[i * n + h + j]
+                })
+                .collect();
+            let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+            let kinds: Vec<(GemmKind, f32)> = if t <= 16 { vec![(GemmKind::F32, 0.0)] } else { gemm_kinds(&gpu) };
+            for (kind, tol) in kinds {
+                gpu.set_gemm(kind);
+                gpu.set_gemv(Gemv { planes: None, single_f32: false });
+                let got = gpu.debug_matmul_ggml_gelu(&x, t, dtype, &bytes, n, k);
+                let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                let tol = tol.max(1e-3);
+                assert!(err <= tol * scale.max(1.0), "{dtype:?} {kind:?} t={t}: err {err} (scale {scale})");
+            }
+        }
+    }
+}
+
+/// On `msl::gemm`, a GLU's row (more than 16 rows a pass) is the same bits whatever the
+/// pass's other rows, and its gate and up are those of the plain product.
+#[test]
+#[ignore]
+fn gemm_glu_rows_do_not_depend_on_the_pass() {
+    let mut gpu = GpuBackend::new().unwrap();
+    if !gpu.caps().msl {
+        eprintln!("not an Apple GPU; skipping");
+        return;
+    }
+    let (n, k) = (512, 2560);
+    for dtype in [GgmlType::Q4_0, GgmlType::Q8_0] {
+        let bytes = ggml_blocks(dtype, n, k, 7);
+        let x = values(300 * k, 77);
+        for kind in [GemmKind::Coop, GemmKind::CoopF16] {
+            gpu.set_gemm(kind);
+            gpu.set_gemv(Gemv { planes: None, single_f32: false });
+            let all = gpu.debug_matmul_ggml_gelu(&x, 300, dtype, &bytes, n, k);
+            let part = gpu.debug_matmul_ggml_gelu(&x[100 * k..200 * k], 100, dtype, &bytes, n, k);
+            let h = n / 2;
+            let same = part.iter().zip(&all[100 * h..200 * h]).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            assert_eq!(same, 100 * h, "{dtype:?} {kind:?}: {same} of {} the same bits", 100 * h);
+            // (the product's gate and up of those rows, then GELU on the host)
+            let gu = gpu.debug_matmul_ggml(&x[100 * k..200 * k], 100, dtype, &bytes, n, k, false);
+            let want: Vec<f32> = (0..100 * h)
+                .map(|idx| {
+                    let (i, j) = (idx / h, idx % h);
+                    let g = gu[i * n + j];
+                    let z = (0.797_884_6 * (g + 0.044715 * g * g * g)).clamp(-10.0, 10.0);
+                    0.5 * g * (1.0 + z.tanh()) * gu[i * n + h + j]
+                })
+                .collect();
+            let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+            let err = part.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+            // (Metal's tanh against the host's)
+            assert!(err < 1e-6, "{dtype:?} {kind:?}: err {err:e} of the largest from the product's gate and up");
+        }
+    }
+}
+
 /// With the integer kernels, a row's result is the same bits whether it runs alone or
 /// among the rows of a larger pass (so concurrency and speculation cannot change it).
 #[test]
@@ -609,5 +685,67 @@ fn gemm_int_timing() {
         let x = values(t * k, 31);
         let s = gpu.debug_matmul_ggml_timing(&x, t, dtype, &bytes, n, k, 40);
         eprintln!("{dtype:?} {n}x{k}, {t} rows: {:.2} ms, {:.2} TOPS", s * 1e3, 2.0 * (n * k * t) as f64 / s / 1e12);
+    }
+}
+
+/// The matrix GEMM's speed on Gemma 4 E4B's and Qwen3.5-9B's matrices (512 rows), f32 and
+/// f16 tiles in turns: T MAC/s per shape. `GEMM_ROUNDS` turns (2).
+#[test]
+#[ignore]
+fn gemm_coop_timing() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let t = 512;
+    let rounds: usize = std::env::var("GEMM_ROUNDS").ok().map_or(2, |v| v.parse().unwrap());
+    for (dtype, n, k) in [
+        (GgmlType::Q4_0, 20480, 2560),
+        (GgmlType::Q4_0, 2560, 10240),
+        (GgmlType::Q4_0, 2048, 2560),
+        (GgmlType::Q4K, 24576, 4096),
+        (GgmlType::Q8_0, 2048, 2560),
+    ] {
+        let bytes = ggml_blocks(dtype, n, k, 9);
+        let x = values(t * k, 31);
+        for _ in 0..rounds {
+            for kind in [GemmKind::Coop, GemmKind::CoopF16] {
+                gpu.set_gemm(kind);
+                let s = gpu.debug_matmul_ggml_timing(&x, t, dtype, &bytes, n, k, 20);
+                eprintln!(
+                    "{dtype:?} {n}x{k}, {t} rows, {kind:?}: {:.2} ms, {:.2} T MAC/s",
+                    s * 1e3,
+                    (n * k * t) as f64 / s / 1e12
+                );
+            }
+        }
+    }
+}
+
+/// A decode step's matrices of Gemma 4 E4B and Qwen3.5-9B (1 row, and `GEMV_ROWS` more
+/// row counts): µs a pass and the bytes of weights read a second.
+#[test]
+#[ignore]
+fn gemv_single_timing() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let rows: Vec<usize> =
+        std::env::var("GEMV_ROWS").map_or(vec![1], |v| v.split(',').map(|r| r.parse().unwrap()).collect());
+    for (dtype, n, k) in [
+        (GgmlType::Q4_0, 20480, 2560),
+        (GgmlType::Q4_0, 2560, 10240),
+        (GgmlType::Q4_0, 2048, 2560),
+        (GgmlType::Q4_0, 512, 2560),
+        (GgmlType::Q4K, 24576, 4096),
+        (GgmlType::Q6K, 65536, 2560),
+        (GgmlType::Q8_0, 20480, 2560),
+    ] {
+        let bytes = ggml_blocks(dtype, n, k, 9);
+        for &t in &rows {
+            let x = values(t * k, 31);
+            let s = gpu.debug_matmul_ggml_timing(&x, t, dtype, &bytes, n, k, 300);
+            eprintln!(
+                "{dtype:?} {n}x{k}, {t} rows: {:.0} us, {:.1} GB/s, {:.0} G MAC/s",
+                s * 1e6,
+                bytes.len() as f64 / s / 1e9,
+                (n * k * t) as f64 / s / 1e9
+            );
+        }
     }
 }

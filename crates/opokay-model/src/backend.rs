@@ -122,6 +122,12 @@ pub trait QwenOps {
     }
     /// The embedding table `[vocab, hidden]`, whose rows [`QwenOps::embed`] looks up.
     fn load_embedding(&mut self, t: &TensorRef) -> Result<Self::Weight>;
+    /// A table `[n, k]` whose rows [`QwenOps::lookup`] reads, kept as it is in the file (Gemma
+    /// 4's per-layer inputs: 4 times the embedding table, which a backend that expands its
+    /// embeddings could not hold).
+    fn load_lookup(&mut self, t: &TensorRef) -> Result<Self::Weight> {
+        self.load_embedding(t)
+    }
     /// Bytes a loaded weight takes on the backend (in the format it keeps it in).
     fn stored_bytes(&self, w: &Self::Weight) -> usize;
     /// A vector (norm weights and the like), already as the layers use it.
@@ -152,6 +158,16 @@ pub trait QwenOps {
     fn begin_pass(&mut self, pass: &Pass);
     /// The embedding rows of the pass's tokens.
     fn embed(&mut self, table: &Self::Weight) -> Self::Tensor;
+    /// The rows of a [`QwenOps::load_lookup`] table of the pass's tokens.
+    fn lookup(&mut self, table: &Self::Weight) -> Self::Tensor {
+        self.embed(table)
+    }
+    /// `x` as rows of `cols` values, its values in the same order (`cols` divides their
+    /// count).
+    fn reshape(&mut self, x: Self::Tensor, cols: usize) -> Self::Tensor;
+    /// `a = gelu(a) * p[.., off..off + a.cols]` row by row (`p` has `a`'s rows: Gemma 4's
+    /// per-layer inputs, every layer's side by side).
+    fn gelu_mul_cols(&mut self, a: &mut Self::Tensor, p: &Self::Tensor, off: usize);
     /// `x / sqrt(mean(x²) + eps) * (1 + w)` per row.
     fn rmsnorm(&mut self, x: &Self::Tensor, w: &Self::Weight, eps: f32) -> Self::Tensor;
     /// `x += d`, then returns `rmsnorm(x, w)`.
@@ -283,6 +299,39 @@ pub trait QwenOps {
         q_norm: &Self::Weight,
         k_norm: &Self::Weight,
     ) -> Self::Tensor;
+
+    /// The K and V writes of [`QwenOps::attention`] alone: the rows' K and V of layer `layer`
+    /// go to the arena (as `attention` writes them, to the bit) and nothing attends. A Gemma 4
+    /// layer whose outputs only some rows need (the last with K and V of its own, HISTORY 8.99)
+    /// writes all rows' with this and attends on those rows with [`QwenOps::attention_shared`].
+    fn store_kv(
+        &mut self,
+        store: &mut Self::Store,
+        layer: usize,
+        spec: &AttnSpec,
+        k: &Self::Tensor,
+        v: Option<&Self::Tensor>,
+        k_norm: &Self::Weight,
+    );
+
+    /// [`QwenOps::attention`] for a layer without K and V of its own (Gemma 4 E2B, E4B): `q`
+    /// attends to the K and V that `layer` wrote in this pass and before, and nothing is
+    /// written.
+    fn attention_shared(
+        &mut self,
+        store: &mut Self::Store,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Self::Tensor,
+        q_norm: &Self::Weight,
+    ) -> Self::Tensor;
+
+    /// Row `r` of `x` times the rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() / rows`),
+    /// read back: the exact logits of a two-stage head's candidates. `None` (the default) when
+    /// the backend leaves them to the host's dot products over the file's rows.
+    fn candidate_logits(&mut self, _x: &Self::Tensor, _w: &Self::Weight, _ids: &[u32]) -> Option<Vec<f32>> {
+        None
+    }
 
     /// Runs what is recorded and reads `x` back.
     fn to_host(&mut self, x: &Self::Tensor) -> Vec<f32>;

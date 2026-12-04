@@ -136,6 +136,7 @@ impl QwenGpu {
     fn layer_kernels(&self, cfg: &Config) -> Vec<KernelId> {
         let f16 = self.kv_f16;
         let caps = self.gpu.g().caps.clone();
+        let apple = self.gpu.g().tuning.apple;
         let coop =
             |hd: usize| caps.subgroups && f16 && self.coop_attention && attn_coop(&caps) && (hd == 256 || hd == 512);
         let mut ids = Vec::new();
@@ -147,6 +148,9 @@ impl QwenGpu {
         if cfg.gemma.is_some() {
             add(KernelId::Scale);
             add(KernelId::GeluGlu);
+            if cfg.gemma.as_ref().is_some_and(|g| g.per_layer_dim > 0) {
+                add(KernelId::GeluMulCols);
+            }
             for i in 0..cfg.num_layers() {
                 let (nkv, hd, _) = cfg.attention_of(i);
                 add(KernelId::GmPrep { f16 });
@@ -155,6 +159,11 @@ impl QwenGpu {
                 if coop(hd) {
                     add(KernelId::QwVTail);
                     add(KernelId::QwAttnCoop { hd });
+                }
+                let g = cfg.num_heads / nkv;
+                if f16 && self.coop_attention && caps.msl && apple.attn_msl && crate::msl::attn_takes(hd, g) {
+                    add(KernelId::QwVTail);
+                    add(KernelId::QwAttnMsl(crate::msl::Attn::new(hd, g, apple.attn_msl_heads, apple.attn_msl_rows)));
                 }
             }
         } else {
@@ -185,6 +194,138 @@ impl QwenGpu {
             }
         }
         ids
+    }
+}
+
+impl QwenGpu {
+    /// [`QwenOps::attention`], or without `kv` (the layer's K projection, V projection and K
+    /// norm) [`QwenOps::attention_shared`]: the queries attend to what is in `layer`'s arena.
+    fn attend(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Tensor,
+        q_norm: &Weight,
+        kv: Option<(&Tensor, Option<&Tensor>, &Weight)>,
+    ) -> Tensor {
+        let c = &store.cfg;
+        let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
+        let (t, kvd) = (q.rows, c.kv_dim());
+        let (rope, half) = match (&store.rope_global, global_rope) {
+            (Some(tab), true) => (tab, c.gemma.as_ref().map_or(0, |g| g.global_head_dim / 2)),
+            _ => (&store.rope, c.rotary_dim / 2),
+        };
+        let mut g = self.gpu.g();
+        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
+        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
+        let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
+        let qo = g.tensor(t, nh * hd);
+        // (without K and V of its own, the query heads' workgroups alone: `q` and its norm stand
+        // in at the bindings of the K and V the kernel then does not read)
+        let (k, v, k_norm) = kv.map_or((q, None, q_norm), |(k, v, k_norm)| (k, v, k_norm));
+        g.dispatch(
+            KernelId::GmPrep { f16: store.kv.f16 },
+            &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.unwrap_or(k).buf(), vector(q_norm), vector(k_norm), rope, &rows],
+            &[
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                c.rms_norm_eps.to_bits(),
+                half as u32,
+                store.max_pos as u32,
+                kvd as u32,
+                v.is_some() as u32,
+            ],
+            ((nh + if kv.is_some() { nkv } else { 0 }) as u32, t as u32),
+        );
+        let o = g.tensor(t, nh * hd);
+        // Prefill passes on cooperative matrices (Qwen's kernel without its gate, within the
+        // window, for heads of 256 and 512); the rest split the keys.
+        if t > TILE_MIN_ROWS
+            && (hd == 256 || hd == 512)
+            && g.caps.subgroups
+            && store.kv.f16
+            && self.coop_attention
+            && attn_coop(&g.caps)
+        {
+            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
+            let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
+            let runs = g.meta_buf(MetaBuf::QwRuns);
+            // (K's tail too: a block's slots past the sequence hold what an earlier sequence left,
+            // which moved the scores' rounding, so that a reply depended on what ran before it)
+            for c in [&vc, &kc] {
+                g.dispatch(
+                    KernelId::QwVTail,
+                    &[c, &rows, &runs, &pages],
+                    &[(kvd / 2) as u32, 0],
+                    (self.runs as u32, 1),
+                );
+            }
+            g.dispatch(
+                KernelId::QwAttnCoop { hd },
+                &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles, qh.buf()],
+                &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
+                (nh as u32, n_tiles),
+            );
+            return o;
+        }
+        // Apple GPUs: the same on Metal's 8x8 simdgroup matrices, in MSL (it gives the keys
+        // that do not count probability 0 by a select, so only V's tail is zeroed).
+        if t > TILE_MIN_ROWS
+            && store.kv.f16
+            && self.coop_attention
+            && g.caps.msl
+            && g.tuning.apple.attn_msl
+            && !attn_matrices_off()
+            && crate::msl::attn_takes(hd, nh / nkv)
+        {
+            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
+            let runs = g.meta_buf(MetaBuf::QwRuns);
+            g.dispatch(KernelId::QwVTail, &[&vc, &rows, &runs, &pages], &[(kvd / 2) as u32, 0], (self.runs as u32, 1));
+            let a = g.tuning.apple;
+            let k = crate::msl::Attn::new(hd, nh / nkv, a.attn_msl_heads, a.attn_msl_rows);
+            g.dispatch(
+                KernelId::QwAttnMsl(k),
+                &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles],
+                &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
+                (k.head_groups(nh) as u32, n_tiles * k.parts() as u32),
+            );
+            return o;
+        }
+        // Split the keys when the rows alone give few workgroups (decode).
+        const TARGET_WGS: usize = 256;
+        let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
+        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, g.tuning.attn_min_span);
+        let (po, pml) = if nsplit > 1 {
+            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
+        } else {
+            (g.tensor(1, 1), g.tensor(1, 1))
+        };
+        g.dispatch(
+            KernelId::GmAttention { g: nh / nkv, hd, f16: store.kv.f16 },
+            &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages, po.buf(), pml.buf()],
+            &[
+                nh as u32,
+                nkv as u32,
+                nsplit as u32,
+                scale.to_bits(),
+                span as u32,
+                0,
+                window.unwrap_or(0) as u32,
+                kvd as u32,
+            ],
+            ((nkv * nsplit) as u32, t as u32),
+        );
+        if nsplit > 1 {
+            g.dispatch(
+                KernelId::GmAttnCombine,
+                &[o.buf(), po.buf(), pml.buf()],
+                &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
+                (nh as u32, t as u32),
+            );
+        }
+        o
     }
 }
 
@@ -224,10 +365,16 @@ impl QwenOps for QwenGpu {
         self.gpu.load_embedding(t)
     }
 
+    fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
+        self.gpu.load_lookup(t)
+    }
+
     fn stored_bytes(&self, w: &Weight) -> usize {
         match w {
             Weight::Matrix(m) => m.stored_bytes(),
             Weight::Vector(b) | Weight::Embedding { table: b, .. } => b.size() as usize,
+            // (in the file, not on the GPU)
+            Weight::Lookup { .. } => 0,
         }
     }
 
@@ -248,7 +395,7 @@ impl QwenOps for QwenGpu {
         let lin = cfg.num_layers() - full;
         let ids = self.layer_kernels(cfg);
         self.gpu.compile_ahead(&ids, "attention and DeltaNet kernels");
-        let kv = self.gpu.new_kv(full, cfg.kv_dim(), kv_pages, self.kv_f16)?;
+        let kv = self.gpu.new_kv(cfg.kv_arenas(), cfg.kv_dim(), kv_pages, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
         let conv_bytes = (slots * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4) as u64;
         let rec_bytes = (slots * cfg.lin_v_heads * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
@@ -356,6 +503,18 @@ impl QwenOps for QwenGpu {
         self.gpu.embed(table)
     }
 
+    fn lookup(&mut self, table: &Weight) -> Tensor {
+        self.gpu.lookup(table)
+    }
+
+    fn reshape(&mut self, x: Tensor, cols: usize) -> Tensor {
+        self.gpu.reshape(x, cols)
+    }
+
+    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        self.gpu.gelu_mul_cols(a, p, off)
+    }
+
     fn rmsnorm(&mut self, x: &Tensor, w: &Weight, eps: f32) -> Tensor {
         self.gpu.rmsnorm(x, w, 1.0, eps)
     }
@@ -397,6 +556,11 @@ impl QwenOps for QwenGpu {
         self.gpu.matmul_glu(x, w)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn candidate_logits(&mut self, x: &Tensor, w: &Weight, ids: &[u32]) -> Option<Vec<f32>> {
+        self.gpu.gathered_logits(x, w, ids)
+    }
+
     fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.gpu.select_rows(x, rows)
     }
@@ -422,10 +586,7 @@ impl QwenOps for QwenGpu {
     fn matmul_glu_act(&mut self, x: &Tensor, w: &Weight, act: Act) -> Tensor {
         match act {
             Act::Silu => self.gpu.matmul_glu(x, w),
-            Act::Gelu => {
-                let gu = self.gpu.matmul(x, w);
-                self.gpu.gelu_glu(&gu)
-            }
+            Act::Gelu => self.gpu.matmul_gelu_glu(x, w),
         }
     }
 
@@ -448,98 +609,68 @@ impl QwenOps for QwenGpu {
         q_norm: &Weight,
         k_norm: &Weight,
     ) -> Tensor {
+        self.attend(store, layer, spec, q, q_norm, Some((k, v, k_norm)))
+    }
+
+    fn store_kv(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        k: &Tensor,
+        v: Option<&Tensor>,
+        k_norm: &Weight,
+    ) {
+        // (`attend`'s preparation without query heads: its K and V workgroups alone, the
+        // queries' bindings filled by what they do not read)
         let c = &store.cfg;
-        let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
-        let (t, kvd) = (q.rows, c.kv_dim());
-        let (rope, half) = match (&store.rope_global, global_rope) {
+        let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
+        let rope = match (&store.rope_global, global_rope) {
             (Some(tab), true) => (tab, c.gemma.as_ref().map_or(0, |g| g.global_head_dim / 2)),
             _ => (&store.rope, c.rotary_dim / 2),
         };
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
-        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
+        let rows = g.meta_buf(MetaBuf::Rows);
         let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
-        let qo = g.tensor(t, nh * hd);
+        let none = g.tensor(1, 1);
         g.dispatch(
             KernelId::GmPrep { f16: store.kv.f16 },
-            &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.unwrap_or(k).buf(), vector(q_norm), vector(k_norm), rope, &rows],
             &[
-                nh as u32,
+                none.buf(),
+                &kc,
+                &vc,
+                k.buf(),
+                k.buf(),
+                v.unwrap_or(k).buf(),
+                vector(k_norm),
+                vector(k_norm),
+                rope.0,
+                &rows,
+            ],
+            &[
+                0,
                 nkv as u32,
                 hd as u32,
                 c.rms_norm_eps.to_bits(),
-                half as u32,
+                rope.1 as u32,
                 store.max_pos as u32,
-                kvd as u32,
+                c.kv_dim() as u32,
                 v.is_some() as u32,
             ],
-            ((nh + nkv) as u32, t as u32),
+            (nkv as u32, k.rows as u32),
         );
-        let o = g.tensor(t, nh * hd);
-        // Prefill passes on cooperative matrices (Qwen's kernel without its gate, within the
-        // window, for heads of 256 and 512); the rest split the keys.
-        if t > TILE_MIN_ROWS
-            && (hd == 256 || hd == 512)
-            && g.caps.subgroups
-            && store.kv.f16
-            && self.coop_attention
-            && attn_coop(&g.caps)
-        {
-            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
-            let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
-            let runs = g.meta_buf(MetaBuf::QwRuns);
-            // (K's tail too: a block's slots past the sequence hold what an earlier sequence left,
-            // which moved the scores' rounding, so that a reply depended on what ran before it)
-            for c in [&vc, &kc] {
-                g.dispatch(
-                    KernelId::QwVTail,
-                    &[c, &rows, &runs, &pages],
-                    &[(kvd / 2) as u32, 0],
-                    (self.runs as u32, 1),
-                );
-            }
-            g.dispatch(
-                KernelId::QwAttnCoop { hd },
-                &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles, qh.buf()],
-                &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
-                (nh as u32, n_tiles),
-            );
-            return o;
-        }
-        // Split the keys when the rows alone give few workgroups (decode).
-        const TARGET_WGS: usize = 256;
-        const MIN_SPAN: usize = 256;
-        let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
-        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, MIN_SPAN);
-        let (po, pml) = if nsplit > 1 {
-            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
-        } else {
-            (g.tensor(1, 1), g.tensor(1, 1))
-        };
-        g.dispatch(
-            KernelId::GmAttention { g: nh / nkv, hd, f16: store.kv.f16 },
-            &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages, po.buf(), pml.buf()],
-            &[
-                nh as u32,
-                nkv as u32,
-                nsplit as u32,
-                scale.to_bits(),
-                span as u32,
-                0,
-                window.unwrap_or(0) as u32,
-                kvd as u32,
-            ],
-            ((nkv * nsplit) as u32, t as u32),
-        );
-        if nsplit > 1 {
-            g.dispatch(
-                KernelId::GmAttnCombine,
-                &[o.buf(), po.buf(), pml.buf()],
-                &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
-                (nh as u32, t as u32),
-            );
-        }
-        o
+    }
+
+    fn attention_shared(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Tensor,
+        q_norm: &Weight,
+    ) -> Tensor {
+        self.attend(store, layer, spec, q, q_norm, None)
     }
 
     fn deltanet(
@@ -735,12 +866,11 @@ impl QwenOps for QwenGpu {
             return o;
         }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
-        // least `MIN_SPAN` keys.
-        const MIN_SPAN: usize = 256;
+        // least `Tuning::attn_min_span` keys.
         let sg = g.caps.subgroups;
         let target_wgs = if sg { super::shaders::SG_WGS } else { 256 };
         let keys = g.pass.max_pos + 1;
-        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, MIN_SPAN);
+        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, g.tuning.attn_min_span);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
         } else {

@@ -139,6 +139,24 @@ impl Recorder {
     }
 }
 
+/// `OPOKAY_ABLATE=a,b,...` (measurement only): dispatches whose label (kernel name, and
+/// `NxK` for a matrix product) starts with one of these are not recorded, so that the
+/// wall-clock time without them can be measured; `OPOKAY_ABLATE=only:a,b,...` keeps only
+/// those. The results are wrong.
+fn ablated(label: impl FnOnce() -> String) -> bool {
+    static PREFIXES: std::sync::OnceLock<(bool, Vec<String>)> = std::sync::OnceLock::new();
+    let (only, p) = PREFIXES.get_or_init(|| {
+        let v = std::env::var("OPOKAY_ABLATE").unwrap_or_default();
+        let (only, v) = v.strip_prefix("only:").map_or((false, v.as_str()), |r| (true, r));
+        (only, v.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+    });
+    if p.is_empty() {
+        return false;
+    }
+    let l = label();
+    p.iter().any(|x| l.starts_with(x.as_str())) != *only
+}
+
 impl Gpu {
     pub(crate) fn tensor(&mut self, rows: usize, cols: usize) -> Tensor {
         self.tensor_padded(rows, cols, rows)
@@ -153,6 +171,9 @@ impl Gpu {
     }
 
     pub(crate) fn dispatch(&mut self, id: KernelId, bufs: &[&Buf], params: &[u32], groups: (u32, u32)) {
+        if ablated(|| id.name()) {
+            return;
+        }
         let k = self.kernels.get(&self.rec.dev, &self.caps, &self.tuning, id);
         self.rec.dispatch(k, bufs, params, groups, || id.name());
     }
@@ -167,6 +188,9 @@ impl Gpu {
         groups: (u32, u32),
         (n, k): (usize, usize),
     ) {
+        if ablated(|| format!("{} {n}x{k}", id.name())) {
+            return;
+        }
         let kernel = self.kernels.get(&self.rec.dev, &self.caps, &self.tuning, id);
         self.rec.dispatch(kernel, bufs, params, groups, || format!("{} {n}x{k}", id.name()));
     }

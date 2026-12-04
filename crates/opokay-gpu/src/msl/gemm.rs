@@ -11,11 +11,21 @@ pub(crate) fn gemm_reads(f: Format) -> bool {
     access(f).is_some()
 }
 
-/// A [`gemm`] kernel: tiles of `32 rb` rows of the pass, f16 or f32.
+/// The activation of a GLU: `act(gate) * up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GluAct {
+    Silu,
+    /// GELU with tanh's approximation (the argument within ±10, as `GELU_GLU`).
+    Gelu,
+}
+
+/// A [`gemm`] kernel: tiles of `32 rb` rows of the pass, f16 or f32; with `glu` of a matrix
+/// of rows `[gate | up]`, storing `act(gate) * up`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Gemm {
     pub(crate) f16: bool,
     pub(crate) rb: usize,
+    pub(crate) glu: Option<GluAct>,
 }
 
 impl Gemm {
@@ -24,8 +34,13 @@ impl Gemm {
         32 * self.rb
     }
 
+    /// Output columns a tile takes.
+    pub(crate) fn cols(self) -> usize {
+        if self.glu.is_some() { 32 } else { 64 }
+    }
+
     pub(crate) fn source(self, f: Format) -> Option<String> {
-        gemm(f, self.f16, self.rb)
+        gemm(f, self.f16, self.rb, self.glu)
     }
 }
 
@@ -39,9 +54,14 @@ impl Gemm {
 /// (M2, 2B Q4_K_M, 256 rows: `rb` 1 / 2 588 / 536 ms in f32, 533 / 492 in f16; 128
 /// weight rows a tile were slower, 549 / 535, and so was reading the next step ahead.)
 ///
+/// With `glu` (the weights `[2N][K]`, gate rows then up rows) a tile takes 32 gate rows and
+/// their up rows, each simdgroup 16 of each: its gate and up sums are those of the plain
+/// product, to the bit, and each lane stores `act(gate) * up` of the elements it holds
+/// (HISTORY 8.99).
+///
 /// Bindings: 0 `y [T][N]`, 1 `x [T][K]`, 2 and 3 the weights (decode layout). Immediates:
-/// N, K, T (the end of the pass), first row. Needs N % 64 == 0, K % 32 == 0.
-fn gemm(f: Format, f16: bool, rb: usize) -> Option<String> {
+/// N, K, T (the end of the pass), first row. Needs N % 64 == 0 (`glu`: N % 32), K % 32 == 0.
+fn gemm(f: Format, f16: bool, rb: usize, glu: Option<GluAct>) -> Option<String> {
     let acc = access(f)?;
     let (st, mt) = if f16 { ("half", "simdgroup_half8x8") } else { ("float", "simdgroup_float8x8") };
     let mut s = header(128);
@@ -66,7 +86,7 @@ kernel void k0(constant P& p [[buffer(0)]],
                ushort sg [[simdgroup_index_in_threadgroup]]) {{
     threadgroup S sa[64 * 32];  // [k block 4][row block 8][8 k][8 weight rows]
     threadgroup S sb[32 * RB * 32];  // [k block 4][row block TB][8 rows][8 k]
-    const uint r0 = wg.y * 64u;  // the tile's weight rows
+    WEIGHT_ROWS
     const uint r1 = p.r0 + wg.x * 32u * RB;  // the tile's rows of the pass
     const uint lr0 = li / 2u;    // the weight row this thread decodes, 16 values of each step
     const uint il0 = li % 2u;
@@ -79,8 +99,8 @@ kernel void k0(constant P& p [[buffer(0)]],
     FOR_UNROLL (uint i = 0; i < 8 * RB; i++) {{ mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f); }}
     for (uint kb = 0; kb < p.k; kb += 32u) {{
         float w[16];
-        load8(wq, wsc, p.k, r0 + lr0, kb + 16u * il0, w);
-        load8(wq, wsc, p.k, r0 + lr0, kb + 16u * il0 + 8u, w + 8);
+        load8(wq, wsc, p.k, wrow, kb + 16u * il0, w);
+        load8(wq, wsc, p.k, wrow, kb + 16u * il0 + 8u, w + 8);
         float4 xv[BV / 4u];
         FOR_UNROLL (uint i = 0; i < BV / 4u; i++) {{ xv[i] = *(device const float4*)(xr + kb + 4u * i); }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -103,11 +123,48 @@ kernel void k0(constant P& p [[buffer(0)]],
             lsmb += TB * 64u;
         }}
     }}
-    device float* c = y + (r0 + 32u * (sg % 2u)) + (r1 + 16u * RB * (sg / 2u)) * p.n;
-    FOR_UNROLL (uint i = 0; i < 8 * RB; i++) {{ simdgroup_store(mc[i], c + 8u * (i % 4u) + 8u * p.n * (i / 4u), p.n); }}
+    STORE
 }}
 "
     )
     .unwrap();
+    let (rows, store) = match glu {
+        None => (
+            "const uint r0 = wg.y * 64u;  // the tile's weight rows
+    const uint wrow = r0 + li / 2u;",
+            "device float* c = y + (r0 + 32u * (sg % 2u)) + (r1 + 16u * RB * (sg / 2u)) * p.n;
+    FOR_UNROLL (uint i = 0; i < 8 * RB; i++) { simdgroup_store(mc[i], c + 8u * (i % 4u) + 8u * p.n * (i / 4u), p.n); }"
+                .to_string(),
+        ),
+        Some(act) => {
+            let f = match act {
+                GluAct::Silu => "g / (1.0f + exp(-g)) * u",
+                GluAct::Gelu => {
+                    "0.5f * g * (1.0f + tanh(clamp(0.7978845608f * (g + 0.044715f * g * g * g), -10.0f, 10.0f))) * u"
+                }
+            };
+            (
+                // (the tile's 64 weight rows: simdgroup column h takes gate rows r0 + 16 h ..
+                // + 16, then their up rows, so that its blocks 0, 1 are gate and 2, 3 up)
+                "const uint r0 = wg.y * 32u;  // the tile's gate rows
+    const uint wj = (li / 2u) % 32u;
+    const uint wrow = (wj < 16u ? 0u : p.n) + r0 + 16u * (li / 64u) + wj % 16u;",
+                format!(
+                    "device float* c = y + (r0 + 16u * (sg % 2u)) + (r1 + 16u * RB * (sg / 2u)) * p.n;
+    FOR_UNROLL (uint i = 0; i < 8 * RB; i++) {{
+        if (i % 4u >= 2u) {{ continue; }}
+        simdgroup_float8x8 o;
+        FOR_UNROLL (uint e = 0; e < 2; e++) {{
+            const float g = mc[i].thread_elements()[e];
+            const float u = mc[i + 2u].thread_elements()[e];
+            o.thread_elements()[e] = {f};
+        }}
+        simdgroup_store(o, c + 8u * (i % 4u) + 8u * p.n * (i / 4u), p.n);
+    }}"
+                ),
+            )
+        }
+    };
+    let s = s.replace("WEIGHT_ROWS", rows).replace("STORE", &store);
     Some(s)
 }

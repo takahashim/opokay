@@ -130,6 +130,11 @@ pub enum Weight {
         h: usize,
         fmt: Format,
     },
+    /// A table `[V, H]` left in the file (`Gpu::lookup` decodes the pass's rows on the host):
+    /// Gemma 4's per-layer inputs, 2.3 GB as Q6_K and 5.6 GB in bf16.
+    Lookup {
+        t: TensorRef,
+    },
 }
 
 impl Weight {
