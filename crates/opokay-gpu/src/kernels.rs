@@ -78,6 +78,15 @@ pub(crate) enum KernelId {
         /// step reaches past it.
         tail: bool,
     },
+    /// The gate/up GEMM of a dense MLP with the GLU (1: SiLU, 2: GELU) and the rounding of its
+    /// output to the int8 planes the down GEMM reads (`gemm_int::source_glu`).
+    GemmGlu {
+        fmt: Format,
+        tn: usize,
+        glu: usize,
+        /// As `GemmInt`'s.
+        tail: bool,
+    },
     /// The integer GEMV of `t` rows with `rw` weight rows per lane group (`inline`: the
     /// single-row one that rounds its row).
     GemvInt {
@@ -240,6 +249,9 @@ impl KernelId {
             GemmInt { fmt, planes, tn, tail } => {
                 format!("gemmint{planes}_{tn}_{}{}", fmt.suffix(), if tail { "_tail" } else { "" })
             }
+            GemmGlu { fmt, tn, glu, tail } => {
+                format!("gemmglu{glu}_{tn}_{}{}", fmt.suffix(), if tail { "_tail" } else { "" })
+            }
             GemvInt { fmt, planes, t, rw, glu, inline } => {
                 let rows = if inline { "1i".to_string() } else { t.to_string() };
                 format!("gemvi{planes}_{rows}x{rw}{}_{}", gl(glu), fmt.suffix())
@@ -325,6 +337,8 @@ impl KernelId {
             }
             Xquant { .. } | XquantRows { .. } => &[false, true, false],
             GemmInt { .. } | GemvInt { inline: false, .. } => PLANES,
+            // (the output's planes, the input's planes, the weights, the input's scales and sums, the output's)
+            GemmGlu { .. } => &[false, true, true, true, true, false],
             // (the f32 row in place of the planes, and no scales of its own)
             GemvInt { inline: true, .. } => &[false, true, true, true],
             // (and the pairs' experts)
@@ -407,6 +421,9 @@ impl KernelId {
             XquantRows { planes } => gemv_int::xquant_source(planes),
             GemmInt { fmt, planes, tn, tail } => {
                 gemm_int::source(fmt.gemm_int().expect("an integer GEMM format"), tn, planes, tail)
+            }
+            GemmGlu { fmt, tn, glu, tail } => {
+                gemm_int::source_glu(fmt.gemm_int().expect("an integer GEMM format"), tn, glu, tail)
             }
             GemvInt { fmt, planes, t, rw, glu, inline } => {
                 gemv_int::source(fmt.gemv_int().expect("an integer GEMV format"), t, planes, rw, glu, inline)
@@ -654,6 +671,27 @@ pub(crate) fn ahead_kernels(
                 }
             }
             out.extend(ids.into_iter().filter(|id| seen.insert(*id)));
+        }
+    }
+    // (the dense MLPs' gate/up GEMMs that end with the GLU: `ops::mlp_glu`)
+    for &Shape { fmt, n, k } in shapes {
+        for down in shapes.iter().filter(|d| d.n == k && d.k * 2 == n) {
+            for t in 1..=AHEAD_ROWS {
+                let cg = MatmulCase { t, n, k, fmt, gemm, gemv };
+                let cd = MatmulCase { t, n: down.n, k: down.k, fmt: down.fmt, gemm, gemv };
+                if !plan::glu_gemm(&cg, &cd, caps, tuning) {
+                    continue;
+                }
+                let tail = !(k / 32).is_multiple_of(crate::gemm_int::KC);
+                for (tn, _, _) in plan::gemm_int_tiles(t) {
+                    for glu in [1, 2] {
+                        let id = KernelId::GemmGlu { fmt, tn, glu, tail };
+                        if seen.insert(id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -1064,6 +1102,14 @@ mod tests {
                 for glu in 0..3 {
                     let src = gemm_int::source_moe(f, tn, groups, 1, true, glu, false);
                     moe.push(fill_pads(&src));
+                }
+            }
+        }
+        // (the dense MLP's gate/up GEMM with the GLU, in every tile)
+        for f in gemm_int::FORMATS.iter() {
+            for tn in [2, 4, 8] {
+                for (glu, tail) in [(1, false), (2, true)] {
+                    moe.push(fill_pads(&gemm_int::source_glu(f, tn, glu, tail)));
                 }
             }
         }

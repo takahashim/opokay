@@ -233,6 +233,16 @@ pub fn source(f: &IntFmt, tn: usize, planes: usize, tail: bool) -> String {
     source_moe(f, tn, 16, planes, false, 0, tail)
 }
 
+/// The gate/up GEMM of a dense MLP with the GLU (`glu` 1: SiLU, 2: GELU) and the rounding of
+/// its output to int8 planes for the down GEMM, as [`source_moe`]'s with `moe` off: `n` is the
+/// columns of the output (`ff`), the weight matrix `[gate; up]` of `2 ff` rows, 32 columns a
+/// workgroup. Bindings: 0 the planes of the output, 1-4 as [`source`], 5 their units and sums;
+/// immediates N, K, T, first token row, and the `xmode` of the down matrix's format.
+pub fn source_glu(f: &IntFmt, tn: usize, glu: usize, tail: bool) -> String {
+    assert!(glu == 1 || glu == 2);
+    source_moe(f, tn, 16, 1, false, glu, tail)
+}
+
 /// Blocks of 32 staged per step (9B at 4096 rows: 320 tok/s with 1, 338 with 2, 346 with 4,
 /// 340 with 8; Gemma 4 at 512: 426, 456, 467 with 1, 2, 4, HISTORY 8.42).
 pub const KC: usize = 4;
@@ -254,7 +264,7 @@ pub const KC: usize = 4;
 /// the columns of the output (`ff`), es `2 ff`.
 pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool, glu: usize, tail: bool) -> String {
     assert!(tn == 2 || tn == 4 || tn == 8);
-    assert!(glu == 0 || (moe && planes == 1), "the GLU in the experts' GEMM, to one plane");
+    assert!(glu == 0 || planes == 1, "the GLU in the gate/up GEMM, to one plane");
     assert!(!moe || (groups * tn).is_multiple_of(32), "tiles of whole entries of the table");
     assert!(groups == 4 || groups == 8 || groups == 16);
     assert!(groups == 16 || f.init.is_empty(), "tables filled by 256 lanes");
@@ -327,10 +337,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 ",
         loader = f.loader.replace("fn load4", "fn load4_unused"),
         out = if glu > 0 {
-            "@group(0) @binding(0) var<storage, read_write> yq: array<vec4<u32>>;
-@group(0) @binding(6) var<storage, read_write> ys: array<vec4<f32>>;"
+            // (the experts' GEMM binds its table at 5; the dense one has none)
+            format!(
+                "@group(0) @binding(0) var<storage, read_write> yq: array<vec4<u32>>;
+@group(0) @binding({}) var<storage, read_write> ys: array<vec4<f32>>;",
+                if moe { 6 } else { 5 }
+            )
         } else {
-            "@group(0) @binding(0) var<storage, read_write> y: array<f32>;"
+            "@group(0) @binding(0) var<storage, read_write> y: array<f32>;".to_string()
         },
         orow = if glu > 0 {
             "return select(p.n + n0 + o - 32u, n0 + o, o < 32u);"
@@ -355,6 +369,8 @@ fn pk(v: vec4<i32>) -> u32 {{
         pstruct = if moe {
             "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, cnt: u32, xmode: u32, _c: u32 }
 @group(0) @binding(5) var<storage, read> tab: array<u32>;"
+        } else if glu > 0 {
+            "struct P { n: u32, k: u32, t: u32, r0: u32, xmode: u32 }"
         } else {
             "struct P { n: u32, k: u32, t: u32, r0: u32 }"
         },
@@ -649,7 +665,7 @@ fn glu_epilogue(w: &mut String, tn: usize, nt: usize, lanes: usize, glu: usize) 
     let act = if glu == 1 {
         "g / (1.0 + exp(-g))"
     } else {
-        "0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)))"
+        "0.5 * g * (1.0 + tanh(clamp(0.7978845608 * (g + 0.044715 * g * g * g), -10.0, 10.0)))"
     };
     writeln!(w, "    if (sn >= 8u) {{").unwrap();
     for j in 0..tn {
