@@ -1551,9 +1551,18 @@ fn head_logits<B: QwenOps>(
     let l = b.matmul(x, c);
     let (mut logits, xh) = b.to_host2(&l, x);
     let (vocab, k) = (t.shape[0], t.shape[1]);
-    for (row, h) in logits.chunks_mut(vocab).zip(xh.chunks(k)) {
-        let cand = top_ids_fast(row, CANDIDATES);
-        let exact: Vec<f32> = cand.par_iter().map(|&i| crate::ops::dot(&t.row_f32(i as usize), h)).collect();
+    let cands: Vec<Vec<u32>> = logits.chunks(vocab).map(|row| top_ids_fast(row, CANDIDATES)).collect();
+    // (the backend's, from the output matrix it holds, or the host's from the file's rows)
+    let flat: Vec<u32> = cands.iter().flatten().copied().collect();
+    let same = cands.iter().all(|c| c.len() == cands[0].len());
+    let on_backend = if same { b.candidate_logits(x, w, &flat) } else { None };
+    let mut at = 0;
+    for ((row, h), cand) in logits.chunks_mut(vocab).zip(xh.chunks(k)).zip(&cands) {
+        let exact: Vec<f32> = match &on_backend {
+            Some(v) => v[at..at + cand.len()].to_vec(),
+            None => cand.par_iter().map(|&i| crate::ops::dot(&t.row_f32(i as usize), h)).collect(),
+        };
+        at += cand.len();
         row.fill(f32::NEG_INFINITY);
         for (&i, v) in cand.iter().zip(exact) {
             row[i as usize] = v;

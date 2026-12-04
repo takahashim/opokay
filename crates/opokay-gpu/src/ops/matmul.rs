@@ -99,6 +99,38 @@ impl Gpu {
         }
     }
 
+    /// Row `r` of `x` times the weight rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() /
+    /// x.rows`): a two-stage head's exact logits of its candidates, read back. On gemv2's
+    /// gather kernel, with the arithmetic of a 1-row pass; `None` where it does not read `w`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn gathered_logits(&mut self, x: &Tensor, w: &Weight, ids: &[u32]) -> Option<Vec<f32>> {
+        let Weight::Matrix(m) = w else { return None };
+        let a = &self.tuning.apple;
+        let reads = crate::msl::gemv2_reads(m.fmt) && m.fmt != crate::Format::Q4;
+        if !(self.caps.msl && a.gemv2 && a.gather_head && reads && m.k.is_multiple_of(32)) || ids.is_empty() {
+            return None;
+        }
+        let (t, c) = (x.rows, ids.len() / x.rows);
+        assert_eq!(ids.len(), t * c, "as many candidates for each row");
+        assert_eq!(x.cols, m.k, "matmul inner dim");
+        let it = self.tensor(t, c);
+        self.rec.dev.write(it.buf(), 0, bytemuck::cast_slice(ids));
+        let y = self.tensor(t, c);
+        let groups = grid(c.div_ceil(4 * 2) as u32);
+        for r in 0..t {
+            let bufs: Vec<&crate::dev::Buf> =
+                [y.buf(), x.buf()].into_iter().chain(m.bufs(crate::steps::Layout::Decode)).chain([it.buf()]).collect();
+            self.dispatch_matmul(
+                KernelId::Gemv2Gather(m.fmt),
+                &bufs,
+                &[c as u32, m.k as u32, 1, r as u32],
+                groups,
+                (c, m.k),
+            );
+        }
+        Some(self.to_host(&y))
+    }
+
     fn case(&self, x: &Tensor, m: &Matrix, gemv: Gemv) -> MatmulCase {
         MatmulCase { t: x.rows, n: m.n, k: m.k, fmt: m.fmt, gemm: self.gemm, gemv }
     }

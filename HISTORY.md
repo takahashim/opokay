@@ -3005,3 +3005,28 @@ attention を飛ばすと 36.4〜37.9、小さな演算 (rmsnorm、add、scale�
 `pruned_pass_matches_all_rows`、`resumed_from_a_snapshot_matches_fresh`、`rollback_matches_feeding_the_kept_tokens`。
 `cargo test --workspace`、clippy、wasm32 の check。780M では動かしていない: P1 は E4B / E2B の値を 780M でも変える
 (層 23 の出力の行が 1 行の積に移る) ので、780M での確認をユーザーに頼む。P2 は Apple の `Tuning` と MSL だけ。
+
+### 8.100 2 段の出力の候補を GPU で (2026-12-04)
+
+8.98 の 5 で、2 段の出力のホスト側が 1 トークン約 1.4 ms (上位 512 の選択 0.19 ms、候補の正確な logits 1.19 ms) だった。候補の
+logits を GPU で計算するようにした。
+- `msl::gemv2` のスカラーのカーネルに、重みの行を `ids[T N + j]` で引く形を足した (`KernelId::Gemv2Gather`、`gemv2g_*`。1 行、
+  Q4_0 以外)。計算は普通の 1 行のパスと同じなので、候補の logits は正確な出力行列のものとビット単位で同じ。
+- `QwenOps::candidate_logits` (既定は `None`: 今までどおりホストでファイルの行から)、GPU は `Gpu::gathered_logits` (Apple だけ、
+  `AppleTuning::gather_head`)。流れは、粗い写しの logits を読み戻し、ホストで上位 512 を選び、id を書いてカーネルを積み、512 個を
+  読み戻す (同期が 1 回増える)。
+- 前から落ちていた `two_stage_head_keeps_the_top` (0.8B の既定の経路、3.3e-3) が通る: 比べる相手が GPU の出力行列そのものに
+  なり、差は 0。E4B でも 0。0.8B の `qwen_vs_cpu` は既定の経路で 14 本すべて通る (wgpu の Metal と直接の Metal)。
+- E4B のデコード (文脈 64、`--two-stage`、直接の Metal、5 回交互、ms/トークン。機械が温まっていて揺れが大きい):
+
+| | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| 前 (ホストで計算) | 39.5 | 46.0 | 47.9 | 42.1 | 40.4 |
+| 後 (GPU で計算) | 39.0 | 37.8 | 46.1 | 39.5 | 37.9 |
+| 正確な出力 (後のバイナリ) | 43.4 | 47.5 | 43.7 | 49.4 | 42.1 |
+
+  5 回とも後のほうが速く、中央値で 42.1 → 39.0 ms。
+- `opokay chat` (既定の経路、greedy、256 トークン) と `llama-bench -n 128` を 3 回交互に: 20.8 / 21.8 / 21.7 tok/s 対 22.32 / 21.10 /
+  23.04 tok/s (この時間帯は llama.cpp も普段の 26 tok/s から落ちていた)。
+- greedy の出力は 6 つのプロンプトで llama.cpp と一字一句同じまま。`cargo test --workspace`、clippy、wasm32 の check
+  (wasm32 の `attn_takes` の未使用の警告は 8.97 から)。780M の経路は変わらない (`gather_head` は Apple だけ)。

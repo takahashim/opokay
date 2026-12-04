@@ -53,6 +53,9 @@ pub(crate) enum KernelId {
         fmt: Format,
         k: msl::Gemv2,
     },
+    /// `msl::gemv2`'s scalar kernel for one row over the weight rows a list names (a two-stage
+    /// head's candidates).
+    Gemv2Gather(Format),
     /// An `msl::gemm` kernel.
     GemmMsl {
         fmt: Format,
@@ -220,6 +223,7 @@ impl KernelId {
                 None => format!("gemv2_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
                 Some(nt) => format!("gemv2m{nt}_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
             },
+            Gemv2Gather(f) => format!("gemv2g_{}", f.suffix()),
             GemmMsl { fmt, k } => {
                 let glu = match k.glu {
                     None => "",
@@ -307,6 +311,13 @@ impl KernelId {
         match self {
             Gemv1(f) | Gemv8(f) | Glu1(f) | GemmCoop(f) | GemmF32(f) => weight_bindings(f),
             Gemvm { fmt, .. } | GemvF32 { fmt, .. } | Gemv2 { fmt, .. } | GemmMsl { fmt, .. } => weight_bindings(fmt),
+            Gemv2Gather(f) => {
+                if f == Format::Bf16 {
+                    &[false, true, true, true]
+                } else {
+                    &[false, true, true, true, true]
+                }
+            }
             Xquant { .. } | XquantRows { .. } => &[false, true, false],
             GemmInt { .. } | GemvInt { inline: false, .. } => PLANES,
             // (the f32 row in place of the planes, and no scales of its own)
@@ -385,6 +396,7 @@ impl KernelId {
                 format!("{MM_PARAMS}{}{}", w16(fmt), gemv_f32::source(t, rw, glu, stage))
             }
             Gemv2 { fmt, k } => k.source(fmt).expect("the plan takes gemv2 only for its formats"),
+            Gemv2Gather(f) => crate::msl::gemv2_gather_source(f).expect("gathers only where gemv2 reads"),
             GemmMsl { fmt, k } => k.source(fmt).expect("the plan takes msl::gemm only for its formats"),
             Xquant { planes } => gemm_int::xquant_source(planes),
             XquantRows { planes } => gemv_int::xquant_source(planes),

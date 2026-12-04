@@ -545,6 +545,12 @@ impl GpuBackend {
         let gemv = self.gemv;
         self.g().matmul_glu(x, w, gemv, msl::GluAct::Gelu)
     }
+    /// Row `r` of `x` times the weight rows `ids[r c .. (r + 1) c]` of `w`, read back, where
+    /// the device has a kernel for it (see `opokay_model::QwenOps::candidate_logits`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn gathered_logits(&mut self, x: &Tensor, w: &Weight, ids: &[u32]) -> Option<Vec<f32>> {
+        self.g().gathered_logits(x, w, ids)
+    }
     /// The given rows of `x`.
     pub fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.g().select_rows(x, rows)

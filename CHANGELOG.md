@@ -17,6 +17,9 @@ What changed, for somebody deciding whether to upgrade.
   to half precision, as llama.cpp does: 6 to 11% faster (`--gemm coop` keeps single precision).
 - On Apple GPUs, the matrix product of a gate/up matrix in prompt processing stores
   `act(gate) * up` itself (Gemma 4 E4B: 1 to 3% faster prompts).
+- On Apple GPUs, the exact logits of the two-stage output's candidates are computed on the GPU
+  from the output matrix it holds (Gemma 4 E4B: about 2 ms less a token), and are then the
+  same bits as the full output's.
 - Gemma 4's GELU no longer turns into NaN on Metal for large activations.
 
 ## 0.1.2 - 2026-12-02

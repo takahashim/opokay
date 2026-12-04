@@ -556,6 +556,11 @@ impl QwenOps for QwenGpu {
         self.gpu.matmul_glu(x, w)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn candidate_logits(&mut self, x: &Tensor, w: &Weight, ids: &[u32]) -> Option<Vec<f32>> {
+        self.gpu.gathered_logits(x, w, ids)
+    }
+
     fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {
         self.gpu.select_rows(x, rows)
     }

@@ -326,6 +326,13 @@ pub trait QwenOps {
         q_norm: &Self::Weight,
     ) -> Self::Tensor;
 
+    /// Row `r` of `x` times the rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() / rows`),
+    /// read back: the exact logits of a two-stage head's candidates. `None` (the default) when
+    /// the backend leaves them to the host's dot products over the file's rows.
+    fn candidate_logits(&mut self, _x: &Self::Tensor, _w: &Self::Weight, _ids: &[u32]) -> Option<Vec<f32>> {
+        None
+    }
+
     /// Runs what is recorded and reads `x` back.
     fn to_host(&mut self, x: &Self::Tensor) -> Vec<f32>;
     /// [`QwenOps::to_host`] of two tensors (a GPU reads both after one wait).

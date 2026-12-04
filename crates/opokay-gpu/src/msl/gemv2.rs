@@ -79,6 +79,22 @@ impl Gemv2 {
 ///
 /// Bindings: 0 `y [T][N]`, 1 `x [T][K]`, 2 and 3 the weights (decode layout). Immediates:
 /// N (the intermediate size with `glu`), K, T, first row. Needs K % 32 == 0.
+/// [`gemv2`]'s scalar kernel for one row of the pass, over the weight rows `ids[T N ..][N]`
+/// (binding 4, u32): output `j` of row `T` (the first row immediate) is that row times weight
+/// row `ids[T N + j]`, with the arithmetic of the plain kernel (the exact logits of a two-stage
+/// head's candidates, HISTORY 8.99). Not for Q4_0, whose scalar kernel is its own.
+pub(crate) fn gather_source(f: Format) -> Option<String> {
+    if f == Format::Q4 {
+        return None;
+    }
+    let acc = access(f)?;
+    let mut s = header(32 * GEMV2_SGS as u32);
+    s.push_str(PRELUDE);
+    s.push_str(&super::fill_pads(acc));
+    gemv2_scalar(&mut s, 1, false, true);
+    Some(s)
+}
+
 fn gemv2(f: Format, k: Gemv2) -> Option<String> {
     let acc = access(f)?;
     let mut s = header(if k.tiles.is_some() { 256 } else { 32 * GEMV2_SGS as u32 });
@@ -86,13 +102,13 @@ fn gemv2(f: Format, k: Gemv2) -> Option<String> {
     s.push_str(&super::fill_pads(acc));
     match k.tiles {
         None if f == Format::Q4 => gemv2_q4(&mut s, k.t, k.glu),
-        None => gemv2_scalar(&mut s, k.t, k.glu),
+        None => gemv2_scalar(&mut s, k.t, k.glu, false),
         Some(nt) => gemv2_matrix(&mut s, k.t.div_ceil(8), nt, k.glu, f == Format::Q4),
     }
     Some(s)
 }
 
-fn gemv2_scalar(s: &mut String, t: usize, glu: bool) {
+fn gemv2_scalar(s: &mut String, t: usize, glu: bool, gather: bool) {
     write!(
         s,
         "
@@ -101,7 +117,7 @@ kernel void k0(constant P& p [[buffer(0)]],
                device float* y [[buffer(1)]],
                device const float* x [[buffer(2)]],
                device const uint* wq [[buffer(3)]],
-               device const uint* wsc [[buffer(4)]],
+               device const uint* wsc [[buffer(4)]],{ids}
                uint3 wg [[threadgroup_position_in_grid]],
                uint3 nw [[threadgroups_per_grid]],
                uint sg [[simdgroup_index_in_threadgroup]],
@@ -110,9 +126,18 @@ kernel void k0(constant P& p [[buffer(0)]],
     const uint rg = lane / 8u;  // the lane's row of the simdgroup's 4
     const uint l8 = lane % 8u;  // its slice of K
 ",
+        ids = if gather { "\n               device const uint* ids [[buffer(5)]]," } else { "" },
     )
     .unwrap();
-    if glu {
+    if gather {
+        write!(
+            s,
+            "    const uint out = (group * {GEMV2_SGS}u + sg) * 4u + rg;
+    const uint row = ids[p.r0 * p.n + min(out, p.n - 1u)];
+"
+        )
+        .unwrap();
+    } else if glu {
         write!(
             s,
             "    const uint out = (group * {GEMV2_SGS}u + sg) * 2u + rg % 2u;  // the intermediate output

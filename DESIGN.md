@@ -45,7 +45,9 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 重みと活性を half に丸めたタイルを掛けて f32 で足す (llama.cpp と同じ。f32 のタイルより 11% 速い、`--gemm coop` で f32、
 HISTORY 8.97)。f16 のタイルのときはパスの残りの行もタイルに通す (行の値がパスの組み方によらない)。gate / up を積み重ねた
 行列 (GLU) では、タイルの各 simdgroup が gate の 16 行とその up の 16 行を持ち、`act(gate) * up` を書く (SiLU と GELU、
-`AppleTuning::gemm_glu`、E4B のプリフィルで 1〜3%、HISTORY 8.99)。16 行までのパスは `msl::gemv2`
+`AppleTuning::gemm_glu`、E4B のプリフィルで 1〜3%、HISTORY 8.99)。2 段の出力の候補 512 個の正確な logits は、
+gemv2 のスカラーのカーネルで重みの行を id で引いて GPU で計算する (`Gemv2Gather`、`QwenOps::candidate_logits`。正確な出力行列と
+ビット単位で同じ値、E4B のデコードで 1 トークン約 2 ms 速い、HISTORY 8.100)。16 行までのパスは `msl::gemv2`
 で、行の値はパスの行数によらずビット単位で同じ。Q4_0 は専用の計算 (ブロックごとに `s (Σ q x - 8 Σ x)`、3 行までスカラー、
 4 行から同じ順の行列) で、1 行の読み出しが Q8_0 と同じ 85〜90 GB/s (HISTORY 8.97)。16x16 の行列コアが無いので、17 行以上の
 パスの attention は Metal の 8x8 の simdgroup 行列で MSL のカーネル (`qw_attn_msl_*`、0.8B の 16,384 トークンのプリフィルが
@@ -187,7 +189,8 @@ HISTORY 8.97)。f16 のタイルのときはパスの残りの行もタイルに
 ### 3.4 2 段の出力 (`Model::enable_two_stage_head`)
 
 出力行列 (語彙 248,320 行) は毎ステップ全部読まれ、9B ではデコードの 14% を占める。読み込み時に Q2_K に量子化し直した写しを持ち、
-写しで各行の上位 512 個 (`CANDIDATES`) を選んで、その行だけをホスト側でファイルの行から正確に計算する (他は `-inf`)。既定の
+写しで各行の上位 512 個 (`CANDIDATES`) を選んで、その行だけを正確に計算する (他は `-inf`)。Apple の GPU では GPU が持つ出力行列
+から (`QwenOps::candidate_logits`、正確な出力とビット単位で同じ、HISTORY 8.100)、ほかはホスト側でファイルの行から。既定の
 サンプラーは上位 20 個しか使わないので、それが候補に入っていれば出力は変わらない (分布の平らなランダムな入力でも 0.8B と 4B で
 漏れなし、HISTORY 8.24)。`opokay` では GPU で既定で使い、`--exact-head` で切る。perplexity や CPU との比較は使わない。
 
@@ -463,7 +466,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - Mac (HISTORY 8.77): 9B Q4_K_S での確認と計測、llama.cpp の Metal との比較、Apple 向けの `Tuning` の値 (780M のまま)。
   E4B のデコードは llama.cpp の 89% (HISTORY 8.97)。差は行列以外 (2〜4 ms) と、モデルの中での行列の読み出し (約 80 GB/s、
   単体では 88〜90) にある (HISTORY 8.98、並行ディスパッチは効いていない)。残りの案: デコードの attention を MSL で、小さな演算の
-  融合、GELU を 1 行の積に、2 段の出力の候補を GPU で、MTP なしの投機 (文脈からの下書き)。f16 のタイルでの perplexity は未確認。
+  融合、GELU を 1 行の積に、MTP なしの投機 (文脈からの下書き)。f16 のタイルでの perplexity は未確認。
   MLX の attention だけとの差 (0.8B の 16,384 トークンで 6 層 3.7 秒対 2.9 秒、HISTORY 8.93)。
   `scripts/docs.sh` は macOS の bash 3.2 と `flock`、`bwrap` が無いので動かない。
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、
