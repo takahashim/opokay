@@ -183,6 +183,44 @@ impl Gpu {
         h
     }
 
+    /// `x = (x + rmsnorm(d, w)) * scale` and with `next` returns `rmsnorm(x, next)` (weights
+    /// `1 + w`): one kernel on Apple GPUs (`msl_small`), else rmsnorm, add, scale and rmsnorm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_norm_scale(
+        &mut self,
+        x: &mut Tensor,
+        d: &Tensor,
+        w: &Weight,
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        if !(plan::msl_small(&self.caps, &self.tuning) && x.cols.is_multiple_of(4)) {
+            let dn = self.rmsnorm(d, w, 1.0, eps);
+            self.add_assign(x, &dn);
+            if scale != 1.0 {
+                self.scale(x, scale);
+            }
+            return next.map(|nw| self.rmsnorm(x, nw, 1.0, eps));
+        }
+        let Weight::Vector(w1) = w else { panic!("norm weights") };
+        assert_eq!((x.rows, x.cols), (d.rows, d.cols));
+        let (h, w2) = match next {
+            Some(Weight::Vector(nw)) => (self.tensor(x.rows, x.cols), nw.clone()),
+            Some(_) => panic!("norm weights"),
+            // (bound but not used)
+            None => (self.tensor(1, 4), w1.clone()),
+        };
+        let xb = x.buf().clone();
+        self.dispatch(
+            KernelId::AddNormScale,
+            &[h.buf(), &xb, d.buf(), w1, &w2],
+            &[x.cols as u32, 1f32.to_bits(), 1f32.to_bits(), eps.to_bits(), scale.to_bits(), u32::from(next.is_some())],
+            (x.rows as u32, 1),
+        );
+        next.map(|_| h)
+    }
+
     /// Whether rows of `cols` take the row-in-registers norms (`Norm2`, `AddThenNorm`,
     /// `GemmaTail`): subgroups, at most `ADD_NORM_SG_MAX_COLS`, not the MSL path.
     pub(crate) fn fused_norms(&self, cols: usize) -> bool {

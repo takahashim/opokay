@@ -140,6 +140,8 @@ pub(crate) enum KernelId {
         msl: bool,
     },
     AddNorm(AddNormKind),
+    /// `msl::small::add_norm_scale` (Apple GPUs).
+    AddNormScale,
     /// `shaders::norm2`, `shaders::add_then_norm`, `shaders::gemma_tail` (subgroups, rows of at
     /// most `ops::ADD_NORM_SG_MAX_COLS`).
     Norm2,
@@ -233,10 +235,17 @@ impl KernelId {
             GemmCoop(f) => format!("gemmcoop_{}", f.suffix()),
             GemmF32(f) => format!("gemm2f32_{}", f.suffix()),
             GemvF32 { fmt, t, rw, glu } => format!("gemvf{t}x{rw}{}_{}", gl(glu), fmt.suffix()),
-            Gemv2 { fmt, k } => match k.tiles {
-                None => format!("gemv2_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
-                Some(nt) => format!("gemv2m{nt}_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
-            },
+            Gemv2 { fmt, k } => {
+                let glu = match k.glu {
+                    None => "",
+                    Some(msl::GluAct::Silu) => "g",
+                    Some(msl::GluAct::Gelu) => "ge",
+                };
+                match k.tiles {
+                    None => format!("gemv2_{}{glu}_{}", k.t, fmt.suffix()),
+                    Some(nt) => format!("gemv2m{nt}_{}{glu}_{}", k.t, fmt.suffix()),
+                }
+            }
             Gemv2Gather(f) => format!("gemv2g_{}", f.suffix()),
             GemmMsl { fmt, k } => {
                 let glu = match k.glu {
@@ -281,6 +290,7 @@ impl KernelId {
             GemmaTail => "gemma_tail".into(),
             AddNorm(AddNormKind::Subgroup) => "add_norm_sg".into(),
             AddNorm(AddNormKind::Msl) => "add_norm_msl".into(),
+            AddNormScale => "add_norm_scale_msl".into(),
             Attention => "attention".into(),
             AttnSplit { g, ch, hg } => format!("attn_split{g}_{ch}_{hg}"),
             AttnCombine => "attn_combine".into(),
@@ -356,7 +366,7 @@ impl KernelId {
             XquantMoe { tile: 0, .. } => &[false, true, false],
             XquantMoe { .. } => &[false, true, false, true],
             RmsNorm { .. } | Embed | AttnCombine => &[false, true, true],
-            AddNorm(_) => &[false, false, true, true, true],
+            AddNorm(_) | AddNormScale => &[false, false, true, true, true],
             Norm2 => &[false, false, true, true, true],
             AddThenNorm => &[false, false, true, true],
             GemmaTail => &[false, false, true, true, true, true, true, true],
@@ -468,6 +478,7 @@ impl KernelId {
             GemmaTail => shaders::gemma_tail(),
             AddNorm(AddNormKind::Subgroup) => ADD_NORM_SG.into(),
             AddNorm(AddNormKind::Msl) => msl::add_norm_source(),
+            AddNormScale => msl::add_norm_scale_source(),
             Attention => ATTENTION.into(),
             AttnSplit { g, ch, hg } => ATTN_SPLIT
                 .replace("{GF}", &g.to_string())
@@ -605,7 +616,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     }
     // (the MSL ones beside them, chosen at dispatch: `plan::msl_small`)
     if caps.msl {
-        out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl)]);
+        out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl), AddNormScale]);
     }
     out.extend([Swiglu, Add]);
     out.extend([

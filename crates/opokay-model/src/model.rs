@@ -1744,20 +1744,19 @@ fn gemma_layers<B: QwenOps>(
             }
             Ffn::GemmaDense { gate_up, down, post } => {
                 let m = b.mlp_gelu_glu(&m_in, gate_up, down);
-                let f = b.rmsnorm(&m, post, eps);
-                b.add_assign(x, &f);
-                if let (Some(pl), Some((all, dim))) = (&layer.per_layer, per_layer) {
+                // (`x += rmsnorm(m, post)`, the per-layer input's `x += rmsnorm(e, pl.post)`, then
+                // `x *= out_scale` and the next layer's input norm)
+                let tail = if let (Some(pl), Some((all, dim))) = (&layer.per_layer, per_layer) {
+                    b.add_normed_scaled(x, &m, post, 1.0, None, eps);
                     let mut g = b.matmul(x, &pl.gate);
                     b.gelu_mul_cols(&mut g, all, li * dim);
                     let e = b.matmul(&g, &pl.proj);
-                    let e = b.rmsnorm(&e, &pl.post, eps);
-                    b.add_assign(x, &e);
-                }
-                if layer.out_scale != 1.0 {
-                    b.scale(x, layer.out_scale);
-                }
-                if let Some(w) = next {
-                    n = b.rmsnorm(x, w, eps);
+                    b.add_normed_scaled(x, &e, &pl.post, layer.out_scale, next, eps)
+                } else {
+                    b.add_normed_scaled(x, &m, post, layer.out_scale, next, eps)
+                };
+                if let Some(nn) = tail {
+                    n = nn;
                 }
             }
             _ => unreachable!("a Gemma 4 layer's MLP"),

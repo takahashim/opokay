@@ -507,6 +507,19 @@ impl GpuBackend {
     ) -> Option<Tensor> {
         self.g().gemma_tail(x, m, e, ws, scale, next, eps)
     }
+    /// `x = (x + rmsnorm(d, w)) * scale`, and with `next` returns `rmsnorm(x, next)` (see
+    /// `opokay_model::QwenOps::add_normed_scaled`).
+    pub fn add_norm_scale(
+        &mut self,
+        x: &mut Tensor,
+        d: &Tensor,
+        w: &Weight,
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        self.g().add_norm_scale(x, d, w, scale, next, eps)
+    }
     /// `x · wᵀ`.
     pub fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let gemv = self.gemv;

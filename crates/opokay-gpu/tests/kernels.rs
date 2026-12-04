@@ -195,6 +195,47 @@ fn add_norm_matches_host() {
     }
 }
 
+/// `add_norm_scale` (the ends of a Gemma 4 layer: `x = (x + rmsnorm(d, w)) * scale`, then the
+/// next layer's norm) against the host, and the same bits as its steps one by one.
+#[test]
+#[ignore]
+fn add_norm_scale_matches_its_steps() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let eps = 1e-6f32;
+    let norm = |v: &[f32]| 1.0 / (v.iter().map(|a| a * a).sum::<f32>() / v.len() as f32 + eps).sqrt();
+    for cols in [64, 2560, 4352] {
+        for (scale, next) in [(1.0f32, false), (0.37, true), (1.0, true), (0.5, false)] {
+            let rows = 3;
+            let x = values(rows * cols, cols as u64 + 7);
+            let d = values(rows * cols, cols as u64 + 8);
+            let (w, nw) = (values(cols, 5), values(cols, 6));
+            let ((fx, fh), (sx, sh)) = gpu.debug_add_norm_scale(&x, &d, rows, &w, scale, next.then_some(&nw[..]), eps);
+            assert_eq!(fh.is_some(), next);
+            let what = format!("cols={cols} scale={scale} next={next}");
+            let same = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(p, q)| p.to_bits() == q.to_bits()).count();
+            assert_eq!(same(&fx, &sx), fx.len(), "x {what}: not the steps' bits");
+            if let (Some(fh), Some(sh)) = (&fh, &sh) {
+                assert_eq!(same(fh, sh), fh.len(), "h {what}: not the steps' bits");
+            }
+            for r in 0..rows {
+                let row = r * cols..(r + 1) * cols;
+                let r1 = norm(&d[row.clone()]);
+                let wx: Vec<f32> =
+                    (0..cols).map(|i| (x[r * cols + i] + (1.0 + w[i]) * (d[r * cols + i] * r1)) * scale).collect();
+                let r2 = norm(&wx);
+                for i in 0..cols {
+                    let ex = (fx[r * cols + i] - wx[i]).abs();
+                    assert!(ex <= 1e-4 * wx[i].abs().max(1.0), "x {what} row {r} [{i}]");
+                    if let Some(fh) = &fh {
+                        let wh = (1.0 + nw[i]) * (wx[i] * r2);
+                        assert!((fh[r * cols + i] - wh).abs() <= 1e-4 * wh.abs().max(1.0), "h {what} row {r} [{i}]");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Random but valid GGML blocks for an `[n, k]` matrix of type `t` (scales kept small so
 /// the products stay in a sane range).
 fn ggml_blocks(t: GgmlType, n: usize, k: usize, seed: u64) -> Vec<u8> {
@@ -304,7 +345,7 @@ fn gelu_glu_matches_host() {
     for dtype in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K] {
         let bytes = ggml_blocks(dtype, n, k, 5);
         let wd = opokay_core::ggml::dequantize(dtype, &bytes, n * k);
-        for t in [1, 5, 20, 70, 150] {
+        for t in [1, 3, 5, 16, 20, 70, 150] {
             let x = values(t * k, 41 + t as u64);
             let y = reference(&x, t, &wd, n, k, false);
             let h = n / 2;
@@ -367,6 +408,46 @@ fn gemm_glu_rows_do_not_depend_on_the_pass() {
             // (Metal's tanh against the host's)
             assert!(err < 1e-6, "{dtype:?} {kind:?}: err {err:e} of the largest from the product's gate and up");
         }
+    }
+}
+
+/// On gemv2 (16 rows a pass at most), a GELU GLU's row is the same bits whatever the pass's
+/// other rows (the scalar kernel and the simdgroup matrices alike), and its gate and up are
+/// those of the plain product.
+#[test]
+#[ignore]
+fn gemv2_gelu_glu_rows_do_not_depend_on_the_pass() {
+    let mut gpu = GpuBackend::new().unwrap();
+    if !gpu.caps().msl {
+        eprintln!("not an Apple GPU; skipping");
+        return;
+    }
+    let (n, k) = (512, 2560);
+    let h = n / 2;
+    gpu.set_gemm(GemmKind::F32);
+    gpu.set_gemv(Gemv { planes: None, single_f32: false });
+    for dtype in [GgmlType::Q4_0, GgmlType::Q8_0] {
+        let bytes = ggml_blocks(dtype, n, k, 9);
+        let x = values(16 * k, 79);
+        let all = gpu.debug_matmul_ggml_gelu(&x, 16, dtype, &bytes, n, k);
+        for (r0, t) in [(0, 1), (5, 1), (2, 3), (4, 5), (8, 8)] {
+            let part = gpu.debug_matmul_ggml_gelu(&x[r0 * k..(r0 + t) * k], t, dtype, &bytes, n, k);
+            let same = part.iter().zip(&all[r0 * h..(r0 + t) * h]).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            assert_eq!(same, t * h, "{dtype:?} rows {r0}..{}: {same} of {} the same bits", r0 + t, t * h);
+        }
+        let gu = gpu.debug_matmul_ggml(&x, 16, dtype, &bytes, n, k, false);
+        let want: Vec<f32> = (0..16 * h)
+            .map(|idx| {
+                let (i, j) = (idx / h, idx % h);
+                let g = gu[i * n + j];
+                let z = (0.797_884_6 * (g + 0.044715 * g * g * g)).clamp(-10.0, 10.0);
+                0.5 * g * (1.0 + z.tanh()) * gu[i * n + h + j]
+            })
+            .collect();
+        let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        let err = opokay_core::max_abs_diff(&all, &want) / scale;
+        // (Metal's tanh against the host's)
+        assert!(err < 1e-6, "{dtype:?}: err {err:e} of the largest from the product's gate and up");
     }
 }
 

@@ -195,6 +195,24 @@ pub trait QwenOps {
         let dn = self.rmsnorm(d, wd, eps);
         self.add_rmsnorm(x, &dn, w, eps)
     }
+    /// `x = (x + rmsnorm(d, wd)) * scale`, and with `next` returns `rmsnorm(x, next)` (the
+    /// ends of a Gemma 4 layer's MLP and per-layer input; a GPU takes it in one kernel).
+    fn add_normed_scaled(
+        &mut self,
+        x: &mut Self::Tensor,
+        d: &Self::Tensor,
+        wd: &Self::Weight,
+        scale: f32,
+        next: Option<&Self::Weight>,
+        eps: f32,
+    ) -> Option<Self::Tensor> {
+        let dn = self.rmsnorm(d, wd, eps);
+        self.add_assign(x, &dn);
+        if scale != 1.0 {
+            self.scale(x, scale);
+        }
+        next.map(|w| self.rmsnorm(x, w, eps))
+    }
     /// The end of a Gemma 4 layer: `x = (x + rmsnorm(rmsnorm(m, wm) + rmsnorm(e, we), wp)) *
     /// scale`, and with `next` returns `rmsnorm(x, next)` (the next layer's input).
     #[allow(clippy::too_many_arguments)]

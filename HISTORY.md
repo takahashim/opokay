@@ -3396,3 +3396,26 @@ decode 2.6e-3 / 1.6e-2 / 1.9e-2 / 1.6e-2。`qwen_vs_cpu` の 15 本すべてが 
   load の揺れ (同じ 1 行のパスが 39.5 ms から 81.8 ms に) より差が小さく、言えない。
 
 **残り**: 会話と要約での壁時計の差 (静かなときに)。780M での確認 (Qwen3.5 で MTP を読まないときもこの経路に入る)。
+
+### 8.110 E4B のデコードの小さな演算の融合と、GELU を gemv2 の書き出しに (2026-12-04)
+
+8.98 の計画の段階 2 の D3 と D1。8.98 の切り分けで、デコードの差のうち行列以外が 2〜4 ms あった。
+
+**D3 小さな演算の融合**: E4B の密な層は、MLP の終わりに `x += rmsnorm(m, post)` (rmsnorm と add の 2 回)、層の終わりに
+`x += rmsnorm(e, pl.post)`、`x *= out_scale`、次の層の入力の norm (4 回) と、1 層で 6 回のディスパッチをしていた。
+`QwenOps::add_normed_scaled(x, d, wd, scale, next)` (`x = (x + rmsnorm(d, wd)) * scale`、`next` があれば `rmsnorm(x, next)` を返す) に
+まとめた。既定の実装は今までの組み合わせのままで (CPU と 780M はこれ)、Apple の GPU (`msl_small`) だけ 1 つの MSL のカーネル
+`add_norm_scale_msl` にする。1 層 2 回、42 層で 1 トークン 168 回のディスパッチが減る。
+- カーネルは rmsnorm のカーネルと同じ順で足し、`dn` を作ってから `x + dn`、`scale` が 1 でなければ掛ける (`#pragma METAL fp
+  contract(off)` で積和の融合を止める)。テスト `add_norm_scale_matches_its_steps` で、1 つずつの rmsnorm、add、scale、rmsnorm と
+  ビット単位で同じ (wgpu の Metal と直接の Metal、幅 64 / 2560 / 4352)。なので E4B の logits は D3 では変わらないはず。
+
+**D1 GELU を gemv2 の書き出しに**: 16 行までのパスの GLU は、gemv2 が SiLU だけを書けたので、Gemma 4 では積のあとに
+`gelu_glu` を別に出していた。`msl::Gemv2::glu` を `Option<GluAct>` にし、スカラー、Q4_0、行列の 3 つのカーネルで `act(gate) * up`
+を書く (式は `msl::gemm` と共通の `GluAct::expr`、tanh の引数は ±10 に収める)。
+- テスト `gemv2_gelu_glu_rows_do_not_depend_on_the_pass`: 16 行のパスの行と、1 / 3 / 5 / 8 行のパスの同じ行がビット単位で同じ
+  (Q4_0、Q8_0)。積の gate と up からホストで GELU を取った値と、最大値に対して 1e-6 未満。`gelu_glu_matches_host` に 3 行と 16 行を足した。
+- 値の変化: 16 行までのパスの GELU が WGSL の `gelu_glu` (wgpu の Metal では fast math の tanh) から MSL の tanh に変わる。プリフィルの
+  `msl::gemm` の GLU と同じ式になる。
+
+**残り**: E4B での速さ (デコード、`qwen_timing` を前と交互に) と、`qwen_vs_cpu` と llama.cpp との出力の一致。マシンが空いてから。
