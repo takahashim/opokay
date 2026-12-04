@@ -7,16 +7,19 @@ use super::{PRELUDE, header};
 use crate::Format;
 use crate::device::AppleTuning;
 
-/// Whether [`gemv2`] has a kernel for `f`. Not Q4 (Q4_0), which `msl::gemm` reads: its
-/// single-row passes are faster on `gemv_f32` (M2, Gemma 4 E4B, a 20480x2560 matrix: 371 µs
-/// against gemv2's 430; HISTORY 8.96).
+/// Whether [`gemv2`] has a kernel for `f`.
 pub(crate) fn gemv2_reads(f: Format) -> bool {
-    f != Format::Q4 && access(f).is_some()
+    access(f).is_some()
 }
 
 /// Simdgroups per threadgroup of the scalar [`gemv2`] kernel (4 outputs a simdgroup, or 2
 /// intermediate outputs with `glu`).
 const GEMV2_SGS: usize = 2;
+
+/// The most rows Q4_0's scalar kernel takes (M2, a 20480x2560 matrix, µs a pass of 1 / 2 / 3
+/// / 4 rows: 380 / 350 / 530 / 1260, the sums of 4 rows no longer in registers; the matrix
+/// kernel takes 8 rows in the time of 4).
+const Q4_SCALAR_MAX: usize = 3;
 
 /// A [`gemv2`] kernel: `t` rows, with `glu`, in the scalar kernel or on simdgroup matrices
 /// of `tiles` weight tiles a simdgroup.
@@ -29,9 +32,11 @@ pub(crate) struct Gemv2 {
 }
 
 impl Gemv2 {
-    /// The kernel for `t` rows with `apple`'s sizes.
-    pub(crate) fn for_rows(t: usize, glu: bool, apple: &AppleTuning) -> Self {
-        let tiles = (t > apple.gemv2_scalar_max).then(|| apple.gemv2_tiles[usize::from(t > 8)]);
+    /// The kernel for `t` rows of a matrix of `f` with `apple`'s sizes: the scalar kernel for
+    /// up to `gemv2_scalar_max` rows (Q4_0: [`Q4_SCALAR_MAX`]), then simdgroup matrices.
+    pub(crate) fn for_rows(t: usize, glu: bool, apple: &AppleTuning, f: Format) -> Self {
+        let scalar_max = if f == Format::Q4 { Q4_SCALAR_MAX } else { apple.gemv2_scalar_max };
+        let tiles = (t > scalar_max).then(|| apple.gemv2_tiles[usize::from(t > 8)]);
         debug_assert!(tiles.is_none_or(|nt| nt >= 2 && nt % 2 == 0), "gemv2 weight tiles must be even");
         Gemv2 { t, glu, tiles }
     }
@@ -69,6 +74,9 @@ impl Gemv2 {
 /// accumulate of 8x8 matrices is an `fma` chain over k = 0..7 from the accumulator, bit
 /// for bit (HISTORY.md 12.8), which makes the two kernels agree.
 ///
+/// Q4_0 has kernels of its own in both shapes (`gemv2_q4`, and `gemv2_matrix` with `q4`), with
+/// another arithmetic, cheaper per weight, that the two again share.
+///
 /// Bindings: 0 `y [T][N]`, 1 `x [T][K]`, 2 and 3 the weights (decode layout). Immediates:
 /// N (the intermediate size with `glu`), K, T, first row. Needs K % 32 == 0.
 fn gemv2(f: Format, k: Gemv2) -> Option<String> {
@@ -77,8 +85,9 @@ fn gemv2(f: Format, k: Gemv2) -> Option<String> {
     s.push_str(PRELUDE);
     s.push_str(&super::fill_pads(acc));
     match k.tiles {
+        None if f == Format::Q4 => gemv2_q4(&mut s, k.t, k.glu),
         None => gemv2_scalar(&mut s, k.t, k.glu),
-        Some(nt) => gemv2_matrix(&mut s, k.t.div_ceil(8), nt, k.glu),
+        Some(nt) => gemv2_matrix(&mut s, k.t.div_ceil(8), nt, k.glu, f == Format::Q4),
     }
     Some(s)
 }
@@ -169,7 +178,148 @@ kernel void k0(constant P& p [[buffer(0)]],
     }
 }
 
-fn gemv2_matrix(s: &mut String, rt: usize, nt: usize, glu: bool) {
+/// The scalar kernel of Q4_0. Its arithmetic, which the matrix kernel repeats: K is cut into
+/// blocks of 16 values (2 words of nibbles); block `b` belongs to slice `b % 32`, whose sum
+/// starts from 0 and takes each of its blocks in order as `fma(s, fma(-8, u, c), sum)`, with
+/// `s` the block's scale, `c` the `fma` chain from 0 over the 16 nibbles `q` as they are
+/// (`fma(q, x, c)`) and `u` the 16 values of the pass's row added in order. That is `s (sum q
+/// x - 8 sum x)`: a weight costs a shift, a mask, a conversion and an `fma`, where decoding it
+/// first takes a subtraction and a multiplication more, and `u` is shared by the weight rows
+/// (the idea of llama.cpp's `kernel_mul_mv_q4_0_f32`). The slices are added in pairs `2 m`,
+/// `2 m + 1`, then as `((p0 + p8) + (p4 + p12)) + ..` (lanes `^ 16`, `^ 8`, `^ 4`, `^ 2`).
+///
+/// A simdgroup takes 4 weight rows (with `glu` 2 gate rows and their up rows), and each lane
+/// a slice of all 4.
+/// (M2, 1 row, 20480x2560 / 2560x10240 / 2048x2560: 359 / 175 / 30 µs, `gemv_f32` 393 / 197 /
+/// 37, about the 85 to 90 GB/s that Q8_0 and Q6_K read at. Masks in place of the shifts, on
+/// values scaled by their nibble's place once for the 4 weight rows, gave 342 to 384 / 167 /
+/// 29 and 3 rows 681 against 524; the nibbles read as bytes, and 8 or 16 weight rows a
+/// simdgroup, the same. HISTORY 8.97)
+fn gemv2_q4(s: &mut String, t: usize, glu: bool) {
+    write!(
+        s,
+        "
+#define FOR_UNROLL _Pragma(\"clang loop unroll(full)\") for
+constant constexpr uint T = {t}u;
+kernel void k0(constant P& p [[buffer(0)]],
+               device float* y [[buffer(1)]],
+               device const float* x [[buffer(2)]],
+               device const uint* wq [[buffer(3)]],
+               device const uint* wsc [[buffer(4)]],
+               uint3 wg [[threadgroup_position_in_grid]],
+               uint3 nw [[threadgroups_per_grid]],
+               uint sg [[simdgroup_index_in_threadgroup]],
+               uint lane [[thread_index_in_simdgroup]]) {{
+    const uint group = (wg.y * nw.x + wg.x) * {GEMV2_SGS}u + sg;
+    uint out[4];
+    uint row[4];
+",
+    )
+    .unwrap();
+    if glu {
+        s.push_str(
+            "    FOR_UNROLL (uint r = 0; r < 4; r++) {
+        out[r] = group * 2u + r % 2u;  // the intermediate output
+        row[r] = (r >= 2u ? p.n : 0u) + min(out[r], p.n - 1u);
+    }
+",
+        );
+    } else {
+        s.push_str(
+            "    FOR_UNROLL (uint r = 0; r < 4; r++) {
+        out[r] = group * 4u + r;
+        row[r] = min(out[r], p.n - 1u);
+    }
+",
+        );
+    }
+    s.push_str(
+        "    device const half* sc[4];
+    device const uint2* qv[4];
+    FOR_UNROLL (uint r = 0; r < 4; r++) {
+        sc[r] = (device const half*)wsc + row[r] * sstride(p.k / 32u);
+        qv[r] = (device const uint2*)(wq + row[r] * qstride(p.k / 8u));
+    }
+    float tot[4][T];
+    FOR_UNROLL (uint r = 0; r < 4; r++) {
+        FOR_UNROLL (uint j = 0; j < T; j++) { tot[r][j] = 0.0f; }
+    }
+    for (uint b = lane; b < p.k / 16u; b += 32u) {
+        float u[T];
+        FOR_UNROLL (uint j = 0; j < T; j++) {
+            device const float* xv = x + (p.r0 + j) * p.k + 16u * b;
+            float a = 0.0f;
+            FOR_UNROLL (uint i = 0; i < 16; i++) { a += xv[i]; }
+            u[j] = a;
+        }
+        FOR_UNROLL (uint r = 0; r < 4; r++) {
+            const float sv = float(sc[r][b / 2u]);
+            const uint2 w = qv[r][b];
+            float q[16];
+            FOR_UNROLL (uint i = 0; i < 8; i++) {
+                q[i] = float((w.x >> (4u * i)) & 15u);
+                q[8u + i] = float((w.y >> (4u * i)) & 15u);
+            }
+            FOR_UNROLL (uint j = 0; j < T; j++) {
+                device const float* xv = x + (p.r0 + j) * p.k + 16u * b;
+                float c = 0.0f;
+                FOR_UNROLL (uint i = 0; i < 16; i++) { c = fma(q[i], xv[i], c); }
+                tot[r][j] = fma(sv, fma(-8.0f, u[j], c), tot[r][j]);
+            }
+        }
+    }
+    FOR_UNROLL (uint r = 0; r < 4; r++) {
+        FOR_UNROLL (uint j = 0; j < T; j++) {
+            float v = tot[r][j];
+            v += simd_shuffle_xor(v, ushort(1));
+            v += simd_shuffle_xor(v, ushort(16));
+            v += simd_shuffle_xor(v, ushort(8));
+            v += simd_shuffle_xor(v, ushort(4));
+            v += simd_shuffle_xor(v, ushort(2));
+            tot[r][j] = v;
+        }
+    }
+    if (lane != 0u) { return; }
+",
+    );
+    if glu {
+        s.push_str(
+            "    FOR_UNROLL (uint r = 0; r < 2; r++) {
+        if (out[r] < p.n) {
+            FOR_UNROLL (uint j = 0; j < T; j++) {
+                const float g = tot[r][j];
+                y[(p.r0 + j) * p.n + out[r]] = g / (1.0f + exp(-g)) * tot[r + 2u][j];
+            }
+        }
+    }
+}
+",
+        );
+    } else {
+        s.push_str(
+            "    FOR_UNROLL (uint r = 0; r < 4; r++) {
+        if (out[r] < p.n) {
+            FOR_UNROLL (uint j = 0; j < T; j++) { y[(p.r0 + j) * p.n + out[r]] = tot[r][j]; }
+        }
+    }
+}
+",
+        );
+    }
+}
+
+/// The matrix kernel: `rt` tiles of 8 rows of the pass, `nt` tiles of 8 weight rows a
+/// simdgroup, a slice of K a simdgroup.
+///
+/// With `q4` (Q4_0) it repeats `gemv2_q4`'s arithmetic: simdgroup `g` takes the chunks of 32
+/// values `g, g + 8, ..`, which are the blocks of slices `2 g`, `2 g + 1` and, every other
+/// turn, `2 g + 16`, `2 g + 17`. A block is two multiply-accumulates from 0 (one per word of
+/// 8 nibbles: the `fma` chain over its 16 values), with the nibbles as they are in A, and two
+/// more with ones in A for the sums of the pass rows' values; the lanes then take `fma(s,
+/// fma(-8, u, c), sum)` on their elements. That is `nt + 1` multiplies where the other
+/// formats take `nt`, and still less than decoding the weights (M2, 20480x2560, 8 / 16 rows:
+/// 860 / 1660 µs, `gemv_f32` 1144 / 1933).
+fn gemv2_matrix(s: &mut String, rt: usize, nt: usize, glu: bool, q4: bool) {
     write!(
         s,
         "
@@ -211,8 +361,90 @@ kernel void k0(constant P& p [[buffer(0)]],
 ",
         );
     }
-    s.push_str(
-        "    // B: the values 4 fm .. 4 fm + 3 of each chunk for the lane's two pass rows.
+    if q4 {
+        s.push_str(
+            r#"    // B: value fm of each word of 8 for the lane's two pass rows.
+    device const float* xp[RT][2];
+    bool xok[RT][2];
+    FOR_UNROLL (uint r = 0; r < RT; r++) {
+        FOR_UNROLL (uint e = 0; e < 2u; e++) {
+            const uint row = 8u * r + fn + e;
+            xok[r][e] = row < p.t;
+            xp[r][e] = x + (p.r0 + min(row, p.t - 1u)) * p.k + fm;
+        }
+    }
+    device const half* sc[NT];
+    device const uint* qw[NT];
+    FOR_UNROLL (uint t = 0; t < NT; t++) {
+        sc[t] = (device const half*)wsc + wr[t] * sstride(p.k / 32u);
+        qw[t] = wq + wr[t] * qstride(p.k / 8u);
+    }
+    // The sums of the 4 slices of blocks this simdgroup takes: [turn][block of the chunk].
+    float tot[2][2][NT][RT][2];
+    FOR_UNROLL (uint a = 0; a < 2u; a++) {
+        FOR_UNROLL (uint h = 0; h < 2u; h++) {
+            FOR_UNROLL (uint t = 0; t < NT; t++) {
+                FOR_UNROLL (uint r = 0; r < RT; r++) { tot[a][h][t][r][0] = 0.0f; tot[a][h][t][r][1] = 0.0f; }
+            }
+        }
+    }
+    const simdgroup_float8x8 ones = make_filled_simdgroup_matrix<float, 8>(1.0f);
+    for (uint c0 = sg; c0 < p.k / 32u; c0 += 16u) {
+        FOR_UNROLL (uint a = 0; a < 2u; a++) {
+            const uint ch = c0 + 8u * a;
+            if (ch < p.k / 32u) {
+                float sv[NT];
+                FOR_UNROLL (uint t = 0; t < NT; t++) { sv[t] = float(sc[t][ch]); }
+                FOR_UNROLL (uint h = 0; h < 2u; h++) {
+                    // The block's chains over its 16 values: the nibbles as they are in A, and
+                    // ones for the sum of the pass rows' values.
+                    simdgroup_float8x8 cm[NT][RT];
+                    simdgroup_float8x8 um[RT];
+                    FOR_UNROLL (uint r = 0; r < RT; r++) {
+                        um[r] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                        FOR_UNROLL (uint t = 0; t < NT; t++) { cm[t][r] = make_filled_simdgroup_matrix<float, 8>(0.0f); }
+                    }
+                    FOR_UNROLL (uint w = 0; w < 2u; w++) {
+                        const uint word = 4u * ch + 2u * h + w;
+                        simdgroup_float8x8 mb[RT];
+                        FOR_UNROLL (uint r = 0; r < RT; r++) {
+                            mb[r].thread_elements()[0] = xok[r][0] ? xp[r][0][8u * word] : 0.0f;
+                            mb[r].thread_elements()[1] = xok[r][1] ? xp[r][1][8u * word] : 0.0f;
+                            simdgroup_multiply_accumulate(um[r], ones, mb[r], um[r]);
+                        }
+                        FOR_UNROLL (uint t = 0; t < NT; t++) {
+                            const uint q = qw[t][word] >> (4u * fn);
+                            simdgroup_float8x8 ma;
+                            ma.thread_elements()[0] = float(q & 15u);
+                            ma.thread_elements()[1] = float((q >> 4u) & 15u);
+                            FOR_UNROLL (uint r = 0; r < RT; r++) { simdgroup_multiply_accumulate(cm[t][r], ma, mb[r], cm[t][r]); }
+                        }
+                    }
+                    FOR_UNROLL (uint t = 0; t < NT; t++) {
+                        FOR_UNROLL (uint r = 0; r < RT; r++) {
+                            FOR_UNROLL (uint e = 0; e < 2u; e++) {
+                                const float d = fma(-8.0f, um[r].thread_elements()[e], cm[t][r].thread_elements()[e]);
+                                tot[a][h][t][r][e] = fma(sv[t], d, tot[a][h][t][r][e]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FOR_UNROLL (uint t = 0; t < NT; t++) {
+        FOR_UNROLL (uint r = 0; r < RT; r++) {
+            threadgroup float* o = red + ((sg * NT + t) * RT + r) * 64u + 8u * fm + fn;
+            FOR_UNROLL (uint e = 0; e < 2u; e++) {
+                o[e] = (tot[0][0][t][r][e] + tot[0][1][t][r][e]) + (tot[1][0][t][r][e] + tot[1][1][t][r][e]);
+            }
+        }
+    }
+"#,
+        );
+    } else {
+        s.push_str(
+            "    // B: the values 4 fm .. 4 fm + 3 of each chunk for the lane's two pass rows.
     device const float4* xb[RT][2];
     bool xok[RT][2];
     FOR_UNROLL (uint r = 0; r < RT; r++) {
@@ -258,7 +490,11 @@ kernel void k0(constant P& p [[buffer(0)]],
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+",
+        );
+    }
+    s.push_str(
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);
     // Element (i, j) of tile (t, r) is weight row 8 t + i, pass row 8 r + j.
 #define SL(q, i) red[(q) * NT * RT * 64u + (i)]
 #define SUM(i) (((SL(0, i) + SL(4, i)) + (SL(2, i) + SL(6, i))) + ((SL(1, i) + SL(5, i)) + (SL(3, i) + SL(7, i))))

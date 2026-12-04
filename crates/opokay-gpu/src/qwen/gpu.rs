@@ -136,6 +136,7 @@ impl QwenGpu {
     fn layer_kernels(&self, cfg: &Config) -> Vec<KernelId> {
         let f16 = self.kv_f16;
         let caps = self.gpu.g().caps.clone();
+        let apple = self.gpu.g().tuning.apple;
         let coop =
             |hd: usize| caps.subgroups && f16 && self.coop_attention && attn_coop(&caps) && (hd == 256 || hd == 512);
         let mut ids = Vec::new();
@@ -158,6 +159,11 @@ impl QwenGpu {
                 if coop(hd) {
                     add(KernelId::QwVTail);
                     add(KernelId::QwAttnCoop { hd });
+                }
+                let g = cfg.num_heads / nkv;
+                if f16 && self.coop_attention && caps.msl && apple.attn_msl && crate::msl::attn_takes(hd, g) {
+                    add(KernelId::QwVTail);
+                    add(KernelId::QwAttnMsl(crate::msl::Attn::new(hd, g, apple.attn_msl_heads, apple.attn_msl_rows)));
                 }
             }
         } else {
@@ -261,6 +267,29 @@ impl QwenGpu {
                 &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles, qh.buf()],
                 &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
                 (nh as u32, n_tiles),
+            );
+            return o;
+        }
+        // Apple GPUs: the same on Metal's 8x8 simdgroup matrices, in MSL (it gives the keys
+        // that do not count probability 0 by a select, so only V's tail is zeroed).
+        if t > TILE_MIN_ROWS
+            && store.kv.f16
+            && self.coop_attention
+            && g.caps.msl
+            && g.tuning.apple.attn_msl
+            && !attn_matrices_off()
+            && crate::msl::attn_takes(hd, nh / nkv)
+        {
+            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
+            let runs = g.meta_buf(MetaBuf::QwRuns);
+            g.dispatch(KernelId::QwVTail, &[&vc, &rows, &runs, &pages], &[(kvd / 2) as u32, 0], (self.runs as u32, 1));
+            let a = g.tuning.apple;
+            let k = crate::msl::Attn::new(hd, nh / nkv, a.attn_msl_heads, a.attn_msl_rows);
+            g.dispatch(
+                KernelId::QwAttnMsl(k),
+                &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles],
+                &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
+                (k.head_groups(nh) as u32, n_tiles * k.parts() as u32),
             );
             return o;
         }

@@ -1,7 +1,7 @@
 //! Times a qwen35 prefill and decode on the GPU, and prints the greedy continuation of a
 //! short prompt so that the output can be eyeballed.
 //!
-//! `cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4] [--kv-f32] [--two-stage] [--sync-chunks] [--rows N,M,..]`
+//! `cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm KIND] [--output q4] [--kv-f32] [--two-stage] [--sync-chunks] [--rows N,M,..] [--steps N]`
 //!
 //! By default the matrices keep a GGUF file's format (a checkpoint's bf16 becomes Q8) and
 //! the device's tuned kernels run; `--f32` keeps bf16 and runs the f32 GEMM and GEMV, as
@@ -22,7 +22,8 @@ fn main() {
         .iter()
         .enumerate()
         .filter(|(i, a)| {
-            !a.starts_with("--") && (*i == 0 || !["--gemm", "--output", "--rows"].contains(&args[i - 1].as_str()))
+            !a.starts_with("--")
+                && (*i == 0 || !["--gemm", "--output", "--rows", "--steps"].contains(&args[i - 1].as_str()))
         })
         .map(|(_, a)| a);
     let path = std::path::PathBuf::from(pos.next().expect("model directory or GGUF file"));
@@ -80,13 +81,14 @@ fn main() {
         model.forward(&mut st, &ids, false, false).unwrap().logits
     };
     let pre = t.elapsed().as_secs_f64();
-    let steps = 16;
+    // (`--steps N`: the decode steps to time; 0 leaves a profile with the prefill alone)
+    let steps: usize = args.iter().position(|a| a == "--steps").map_or(16, |i| args[i + 1].parse().unwrap());
     let t = Instant::now();
     for _ in 0..steps {
         let next = opokay_model::argmax(&logits);
         logits = model.forward(&mut st, &[next], false, false).unwrap().logits;
     }
-    let dec = t.elapsed().as_secs_f64() / steps as f64;
+    let dec = t.elapsed().as_secs_f64() / steps.max(1) as f64;
     // (`--rows N,M,..`: passes of that many rows after the prompt, as a verification of drafts
     // takes, against one row)
     if let Some(i) = args.iter().position(|a| a == "--rows") {

@@ -611,3 +611,65 @@ fn gemm_int_timing() {
         eprintln!("{dtype:?} {n}x{k}, {t} rows: {:.2} ms, {:.2} TOPS", s * 1e3, 2.0 * (n * k * t) as f64 / s / 1e12);
     }
 }
+
+/// The matrix GEMM's speed on Gemma 4 E4B's and Qwen3.5-9B's matrices (512 rows), f32 and
+/// f16 tiles in turns: T MAC/s per shape. `GEMM_ROUNDS` turns (2).
+#[test]
+#[ignore]
+fn gemm_coop_timing() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let t = 512;
+    let rounds: usize = std::env::var("GEMM_ROUNDS").ok().map_or(2, |v| v.parse().unwrap());
+    for (dtype, n, k) in [
+        (GgmlType::Q4_0, 20480, 2560),
+        (GgmlType::Q4_0, 2560, 10240),
+        (GgmlType::Q4_0, 2048, 2560),
+        (GgmlType::Q4K, 24576, 4096),
+        (GgmlType::Q8_0, 2048, 2560),
+    ] {
+        let bytes = ggml_blocks(dtype, n, k, 9);
+        let x = values(t * k, 31);
+        for _ in 0..rounds {
+            for kind in [GemmKind::Coop, GemmKind::CoopF16] {
+                gpu.set_gemm(kind);
+                let s = gpu.debug_matmul_ggml_timing(&x, t, dtype, &bytes, n, k, 20);
+                eprintln!(
+                    "{dtype:?} {n}x{k}, {t} rows, {kind:?}: {:.2} ms, {:.2} T MAC/s",
+                    s * 1e3,
+                    (n * k * t) as f64 / s / 1e12
+                );
+            }
+        }
+    }
+}
+
+/// A decode step's matrices of Gemma 4 E4B and Qwen3.5-9B (1 row, and `GEMV_ROWS` more
+/// row counts): µs a pass and the bytes of weights read a second.
+#[test]
+#[ignore]
+fn gemv_single_timing() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let rows: Vec<usize> =
+        std::env::var("GEMV_ROWS").map_or(vec![1], |v| v.split(',').map(|r| r.parse().unwrap()).collect());
+    for (dtype, n, k) in [
+        (GgmlType::Q4_0, 20480, 2560),
+        (GgmlType::Q4_0, 2560, 10240),
+        (GgmlType::Q4_0, 2048, 2560),
+        (GgmlType::Q4_0, 512, 2560),
+        (GgmlType::Q4K, 24576, 4096),
+        (GgmlType::Q6K, 65536, 2560),
+        (GgmlType::Q8_0, 20480, 2560),
+    ] {
+        let bytes = ggml_blocks(dtype, n, k, 9);
+        for &t in &rows {
+            let x = values(t * k, 31);
+            let s = gpu.debug_matmul_ggml_timing(&x, t, dtype, &bytes, n, k, 300);
+            eprintln!(
+                "{dtype:?} {n}x{k}, {t} rows: {:.0} us, {:.1} GB/s, {:.0} G MAC/s",
+                s * 1e6,
+                bytes.len() as f64 / s / 1e9,
+                (n * k * t) as f64 / s / 1e9
+            );
+        }
+    }
+}

@@ -73,8 +73,8 @@ pub(crate) fn matmul(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> M
         MatmulPlan::GemvInt { planes, inline } => s.gemv_int(planes, inline, false, tuning),
         MatmulPlan::GemmInt { planes } => s.gemm_int(planes),
         MatmulPlan::GemvF32 => s.gemv_f32(false, tuning),
-        MatmulPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, false, apple)),
-        MatmulPlan::GemmMsl { f16, gemv2 } => s.pieces(&plan::gemm_msl_pieces(t, f16, gemv2, apple)),
+        MatmulPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, false, apple, fmt)),
+        MatmulPlan::GemmMsl { f16, gemv2 } => s.pieces(&plan::gemm_msl_pieces(t, f16, gemv2, apple, fmt)),
         MatmulPlan::GemvMulti { first } => {
             let groups = grid(n.div_ceil(8 * tuning.gemvm_rows) as u32);
             for (r0, rows) in [(0, first), (first, t - first)] {
@@ -92,7 +92,7 @@ pub(crate) fn matmul(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> M
         MatmulPlan::GemmCoop { gemv2_rest } => {
             // The rows past the last whole tile go to gemv2.
             let tiled = t - gemv2_rest;
-            s.pieces(&plan::gemv2_pieces(tiled, gemv2_rest, false, apple));
+            s.pieces(&plan::gemv2_pieces(tiled, gemv2_rest, false, apple, fmt));
             if tiled > 0 {
                 // (`gemm_coop8` reads the decode layout: it decodes through `load16`)
                 let layout = if caps.coop_size == 8 { Layout::Decode } else { Layout::Prefill };
@@ -117,7 +117,7 @@ pub(crate) fn glu(case: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> Opti
     match case.plan_glu(caps, tuning) {
         GluPlan::GemvInt { planes, inline } => s.gemv_int(planes, inline, true, tuning),
         GluPlan::GemvF32 => s.gemv_f32(true, tuning),
-        GluPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, true, &tuning.apple)),
+        GluPlan::Gemv2 => s.pieces(&plan::gemv2_pieces(0, t, true, &tuning.apple, fmt)),
         GluPlan::Glu1 => {
             // (for Q4 the block variant `GLU_32` measured slower: 174 vs 138 us on 12288x1536)
             let groups = grid(inter.div_ceil(4) as u32);

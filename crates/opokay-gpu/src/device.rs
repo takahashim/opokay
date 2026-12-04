@@ -181,7 +181,8 @@ pub struct AppleTuning {
     /// `gemv_f32`.
     pub gemv2: bool,
     /// The most rows gemv2 takes in its scalar kernel; more go to simdgroup matrices (M2,
-    /// 2B Q4_K_M, 2 rows: scalar 26.2 ms, matrices 34.7).
+    /// 2B Q4_K_M, 2 rows: scalar 26.2 ms, matrices 34.7). Q4_0's kernels have their own
+    /// (`msl::gemv2`).
     pub gemv2_scalar_max: usize,
     /// Weight tiles of 8 rows a simdgroup of gemv2's matrix kernel takes, for passes of
     /// up to 8 and up to 16 rows (16 rows with 4: 1470 ms, registers spill). Even and at
@@ -291,7 +292,12 @@ impl Tuning {
                 // The 8x8 matrix GEMM in f32: 2.1x the f32 GEMM (256 rows 1744 -> 809 ms),
                 // and a whole 64-row tile (32 rows: 197 ms) costs less than two 16-row
                 // f32 GEMVs (17 rows: 246 ms), so passes of more than 16 rows take it.
-                t.gemm = GemmKind::Coop;
+                // With `msl::gemm` the tiles are f16 (the weights and the activations
+                // rounded to half, the sums f32), as llama.cpp's: the time is the matrix
+                // multiplies', and half operands take 11% less (M2, 512 rows, Q4_0
+                // 20480x2560: 21.9 -> 19.5 ms, 1.23 -> 1.37 T MAC/s; without the multiplies
+                // 5.3 ms. HISTORY 8.97). `--gemm coop` keeps f32 tiles.
+                t.gemm = GemmKind::CoopF16;
                 t.multi_split_max_rows = GEMVM_MAX_T;
             }
         }

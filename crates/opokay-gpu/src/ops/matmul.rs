@@ -42,7 +42,7 @@ impl Gpu {
             let xt = g.tensor(rows, k);
             g.rec.dev.write(xt.buf(), 0, bytemuck::cast_slice(&x[r0 * k..(r0 + rows) * k]));
             let case = MatmulCase { t: rows, n, k, fmt: m.fmt, gemm: g.gemm, gemv: Gemv::F32 };
-            let pieces = crate::plan::gemv2_pieces(0, rows, false, &g.tuning.apple);
+            let pieces = crate::plan::gemv2_pieces(0, rows, false, &g.tuning.apple, m.fmt);
             let y = g.record(&xt, &m, &steps::of_pieces(&case, &pieces));
             g.to_host(&y)
         };

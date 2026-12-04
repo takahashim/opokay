@@ -167,6 +167,10 @@ fn two_sequences_in_one_pass_match_alone() {
 }
 
 /// A prompt longer than `Model::chunk` is fed in pieces, with the result of one pass.
+/// (With the tuned kernels the matrix products round the activations, to half on Apple GPUs,
+/// and the per-row attention sums a row's keys in spans that depend on the pass's rows: a
+/// last bit there moves a rounded value. Gemma 4 E4B on an M2 with an f32 KV: 4.1e-4, and
+/// the same bits with the f16 KV of the default, whose prefill attention does not split.)
 #[test]
 #[ignore]
 fn chunked_prefill_matches_one_pass() {
@@ -185,7 +189,8 @@ fn chunked_prefill_matches_one_pass() {
     let (one, pieces) = (run(&mut g, 512), run(&mut g, 100));
     let e = rel(&pieces, &one);
     eprintln!("chunks of 100 vs one pass: logits rel err {e:.2e}");
-    assert!(e < 1e-4, "{e:.2e}");
+    let tol = if tuned() { 1e-3 } else { 1e-4 };
+    assert!(e < tol, "{e:.2e}");
 }
 
 /// Decoding after a long prompt (the attention's keys split over several workgroups, the

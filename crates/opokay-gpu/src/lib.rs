@@ -461,6 +461,9 @@ impl GpuBackend {
     /// A table whose rows `lookup` reads from the file (it is not uploaded).
     pub fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
         anyhow::ensure!(t.shape.len() == 2, "a lookup table is a matrix, not {:?}", t.shape);
+        // (its rows are read from the file as passes ask for them: have the file's pages read
+        // now, or a first 512-row pass waits 60 to 90 ms for the disk)
+        t.prefetch();
         Ok(Weight::Lookup { t: t.clone() })
     }
     /// The rows of a `load_lookup` table of the pass's token ids.

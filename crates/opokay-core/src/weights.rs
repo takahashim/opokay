@@ -53,6 +53,25 @@ impl TensorRef {
         self.shape.iter().product()
     }
 
+    /// Reads the tensor's pages of a memory-mapped file in a thread of its own, so that they
+    /// are in memory when its rows are asked for (it does not wait for them). For a table whose
+    /// rows are read from the file as they are needed: a row first touched from the disk takes
+    /// 0.1 to 0.2 ms, and the hint alone (`madvise`) did not always bring the pages in (M2,
+    /// 512 rows of Gemma 4 E4B's per-layer table: 63 to 93 ms after another program had used
+    /// the memory, 3 to 7 ms with the pages there).
+    pub fn prefetch(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Backing::Mmap(m) = &self.backing {
+            #[cfg(unix)]
+            let _ = m.advise_range(memmap2::Advice::WillNeed, self.start, self.len);
+            let (m, start, len) = (m.clone(), self.start, self.len);
+            std::thread::spawn(move || {
+                let sum = m[start..start + len].iter().step_by(4096).fold(0u8, |a, &b| a.wrapping_add(b));
+                std::hint::black_box(sum);
+            });
+        }
+    }
+
     /// The first `rows` rows of a matrix, without copying (rows are contiguous). `None`
     /// when this is not a matrix of at least `rows` rows whose rows are whole blocks.
     pub fn first_rows(&self, rows: usize) -> Option<TensorRef> {
