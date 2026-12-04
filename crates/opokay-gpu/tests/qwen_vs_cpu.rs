@@ -52,6 +52,10 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
         // (a checkpoint stays bf16; a GGUF file keeps its blocks)
         if gguf { Quant::Auto } else { Quant::Bf16 }
     };
+    // (`OPOKAY_GEMM=int8`: the prefill GEMM of that kind, on either setting)
+    if let Ok(kind) = std::env::var("OPOKAY_GEMM") {
+        gpu.set_gemm(kind.parse().unwrap());
+    }
     let opts = Options { kv_tokens: 2048, slots: 2, snapshots: 2 };
     let mut backend = QwenGpu::new(gpu, quant);
     backend.kv_f16 = kv_f16();
@@ -89,7 +93,12 @@ fn gpu_matches_cpu() {
     for (i, (a, b)) in fg.hidden.iter().zip(&fc.hidden).enumerate() {
         let e = rel(a, b);
         worst = worst.max(e);
-        if i % 4 == 0 || i + 1 == fg.hidden.len() || e > tol || e.is_nan() {
+        if i % 4 == 0
+            || i + 1 == fg.hidden.len()
+            || e > tol
+            || e.is_nan()
+            || std::env::var_os("OPOKAY_ALL_LAYERS").is_some()
+        {
             line += &format!(" {i}:{e:.1e}");
         }
     }
@@ -652,4 +661,51 @@ fn qwen2_default_gpu_matches_hf() {
         eprintln!("{}: worst error of the top 10 logits {worst:.3} (the top one {})", c["text"], top[0]["value"]);
         assert!(worst < 0.5, "{}: {worst}", c["text"]);
     }
+}
+
+/// The top `n` of `logits` as `(id, logit)`.
+fn top(logits: &[f32], n: usize) -> Vec<(usize, f32)> {
+    let mut v: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(n);
+    v
+}
+
+/// `OPOKAY_PROMPT_IDS=1,2,3`: the logits of the last of these tokens, on the GPU and on the CPU
+/// (a chat prompt whose first reply token the GPU gets wrong).
+#[test]
+#[ignore]
+fn last_row_of_a_prompt() {
+    let Some((mut g, mut c, _)) = models() else { return };
+    let Ok(ids) = std::env::var("OPOKAY_PROMPT_IDS") else { return };
+    let ids: Vec<u32> = ids.split(',').map(|s| s.trim().parse().unwrap()).collect();
+    let (mut sg, mut sc) = (g.new_state().unwrap(), c.new_state().unwrap());
+    let (fa, fb) = (g.forward(&mut sg, &ids, false, true).unwrap(), c.forward(&mut sc, &ids, false, true).unwrap());
+    let line: String = fa
+        .hidden
+        .iter()
+        .zip(&fb.hidden)
+        .enumerate()
+        .map(|(i, (x, y))| {
+            let nan = x.iter().filter(|v| v.is_nan()).count();
+            format!(" {i}:{:.1e}{}", rel(x, y), if nan > 0 { format!("(nan {nan})") } else { String::new() })
+        })
+        .collect();
+    eprintln!("hidden rel err by layer:{line}");
+    let h = fb.hidden[0].len() / ids.len();
+    for layer in 1..fa.hidden.len().min(5) {
+        let rows: Vec<String> = (0..ids.len())
+            .filter(|&r| fa.hidden[layer][r * h..(r + 1) * h].iter().any(|v| v.is_nan()))
+            .map(|r| {
+                let m = fb.hidden[layer][r * h..(r + 1) * h].iter().fold(0f32, |m, v| m.max(v.abs()));
+                format!("row {r} (token {}, cpu max |x| {m:.0})", ids[r])
+            })
+            .collect();
+        let m = fb.hidden[layer].iter().fold(0f32, |m, v| m.max(v.abs()));
+        eprintln!("layer {layer} input: nan rows {rows:?}; cpu max |x| over all rows {m:.0}");
+    }
+    let (a, b) = (fa.logits, fb.logits);
+    eprintln!("rel err {:.2e}", rel(&a, &b));
+    eprintln!("gpu top: {:?}", top(&a, 5));
+    eprintln!("cpu top: {:?}", top(&b, 5));
 }
