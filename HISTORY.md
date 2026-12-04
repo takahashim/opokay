@@ -3156,7 +3156,8 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
   gelu_glu と xquant など) で縮めるなら 30 ms ほど (見積もり、6%)。
 
 **E4B のプリフィルが llama.cpp より遅い理由 (同じ日、`GGML_VK_PERF_LOGGER=1 llama-bench -p 512` との並べ)**:
-- llama.cpp は `int dot: 0`、`matrix cores: KHR_coopmat` と報告し、Q4_0 の GEMM を行列コアの f16 で動かす (opokay の整数 dot4 とは別の経路)。
+- llama.cpp は `int dot: 0` (RADV が `integerDotProduct4x8BitPackedSignedAccelerated` を立てない)、`matrix cores: KHR_coopmat` と報告する。
+  (この行の最初の版は「Q4_0 の GEMM は f16 の行列コア」と書いたが誤り。下の「行列コアの整数 WMMA」を参照。)
   層 24 以降は 1 行だけ通す (`MUL_MAT_VEC n=1` が 36 回)。opokay と同じ枝刈り。
 - 演算ごとの合計 (ms、512 トークン): llama.cpp は全体 454 で、q4_0 の GEMM 360、f16 の層ごとの射影 7.5、GEMV 19.8 (出力行列 7.8 を含む)、
   GLU 19.5、FLASH_ATTN 15.1、RMS_NORM の仲間 約 29。opokay (`OPOKAY_PROFILE=2`、カーネルの時間) は GEMM 約 405、それ以外 約 100、全体 510。
@@ -3164,9 +3165,20 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
 - 大きい GEMM (カーネルの時間): gate/up 相当は opokay の 20480x2560 が 8.85 ms、llama.cpp は 10240x2560 を 2 回で 7.8〜9.0 ms。
   down は 4.34 ms 対 3.9〜4.5 ms。llama.cpp の 1 回目と 2 回目が 10% ほど違う (517 対 454 ms) ので、この差は誤差と同じ大きさ。
   小さい形 (q/o の 2048x2560 など) は同じか opokay が速い。つまり 1 つの形が飛び抜けて遅いのではなく、全体に 1 割ほど。
-- GEMM の速さは (2 x 512 x n x k) / 時間 で、opokay の MLP が約 6.1 TFLOPs、llama.cpp が 5.9〜6.9。9B の Q4_K_S は opokay 約 4.9 で、llama.cpp は
-  Q4_K を f16 に戻す仕事が重く opokay が速い。Q4_0 は戻す仕事が軽いので、行列コアの経路が整数 dot4 の経路に追いつく。
+- GEMM の速さは (2 x 512 x n x k) / 時間 で、opokay の MLP が約 6.1 TFLOPs、llama.cpp が 5.9〜6.9 (9B の Q4_K_S は opokay 約 4.9 だが、
+  この形では llama.cpp より速い。理由は未確認)。
 - 単体のテスト (`gemm_coop_timing` に Int8 を足して、乱数の重みと入力) は 20480x2560 が 12.9 ms (2.08 T MAC/s) と、実際の
   パスの中 (8.85 ms) より遅く出て、10240x2560 の 2 倍 (8.3 ms) にもならない。値依存の電力で周波数が下がる可能性があり、絶対値は
   実際のパスの中のカーネルの時間で見る。(原因は未確認。)
 - `OPOKAY_ABLATE=only:gemmint` の 431 ms は、カーネルの間の隙間と CPU を含むので、llama.cpp の演算の合計とは比べない。
+
+**llama.cpp の行列コアの整数 WMMA (同じ日)**:
+- `GGML_VK_PIPELINE_STATS=matmul` で、512 行の Q4_0 に使われるのは `matmul_q4_0_q8_1` (ソースでは `cm1_create_mmq` の `_cm1` 版、RDNA3/4 の
+  `use_cm1_int`)。ISA (`RADV_DEBUG=shaders`) に `v_wmma_i32_16x16x16_iu8` が 64 個ある (f16 の `v_wmma_f32_16x16x16_f16` は 96、
+  `v_wmma_f16_16x16x16_f16` は 160、ほかのシェーダの分も含む)。つまり llama.cpp は opokay と同じ「活性化を 8 ビットに丸める (q8_1)」方式を、
+  ベクトルの dot4 ではなく行列コアの iu8 で動かす。シェーダは VGPR 128、LDS 40,960 B、SIMD あたり 8 wave、命令 1,821 (VALU 726、VOPD 131)。
+  タイルは大 128x128、256 スレッド、BK 32 (AMD の large tile、`ggml_vk_amd_large_tile_supported`)。
+- opokay からは使えない: naga 30 は協調行列の要素を f16 と f32 に限る (`valid/type.rs`、`MatrixElementNotFloat`)。wgpu の `--gemm coop`
+  (f16 の WMMA) は 469 tok/s で、整数 dot4 の 1,000 より遅い。
+- 環境変数での切り替え (`llama-bench -p 512`、4 回): 既定 1,122、`GGML_VK_DISABLE_COOPMAT=1` 700、`GGML_VK_DISABLE_FUSION=1` 1,020。
+  llama.cpp の融合 (RMS_NORM_MUL_ADD などの 5 種) は 9% (約 45 ms) 効いている。
