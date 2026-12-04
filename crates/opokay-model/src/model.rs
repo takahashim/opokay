@@ -1703,8 +1703,7 @@ fn gemma_layers<B: QwenOps>(
         let next = layers.get(i + 1).map(|l| &l.in_norm);
         match &layer.ffn {
             Ffn::Gemma { gate_up, down, post_mlp, experts, router_norm, pre_moe, post_moe, post } => {
-                let m = b.matmul_glu_act(&m_in, gate_up, Act::Gelu);
-                let m = b.matmul(&m, down);
+                let m = b.mlp_gelu_glu(&m_in, gate_up, down);
                 let (r, e_in) = b.rmsnorm2(x, router_norm, pre_moe, eps);
                 let e = b.moe(&e_in, &r, experts, None);
                 if let Some(nn) = b.gemma_tail(x, &m, &e, (post_mlp, post_moe, post), layer.out_scale, next, eps) {
@@ -1712,8 +1711,7 @@ fn gemma_layers<B: QwenOps>(
                 }
             }
             Ffn::GemmaDense { gate_up, down, post } => {
-                let m = b.matmul_glu_act(&m_in, gate_up, Act::Gelu);
-                let m = b.matmul(&m, down);
+                let m = b.mlp_gelu_glu(&m_in, gate_up, down);
                 let f = b.rmsnorm(&m, post, eps);
                 b.add_assign(x, &f);
                 if let (Some(pl), Some((all, dim))) = (&layer.per_layer, per_layer) {

@@ -222,6 +222,12 @@ pub trait QwenOps {
     fn matmul(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// `silu(g) * u` where `[g | u] = x · wᵀ` for a matrix stacked as `[gate; up]`.
     fn matmul_glu(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
+    /// `down · (gelu(g) * u)` where `[g | u] = x · gate_upᵀ`: a dense MLP. A backend may fuse the
+    /// GLU into the first product's end (the rounding for the second).
+    fn mlp_gelu_glu(&mut self, x: &Self::Tensor, gate_up: &Self::Weight, down: &Self::Weight) -> Self::Tensor {
+        let m = self.matmul_glu_act(x, gate_up, Act::Gelu);
+        self.matmul(&m, down)
+    }
     /// [`QwenOps::matmul_glu`] with the activation `act`.
     fn matmul_glu_act(&mut self, x: &Self::Tensor, w: &Self::Weight, act: Act) -> Self::Tensor;
     /// `x += b` on every row (`b`: a vector of `x`'s width).

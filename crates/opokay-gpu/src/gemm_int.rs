@@ -34,6 +34,11 @@ pub struct IntFmt {
     pub xmode: u32,
     /// WGSL every lane runs first (then a barrier): a table into workgroup memory.
     init: &'static str,
+    /// The part of `stage` that depends on `wrow` alone (`""`: none worth lifting), and the
+    /// same of `scale` on `wr`: where every lane stages (`all`), the kernel computes them once
+    /// before the loop and the staging reads them (`stage_hoisted`, `scale_hoisted`).
+    rowmul: &'static str,
+    srowmul: &'static str,
 }
 
 /// 2-bit fields `0..4` of `v` spread to the low bits of four bytes.
@@ -58,6 +63,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: true,
         xmode: 1,
         init: "",
+        rowmul: "",
+        srowmul: "",
     },
     // (the fifth bits of weights 8 c .. 8 c + 8: bits 8 c .. of the block's u32 `kb % 8`)
     IntFmt {
@@ -75,6 +82,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: true,
         xmode: 1,
         init: "",
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Iq3s,
@@ -93,6 +102,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 0,
         init: crate::shaders::IQ3S_TABLE_INIT,
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Iq2s,
@@ -110,6 +121,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 0,
         init: crate::shaders::IQ2S_TABLE_INIT,
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Iq3x,
@@ -124,6 +137,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 0,
         init: crate::shaders::IQ3_TABLE_INIT,
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Iq4,
@@ -137,6 +152,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 1,
         init: crate::shaders::IQ4_TABLE_INIT,
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Q4,
@@ -149,6 +166,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 1,
         init: "",
+        rowmul: "wrow * qstride(p.k / 8u)",
+        srowmul: "wr * sstride(p.k / 32u)",
     },
     IntFmt {
         format: Format::Q8,
@@ -161,6 +180,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 0,
         init: "",
+        rowmul: "wrow * qstride(p.k / 4u)",
+        srowmul: "wr * sstride(p.k / 32u)",
     },
     IntFmt {
         format: Format::Q6,
@@ -176,6 +197,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 1,
         init: "",
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Q3,
@@ -190,6 +213,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: false,
         xmode: 0,
         init: "",
+        rowmul: "",
+        srowmul: "",
     },
     IntFmt {
         format: Format::Q2,
@@ -202,6 +227,8 @@ pub const FORMATS: [IntFmt; 11] = [
         has_min: true,
         xmode: 0,
         init: "",
+        rowmul: "",
+        srowmul: "",
     },
 ];
 
@@ -233,6 +260,16 @@ pub fn source(f: &IntFmt, tn: usize, planes: usize, tail: bool) -> String {
     source_moe(f, tn, 16, planes, false, 0, tail)
 }
 
+/// The gate/up GEMM of a dense MLP with the GLU (`glu` 1: SiLU, 2: GELU) and the rounding of
+/// its output to int8 planes for the down GEMM, as [`source_moe`]'s with `moe` off: `n` is the
+/// columns of the output (`ff`), the weight matrix `[gate; up]` of `2 ff` rows, 32 columns a
+/// workgroup. Bindings: 0 the planes of the output, 1-4 as [`source`], 5 their units and sums;
+/// immediates N, K, T, first token row, and the `xmode` of the down matrix's format.
+pub fn source_glu(f: &IntFmt, tn: usize, glu: usize, tail: bool) -> String {
+    assert!(glu == 1 || glu == 2);
+    source_moe(f, tn, 16, 1, false, glu, tail)
+}
+
 /// Blocks of 32 staged per step (9B at 4096 rows: 320 tok/s with 1, 338 with 2, 346 with 4,
 /// 340 with 8; Gemma 4 at 512: 426, 456, 467 with 1, 2, 4, HISTORY 8.42).
 pub const KC: usize = 4;
@@ -254,7 +291,7 @@ pub const KC: usize = 4;
 /// the columns of the output (`ff`), es `2 ff`.
 pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool, glu: usize, tail: bool) -> String {
     assert!(tn == 2 || tn == 4 || tn == 8);
-    assert!(glu == 0 || (moe && planes == 1), "the GLU in the experts' GEMM, to one plane");
+    assert!(glu == 0 || planes == 1, "the GLU in the gate/up GEMM, to one plane");
     assert!(!moe || (groups * tn).is_multiple_of(32), "tiles of whole entries of the table");
     assert!(groups == 4 || groups == 8 || groups == 16);
     assert!(groups == 16 || f.init.is_empty(), "tables filled by 256 lanes");
@@ -273,6 +310,9 @@ pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool
     };
     let pick = |e: String| if half { format!("select({e}.xy, {e}.zw, (st & 1u) == 1u)") } else { e };
     let ks = f.ks;
+    // (where every lane stages, the weights' row offsets are computed before the loop)
+    let hoist = lanes == 64 * KC && !f.rowmul.is_empty();
+    assert!(!hoist || ks == 1);
     let mut s = String::new();
     let w = &mut s;
     write!(
@@ -302,8 +342,10 @@ fn stage(wrow: u32, c: u32, kb: u32) -> vec2<u32> {{
     {stage}
     return vec2<u32>(e0, e1);
 }}
-var<workgroup> wl: array<vec4<u32>, {wllen}>;  // [block][8 u32 of the block][16 groups of 4 outputs]
-var<workgroup> wsl: array<vec2<f32>, {wslen}>;  // [block][sub-block][64 outputs]
+{stage_m}
+// (two dimensions: with one index to clamp, the products' reads are that index and constant offsets)
+var<workgroup> wl: array<array<vec4<u32>, 16>, {wllen}>;  // [block * 8 + u32 of the block][16 groups of 4 outputs]
+var<workgroup> wsl: array<array<vec2<f32>, 4>, {wslen}>;  // [(block * ks + sub-block) * 16 + group][4 outputs]
 // The weight row of output `o` of the workgroup's 64.
 fn orow(n0: u32, o: u32) -> u32 {{ {orow} }}
 {glu_decl}
@@ -327,10 +369,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 ",
         loader = f.loader.replace("fn load4", "fn load4_unused"),
         out = if glu > 0 {
-            "@group(0) @binding(0) var<storage, read_write> yq: array<vec4<u32>>;
-@group(0) @binding(6) var<storage, read_write> ys: array<vec4<f32>>;"
+            // (the experts' GEMM binds its table at 5; the dense one has none)
+            format!(
+                "@group(0) @binding(0) var<storage, read_write> yq: array<vec4<u32>>;
+@group(0) @binding({}) var<storage, read_write> ys: array<vec4<f32>>;",
+                if moe { 6 } else { 5 }
+            )
         } else {
-            "@group(0) @binding(0) var<storage, read_write> y: array<f32>;"
+            "@group(0) @binding(0) var<storage, read_write> y: array<f32>;".to_string()
         },
         orow = if glu > 0 {
             "return select(p.n + n0 + o - 32u, n0 + o, o < 32u);"
@@ -355,6 +401,8 @@ fn pk(v: vec4<i32>) -> u32 {{
         pstruct = if moe {
             "struct P { n: u32, k: u32, t: u32, r0: u32, es: u32, cnt: u32, xmode: u32, _c: u32 }
 @group(0) @binding(5) var<storage, read> tab: array<u32>;"
+        } else if glu > 0 {
+            "struct P { n: u32, k: u32, t: u32, r0: u32, xmode: u32 }"
         } else {
             "struct P { n: u32, k: u32, t: u32, r0: u32 }"
         },
@@ -371,8 +419,21 @@ fn pk(v: vec4<i32>) -> u32 {{
         },
         t0 = if moe { "let t0 = ti * 32u;" } else { "let t0 = p.r0 + wg.y * {nt}u;" }.replace("{nt}", &nt.to_string()),
         stage = f.stage,
-        wslen = 64 * ks * KC,
-        wllen = 128 * KC,
+        stage_m = if hoist {
+            format!(
+                "// (`stage` with `{}` given as `wrm`)
+fn stage_m(wrm: u32, c: u32, kb: u32) -> vec2<u32> {{
+    {}
+    return vec2<u32>(e0, e1);
+}}",
+                f.rowmul,
+                f.stage.replace(f.rowmul, "wrm")
+            )
+        } else {
+            String::new()
+        },
+        wslen = 16 * ks * KC,
+        wllen = 8 * KC,
         init = if f.init.is_empty() { String::new() } else { format!("{}\n    workgroupBarrier();", f.init) },
     )
     .unwrap();
@@ -391,27 +452,41 @@ fn pk(v: vec4<i32>) -> u32 {{
     // of block `li / 64` of the step, then `ks` of the scales, past the end zeros. (One wave
     // staging them all while the others waited at the barrier was slower: HISTORY 8.57.)
     let all = lanes == 64 * KC;
+    let stage_call = |i: usize| {
+        if hoist {
+            format!("stage_m(wrm{i}, hsc, kq + hu)")
+        } else {
+            format!("stage(ebase + orow(n0, sg * 4u + {i}u), sc, kq + u)")
+        }
+    };
     if all {
         write!(
             load,
             "        {{
-            let u = li / 64u;
-            let sc = li % 4u;
-            let sg = (li / 4u) % 16u;
+            {uscg}
             var e0 = vec4<u32>(0u);
             var e1 = vec4<u32>(0u);
             if (kq + u < p.k / 32u) {{
-                let s0 = stage(ebase + orow(n0, sg * 4u), sc, kq + u);
-                let s1 = stage(ebase + orow(n0, sg * 4u + 1u), sc, kq + u);
-                let s2 = stage(ebase + orow(n0, sg * 4u + 2u), sc, kq + u);
-                let s3 = stage(ebase + orow(n0, sg * 4u + 3u), sc, kq + u);
+                let s0 = {st0};
+                let s1 = {st1};
+                let s2 = {st2};
+                let s3 = {st3};
                 e0 = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
                 e1 = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
             }}
-            wl[u * 128u + (2u * sc) * 16u + sg] = e0;
-            wl[u * 128u + (2u * sc + 1u) * 16u + sg] = e1;
+            wl[u * 8u + 2u * sc][sg] = e0;
+            wl[u * 8u + 2u * sc + 1u][sg] = e1;
         }}
-"
+",
+            uscg = if hoist {
+                "let u = hu;\n            let sc = hsc;\n            let sg = hsg;"
+            } else {
+                "let u = li / 64u;\n            let sc = li % 4u;\n            let sg = (li / 4u) % 16u;"
+            },
+            st0 = stage_call(0),
+            st1 = stage_call(1),
+            st2 = stage_call(2),
+            st3 = stage_call(3),
         )
         .unwrap();
         for rep in 0..ks {
@@ -422,15 +497,19 @@ fn pk(v: vec4<i32>) -> u32 {{
             let kb = kq + q / {wn}u;
             var sm = vec2<f32>(0.0);
             if (kb < p.k / 32u) {{
-                let wr = ebase + orow(n0, q % 64u);
-                let h = (q % {wn}u) / 64u;
+                {wr}
                 sm = {scale};
             }}
-            wsl[q] = sm;
+            wsl[q / 4u][q % 4u] = sm;
         }}
 ",
                 off = rep * lanes,
-                scale = f.scale,
+                wr = if hoist {
+                    String::new()
+                } else {
+                    format!("let wr = ebase + orow(n0, q % 64u);\n                let h = (q % {wn}u) / 64u;")
+                },
+                scale = if hoist { f.scale.replace(f.srowmul, "wsm") } else { f.scale.to_string() },
             )
             .unwrap();
         }
@@ -444,19 +523,19 @@ fn pk(v: vec4<i32>) -> u32 {{
                 let s1 = stage(ebase + orow(n0, sg * 4u + 1u), sc, kq + {u}u);
                 let s2 = stage(ebase + orow(n0, sg * 4u + 2u), sc, kq + {u}u);
                 let s3 = stage(ebase + orow(n0, sg * 4u + 3u), sc, kq + {u}u);
-                wl[{o0}u + (2u * sc) * 16u + sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
-                wl[{o0}u + (2u * sc + 1u) * 16u + sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
+                wl[{o0}u + 2u * sc][sg] = vec4<u32>(s0.x, s1.x, s2.x, s3.x);
+                wl[{o0}u + 2u * sc + 1u][sg] = vec4<u32>(s0.y, s1.y, s2.y, s3.y);
             }}
             if (li < {wn}u) {{
                 let wr = ebase + orow(n0, li % 64u);
                 let h = li / 64u;
                 let kb = kq + {u}u;
-                wsl[{o1}u + li] = {scale};
+                wsl[{o1}u + li / 4u][li % 4u] = {scale};
             }}
         }}
 ",
-            o0 = u * 128,
-            o1 = u * wn,
+            o0 = u * 8,
+            o1 = u * wn / 4,
             scale = f.scale,
         )
         .unwrap();
@@ -540,7 +619,7 @@ fn pk(v: vec4<i32>) -> u32 {{
                 }
             }
             for k in h * steps..(h + 1) * steps {
-                writeln!(w, "        let w{k} = wl[{}u + sn];", u * 128 + k * 16).unwrap();
+                writeln!(w, "        let w{k} = wl[{}u][sn];", u * 8 + k).unwrap();
                 for pl in 0..planes {
                     if lean {
                         // (a group of 4 tokens at a time: its u32 read, then its 16 products)
@@ -595,7 +674,7 @@ fn pk(v: vec4<i32>) -> u32 {{
                 for v in 0..gv {
                     writeln!(w, "        {{\n{}", xs_of(v, Some(h))).unwrap();
                     for i in 0..4 {
-                        writeln!(w, "        {{ let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", u * wn + h * 64).unwrap();
+                        writeln!(w, "        {{ let ws{h}_{i} = wsl[{}u + sn][{i}u];", (u * wn + h * 64) / 4).unwrap();
                         for j in (0..tn).filter(|j| j / 4 == v) {
                             update(w, i, j);
                         }
@@ -605,7 +684,7 @@ fn pk(v: vec4<i32>) -> u32 {{
                 }
             } else {
                 for i in 0..4 {
-                    writeln!(w, "        let ws{h}_{i} = wsl[{}u + sn * 4u + {i}u];", u * wn + h * 64).unwrap();
+                    writeln!(w, "        let ws{h}_{i} = wsl[{}u + sn][{i}u];", (u * wn + h * 64) / 4).unwrap();
                     for j in 0..tn {
                         update(w, i, j);
                     }
@@ -617,6 +696,17 @@ fn pk(v: vec4<i32>) -> u32 {{
     };
     if lean {
         writeln!(w, "    var xp = xg;").unwrap();
+    }
+    if hoist {
+        // (the staging lane's block, u32 pair and group of 4 rows, and their offsets in the weights
+        // and scales)
+        writeln!(w, "    let hu = li / 64u;\n    let hsc = li % 4u;\n    let hsg = (li / 4u) % 16u;").unwrap();
+        for i in 0..4 {
+            let row = format!("(ebase + orow(n0, hsg * 4u + {i}u))");
+            writeln!(w, "    let wrm{i} = {};", f.rowmul.replace("wrow", &row)).unwrap();
+        }
+        let wr = "(ebase + orow(n0, li % 64u))";
+        writeln!(w, "    let wsm = {};", f.srowmul.replace("wr", wr)).unwrap();
     }
     writeln!(w, "    for (var kq = 0u; kq < p.k / 32u; kq += {KC}u) {{\n{load}        workgroupBarrier();").unwrap();
     for u in 0..KC {
@@ -649,7 +739,7 @@ fn glu_epilogue(w: &mut String, tn: usize, nt: usize, lanes: usize, glu: usize) 
     let act = if glu == 1 {
         "g / (1.0 + exp(-g))"
     } else {
-        "0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)))"
+        "0.5 * g * (1.0 + tanh(clamp(0.7978845608 * (g + 0.044715 * g * g * g), -10.0, 10.0)))"
     };
     writeln!(w, "    if (sn >= 8u) {{").unwrap();
     for j in 0..tn {

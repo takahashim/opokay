@@ -99,6 +99,53 @@ impl Gpu {
         }
     }
 
+    /// `down · act(gate_up · x)`: the product, the GLU and the product. Where both take the
+    /// integer GEMM (one plane) the first one does the GLU and the rounding for the second at
+    /// its end (as the experts' do): the `[rows, 2 ff]` product, the GLU's `[rows, ff]` and
+    /// their rounding are not written and read.
+    pub(crate) fn mlp_glu(&mut self, x: &Tensor, gate_up: &Weight, down: &Weight, gemv: Gemv, act: GluAct) -> Tensor {
+        let (g, d) = (gate_up.matrix(), down.matrix());
+        assert_eq!(x.cols, g.k, "matmul inner dim");
+        assert_eq!(g.n, 2 * d.k, "a fused gate/up matrix");
+        let cg = self.case(x, g, gemv);
+        let cd = MatmulCase { t: x.rows, n: d.n, k: d.k, fmt: d.fmt, gemm: self.gemm, gemv };
+        if !crate::plan::glu_gemm(&cg, &cd, &self.caps, &self.tuning) {
+            let m = self.matmul_glu(x, gate_up, gemv, act);
+            return self.matmul(&m, down, gemv);
+        }
+        let (t, ff) = (x.rows, d.k);
+        // (the rows rounded as the first product does)
+        let first = steps::matmul(&cg, &self.caps, &self.tuning);
+        let q = first.quantize.expect("the integer GEMM rounds its rows");
+        let xq = self.tensor(q.rows, q.planes * g.k / 4);
+        let xs = self.tensor(q.rows, g.k / 8);
+        self.dispatch(q.kernel, &[xq.buf(), x.buf(), xs.buf()], &q.imm, q.groups);
+        // (the product with the GLU, over the tiles of the integer GEMM, into the planes `down` reads)
+        let padded = t.div_ceil(128) * 128;
+        let (yq, ys) = (self.tensor(padded, ff / 4), self.tensor(padded, ff / 8));
+        let xmode = d.fmt.gemm_int().expect("an integer GEMM format").xmode;
+        let tail = !(g.k / 32).is_multiple_of(crate::gemm_int::KC);
+        let glu = if act == GluAct::Gelu { 2 } else { 1 };
+        for (tn, r0, tiles) in crate::plan::gemm_int_tiles(t) {
+            let bufs: Vec<&Buf> = [yq.buf(), xq.buf()]
+                .into_iter()
+                .chain(g.bufs(steps::Layout::Prefill))
+                .chain([xs.buf(), ys.buf()])
+                .collect();
+            let imm = [ff, g.k, t, r0, xmode as usize].map(|v| v as u32);
+            self.dispatch_matmul(
+                KernelId::GemmGlu { fmt: g.fmt, tn, glu, tail },
+                &bufs,
+                &imm,
+                ((ff / 32) as u32, tiles as u32),
+                (g.n, g.k),
+            );
+        }
+        self.rec.account(first.flops);
+        let second = steps::matmul(&cd, &self.caps, &self.tuning);
+        self.record_planes(x, d, &second, Some((&yq, &ys)))
+    }
+
     /// Row `r` of `x` times the weight rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() /
     /// x.rows`): a two-stage head's exact logits of its candidates, read back. On gemv2's
     /// gather kernel, with the arithmetic of a 1-row pass; `None` where it does not read `w`.
@@ -137,15 +184,31 @@ impl Gpu {
 
     /// Records `steps` on `x` and `m`, into a new output.
     fn record(&mut self, x: &Tensor, m: &Matrix, steps: &MatmulSteps) -> Tensor {
+        self.record_planes(x, m, steps, None)
+    }
+
+    /// [`Gpu::record`], with the rows' integer planes `given` (a GEMM's output of them, in the
+    /// layout of `quantize`) in place of rounding `x`.
+    fn record_planes(
+        &mut self,
+        x: &Tensor,
+        m: &Matrix,
+        steps: &MatmulSteps,
+        given: Option<(&Tensor, &Tensor)>,
+    ) -> Tensor {
         let y = self.tensor_padded(steps.rows, steps.cols, steps.out_rows);
-        let planes = steps.quantize.map(|q| {
-            let xq = self.tensor(q.rows, q.planes * m.k / 4);
-            let xs = self.tensor(q.rows, m.k / 8);
-            self.dispatch(q.kernel, &[xq.buf(), x.buf(), xs.buf()], &q.imm, q.groups);
-            (xq, xs)
-        });
+        let made = match (given, steps.quantize) {
+            (None, Some(q)) => {
+                let xq = self.tensor(q.rows, q.planes * m.k / 4);
+                let xs = self.tensor(q.rows, m.k / 8);
+                self.dispatch(q.kernel, &[xq.buf(), x.buf(), xs.buf()], &q.imm, q.groups);
+                Some((xq, xs))
+            }
+            _ => None,
+        };
+        let planes = given.or(made.as_ref().map(|(xq, xs)| (xq, xs)));
         for d in &steps.dispatches {
-            let bufs: Vec<&Buf> = match (d.binds, &planes) {
+            let bufs: Vec<&Buf> = match (d.binds, planes) {
                 (Binds::Rows(layout), _) => [y.buf(), x.buf()].into_iter().chain(m.bufs(layout)).collect(),
                 (Binds::Planes(layout), Some((xq, xs))) => {
                     [y.buf(), xq.buf()].into_iter().chain(m.bufs(layout)).chain([xs.buf()]).collect()

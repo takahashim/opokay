@@ -545,6 +545,12 @@ impl GpuBackend {
         let gemv = self.gemv;
         self.g().matmul_glu(x, w, gemv, msl::GluAct::Gelu)
     }
+    /// `down · (gelu(gate) * up)` of `x · wᵀ` for `gate_up` of rows `[gate | up]`: where both take
+    /// the integer GEMM the first ends with the GLU and the rounding for the second.
+    pub fn mlp_gelu_glu(&mut self, x: &Tensor, gate_up: &Weight, down: &Weight) -> Tensor {
+        let gemv = self.gemv;
+        self.g().mlp_glu(x, gate_up, down, gemv, msl::GluAct::Gelu)
+    }
     /// Row `r` of `x` times the weight rows `ids[r c .. (r + 1) c]` of `w`, read back, where
     /// the device has a kernel for it (see `opokay_model::QwenOps::candidate_logits`).
     #[cfg(not(target_arch = "wasm32"))]
