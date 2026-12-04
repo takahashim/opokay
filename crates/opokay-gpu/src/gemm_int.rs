@@ -229,13 +229,13 @@ pub fn format(format: Format) -> Option<&'static IntFmt> {
 ///
 /// Bindings: 0 `y [T][N]` f32, 1 the planes from `xquant`, 2 and 3 the weights, 4 the
 /// activation scales and sums. Immediates: N, K, T, first token row (a multiple of 4).
-pub fn source(f: &IntFmt, tn: usize, planes: usize) -> String {
-    source_moe(f, tn, 16, planes, false, 0)
+pub fn source(f: &IntFmt, tn: usize, planes: usize, tail: bool) -> String {
+    source_moe(f, tn, 16, planes, false, 0, tail)
 }
 
 /// Blocks of 32 staged per step (9B at 4096 rows: 320 tok/s with 1, 338 with 2, 346 with 4,
 /// 340 with 8; Gemma 4 at 512: 426, 456, 467 with 1, 2, 4, HISTORY 8.42).
-const KC: usize = 4;
+pub const KC: usize = 4;
 
 /// [`source`], with `moe` the variant over tiles of pairs of one expert (`ops::moe`), of
 /// `groups * tn` rows (`groups` of 16 lanes, `tn` rows each). Tile `wg.y` begins at entry
@@ -252,7 +252,7 @@ const KC: usize = 4;
 /// output, which it rounds to int8 as `xquant` does (the same values and the same order of
 /// the sums) and writes in its layout: binding 0 the planes, 6 the units and sums. N is then
 /// the columns of the output (`ff`), es `2 ff`.
-pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool, glu: usize) -> String {
+pub fn source_moe(f: &IntFmt, tn: usize, groups: usize, planes: usize, moe: bool, glu: usize, tail: bool) -> String {
     assert!(tn == 2 || tn == 4 || tn == 8);
     assert!(glu == 0 || (moe && planes == 1), "the GLU in the experts' GEMM, to one plane");
     assert!(!moe || (groups * tn).is_multiple_of(32), "tiles of whole entries of the table");
@@ -500,9 +500,14 @@ fn pk(v: vec4<i32>) -> u32 {{
         // (`h`: the sub-block whose sums are wanted; None: all of them)
         // (Without the branch, the units and sums of a block past K are read from where `xquant`
         // wrote none: whatever an earlier pass left there, NaN or infinity among it, times the
-        // zero scales would be NaN. So they are zeros.)
+        // zero scales would be NaN. So they are zeros, with `tail`: K is not a whole number of
+        // steps of `KC` blocks, and no block is past it otherwise.)
         let rd = |idx: String| {
-            if checked { format!("xs[{idx}]") } else { format!("select(vec4<f32>(0.0), xs[{idx}], kb < p.k / 32u)") }
+            if checked || !tail {
+                format!("xs[{idx}]")
+            } else {
+                format!("select(vec4<f32>(0.0), xs[{idx}], kb < p.k / 32u)")
+            }
         };
         let xs_of = |v: usize, h: Option<usize>| {
             let mut t = format!("        let xu{v} = {};\n", pick(rd(format!("{} * 4u", xb(v)))));

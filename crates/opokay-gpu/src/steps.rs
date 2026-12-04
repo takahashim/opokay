@@ -216,9 +216,15 @@ impl MatmulSteps {
             imm: [k as u32, t as u32, xmode, 0],
             groups: grid(((padded / 4) * (k / 32)).div_ceil(64) as u32),
         });
+        let tail = !(k / 32).is_multiple_of(crate::gemm_int::KC);
         for (tn, r0, tiles) in plan::gemm_int_tiles(t) {
             let groups = (n.div_ceil(64) as u32, tiles as u32);
-            self.push(KernelId::GemmInt { fmt, planes, tn }, Binds::Planes(Layout::Prefill), [n, k, t, r0], groups);
+            self.push(
+                KernelId::GemmInt { fmt, planes, tn, tail },
+                Binds::Planes(Layout::Prefill),
+                [n, k, t, r0],
+                groups,
+            );
         }
     }
 
