@@ -3134,3 +3134,20 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
 プリフィル 512 トークン (tok/s、交互に 4 回): 9B Q4_K_S は修正前 381.2〜382.2、常に select 377.8〜379.4、`tail` のみ 381.5〜382.1 (修正前と同じ)。
 26B-A4B は 600.6〜605.5 / 602.2〜603.9 / 605.0〜606.9。26B-A4B のトレースは NaN が出ないまま (`ffn_down` の K=2112 は `tail`)、
 `ggml_matmul_kernels_match_host` (K=1120) も通る。
+
+### 8.108 E4B の `qwen_vs_cpu` の `gpu_matches_cpu` が落ちていた件: GPU は埋め込みを bf16 で持つ (2026-12-05)
+
+E4B (Q4_0 の GGUF) で `gpu_matches_cpu` が main でも落ちていた (decode 1 の logits が 5.56e-2、許容は 5e-2)。8.105 の融合の前後で同じ誤差だったので
+(層ごとの値も同じ)、GPU のカーネルの変更ではない。`OPOKAY_ALL_LAYERS=1` で層ごとの誤差を見ると、層 0 (入力の埋め込み) の時点で 1.6e-3 ずれていた。
+
+**原因**: GPU は GGUF の埋め込みテーブルを bf16 に丸めて持つ (Q4_K だけはブロックのまま、`embedding_stays_q4k`)。CPU は
+Q6_K のブロックから行を正確に戻す。Gemma 4 は入力の差を層ごとに広げる (8.40 の「最終層で 0.3」) ので、bf16 の丸め (最大 2^-9) が、この比べ方では
+許容に近い誤差になる。CPU の `embed` の出力を一時的に bf16 に丸めて測ると、層 0 の誤差は 0.0、最終層の誤差もほぼ半分、decode 1 は
+5.56e-2 → 1.63e-2、greedy は 16 トークン一致、テストは通った (残りの 4e-4〜 は f32 のカーネルと CPU の足し算の順の差)。
+
+**直し**: `Cpu::gpu_embedding` (既定 false) を足し、true のとき `load_embedding` で GPU と同じ規則 (Q4_K で行が 256 の倍数でなければ bf16) を判断して
+`embed` の行を bf16 に丸める。規則は `TensorRef::embedding_kept_as_q4k` に移して GPU と共有した (単体テストつき)。`qwen_vs_cpu` の `models()` が
+`gpu_embedding` を立てる。許容 (lossy の 5e-2) と argmax の一致 (9 割) はそのまま。モデルの出力は変わらない (CPU の既定は丸めない)。
+
+結果 (E4B、`gpu_matches_cpu`): 40 行のパスの logits 4.33e-3 → 2.21e-3 (argmax 40/40 → 39/40)、300 トークンを 3 つに分けた logits 6.5e-4 / 1.7e-3 / 2.9e-3、
+decode 2.6e-3 / 1.6e-2 / 1.9e-2 / 1.6e-2。`qwen_vs_cpu` の 15 本すべてが E4B、既定の Qwen3.5-0.8B、9B Q4_K_S (埋め込みが Q4_K なら丸めない側) で通る。

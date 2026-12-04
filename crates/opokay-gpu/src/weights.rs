@@ -289,14 +289,6 @@ fn bf16_of(t: &TensorRef) -> std::borrow::Cow<'_, [u16]> {
     }
 }
 
-/// Whether the embedding table is kept as the file's Q4_K blocks (93 MB for the 0.8B
-/// instead of 330 MB in bf16), on every device: the browser needs the room and WebGPU's
-/// buffer limits, and native keeps the same numbers (the rows are the exact dequantized
-/// values, not bf16-rounded), so the CLI and the browser translate alike.
-fn embedding_stays_q4k(t: &TensorRef) -> bool {
-    t.dtype == opokay_core::ggml::GgmlType::Q4K && t.shape.len() == 2 && t.shape[1].is_multiple_of(256)
-}
-
 impl Gpu {
     /// Uploads a buffer of a weight, counting its bytes. One larger than a storage binding
     /// may be is noted for [`Gpu::load_checked`]: binding it would fail at the first
@@ -329,7 +321,7 @@ impl Gpu {
 
     pub(crate) fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
         let h = t.shape[1];
-        if embedding_stays_q4k(t) {
+        if t.embedding_kept_as_q4k() {
             let q = opokay_core::ggml::q4k_from_q4_k(t.bytes());
             let table = self.upload_weight("embedding-q4k", &q.data);
             return Ok(Weight::Embedding { table, h, fmt: Format::Q4K });

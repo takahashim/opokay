@@ -60,7 +60,10 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
     let mut backend = QwenGpu::new(gpu, quant);
     backend.kv_f16 = kv_f16();
     let g = Model::load(&path, backend, opts).unwrap();
-    let c = Model::load(&path, Cpu::new(), opts).unwrap();
+    // (the GPU keeps an embedding table that is not Q4_K as bf16: the CPU rounds its rows the same)
+    let mut cpu = Cpu::new();
+    cpu.gpu_embedding = true;
+    let c = Model::load(&path, cpu, opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
     Some((g, c, gguf || tuned() || kv_f16()))
 }
@@ -76,8 +79,8 @@ fn gpu_matches_cpu() {
         eprintln!("no model; skipping");
         return;
     };
-    // (a GGUF file's embedding table goes to bf16 on the GPU, and the tuned kernels round
-    // their inputs: looser)
+    // (the tuned kernels round their inputs, and a GGUF file's weights are read in their own
+    // formats: looser)
     let tol = if lossy { 5e-2 } else { 1e-4 };
     let vocab = c.cfg.vocab_size;
 
