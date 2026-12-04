@@ -84,6 +84,19 @@ pub(crate) fn gemm_int_tiles(t: usize) -> Vec<(usize, usize, usize)> {
     tiles
 }
 
+/// Whether the gate/up product `gate` and the down product `down` of a dense MLP both take the
+/// integer GEMM with one plane, and the first can end with the GLU and the rounding for the
+/// second (`gemm_int::source_glu`): its output is `[gate; up]`, `ff` a whole number of blocks.
+pub(crate) fn glu_gemm(gate: &MatmulCase, down: &MatmulCase, caps: &DeviceCaps, tuning: &Tuning) -> bool {
+    tuning.glu_fuse
+        && matches!(gate.plan(caps, tuning), MatmulPlan::GemmInt { planes: 1 })
+        && matches!(down.plan(caps, tuning), MatmulPlan::GemmInt { planes: 1 })
+        && gate.n == 2 * down.k
+        && down.k.is_multiple_of(32)
+        && gate.fmt.gemm_int().is_some()
+        && down.fmt.gemm_int().is_some()
+}
+
 /// Whether `rmsnorm` and `add_norm` run their MSL kernels.
 pub(crate) fn msl_small(caps: &DeviceCaps, tuning: &Tuning) -> bool {
     tuning.apple.msl_small && caps.msl

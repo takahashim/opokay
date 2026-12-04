@@ -102,8 +102,14 @@ pub struct Tuning {
     /// Matmul FLOPs recorded before the commands are submitted. On APUs compute jobs run
     /// on the graphics ring, where the kernel resets the GPU if one job runs for ~2 s
     /// (observed with a 448-token prefill in one submission) and long jobs also stall the
-    /// desktop. 32 GFLOP is roughly 40 ms on a 780M; a 2B decode step is ~5 GFLOP.
+    /// desktop. A 2B decode step is ~5 GFLOP. Smaller intervals measured on the 780M
+    /// (HISTORY 8.106): prefill of 512 rows +1.6-2% on Gemma 4 E4B and +0.7% on 26B-A4B
+    /// from 8 GFLOP down to 2, none on Qwen3.5 9B or at 4,096 rows, decode the same. Apple
+    /// keeps 32 GFLOP (not measured).
     pub submit_flops: f64,
+    /// A dense MLP's gate/up GEMM ends with the GLU and the rounding for the down GEMM
+    /// (`ops::mlp_glu`; `OPOKAY_GLU_FUSE=0` turns it off).
+    pub glu_fuse: bool,
     /// Dispatches of a small pass recorded before it is first submitted (about one layer):
     /// the GPU then runs while the host records the rest. 2B GGUF decode 44.0 -> 44.8 tok/s.
     pub early_submit_dispatches: usize,
@@ -249,7 +255,8 @@ impl Tuning {
     /// The values measured on a Radeon 780M.
     fn radeon_780m() -> Self {
         Tuning {
-            submit_flops: 32e9,
+            submit_flops: 4e9,
+            glu_fuse: true,
             early_submit_dispatches: 12,
             early_submit_max_rows: 16,
             gemv_int_max_rows: 48,
@@ -292,6 +299,7 @@ impl Tuning {
         // (by vendor, not backend: an AMD GPU in an Intel Mac would keep the integer
         // kernels on Metal, unmeasured)
         if caps.vendor == Vendor::Apple {
+            t.submit_flops = 32e9;
             // Apple GPUs have no integer dot product: `dot4I8Packed` is four multiplies
             // and the byte extractions, and the integer kernels lose to the f32 ones
             // (M2, 2B Q4_K_M, ms per pass of 1 / 4 / 16 / 256 rows: integer 48 / 382 /
@@ -330,6 +338,13 @@ impl Tuning {
                 t.gemm = GemmKind::CoopF16;
                 t.multi_split_max_rows = GEMVM_MAX_T;
             }
+        }
+        if std::env::var("OPOKAY_GLU_FUSE").is_ok_and(|v| v == "0") {
+            t.glu_fuse = false;
+        }
+        // (`OPOKAY_SUBMIT_FLOPS=4e9`: to measure the submission interval)
+        if let Some(v) = std::env::var("OPOKAY_SUBMIT_FLOPS").ok().and_then(|v| v.parse::<f64>().ok()) {
+            t.submit_flops = v;
         }
         t
     }

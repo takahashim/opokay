@@ -691,7 +691,7 @@ fn gemma_moe_timing() {
     }
 }
 
-/// The prefill GEMM's speed on 27B's matrices (512 rows, Q4_K and Q6_K): TOPS per shape.
+/// The prefill GEMM's speed on 27B's and E4B's matrices (512 rows): TOPS per shape.
 #[test]
 #[ignore]
 fn gemm_int_timing() {
@@ -707,6 +707,9 @@ fn gemm_int_timing() {
         (GgmlType::Q4_0, 10240, 5120),
         (GgmlType::Q8_0, 10240, 5120),
         (GgmlType::Q5K, 10240, 5120),
+        // (Gemma 4 E4B's gate/up and down)
+        (GgmlType::Q4_0, 20480, 2560),
+        (GgmlType::Q4_0, 2560, 10240),
     ] {
         let bytes = ggml_blocks(dtype, n, k, 9);
         let x = values(t * k, 31);
