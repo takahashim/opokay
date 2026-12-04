@@ -241,3 +241,166 @@ kernel void k0(constant PA& p [[buffer(0)]],
     }
 }
 "#;
+
+/// A [`decode`] kernel: head size `hd`, `gt` query heads a threadgroup, `sgs` simdgroups, f16 or
+/// f32 KV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AttnDec {
+    pub(crate) hd: usize,
+    pub(crate) gt: usize,
+    pub(crate) sgs: usize,
+    pub(crate) f16: bool,
+}
+
+impl AttnDec {
+    /// Whether there is a kernel for head size `hd` and `g` query heads per KV head.
+    pub(crate) fn takes(hd: usize, g: usize, gt: usize) -> bool {
+        (hd == 256 || hd == 512) && g.is_multiple_of(gt)
+    }
+
+    pub(crate) fn source(self) -> String {
+        decode(self)
+    }
+}
+
+/// Gemma 4's attention for rows that see at most `limit` keys (their window, or all before
+/// them): a threadgroup per `gt` query heads (of one KV head) and row, its `sgs` simdgroups
+/// taking the keys in blocks of 4 in turn (block `i` from the window's start to simdgroup
+/// `i % sgs`, its K and V loaded before any is used), a lane `hd / 32` consecutive dimensions.
+/// A simdgroup keeps, per head, a running maximum, sum and O over its keys, one key at a time
+/// (the score a `simd_sum`); then the simdgroups' are merged in order through threadgroup
+/// memory. A row's result depends on its keys alone, not on the pass. Rows that see
+/// more keys are left to `GmAttention`'s split kernel (dispatched before this one).
+///
+/// Bindings: 0 `o`, 1 `q`, 2 and 3 K and V, 4 the rows' metadata, 5 the page table.
+/// Immediates: nh, nkv, limit, scale, -, -, window, kvd. Grid: (`nh / gt`, rows).
+fn decode(k: AttnDec) -> String {
+    let AttnDec { hd, gt, sgs, f16 } = k;
+    // (keys a simdgroup loads before it uses them: M2, E4B, 64 keys, µs a dispatch 1 / 2 / 4 /
+    // 8: 31.3 / 23.0 / 22.4 / 29.5)
+    let b = 4;
+    assert!(AttnDec::takes(hd, gt, gt) && sgs >= 1, "msl::decode: {k:?}");
+    let kt = if f16 { "half" } else { "float" };
+    let mut s = header(32 * sgs as u32);
+    s.push_str(PRELUDE);
+    s.push_str(&format!(
+        "
+struct PD {{ uint nh; uint nkv; uint limit; float scale; uint a; uint b; uint window; uint kvd; }};
+constant constexpr uint GT = {gt}u;
+constant constexpr uint HD = {hd}u;
+constant constexpr uint NSG = {sgs}u;
+constant constexpr uint DL = HD / 32u;  // dimensions a lane
+constant constexpr uint B = {b}u;  // keys a simdgroup loads at once
+#define FOR_UNROLL _Pragma(\"clang loop unroll(full)\") for
+typedef {kt} KT;
+typedef {kt}4 KT4;
+kernel void k0(constant PD& p [[buffer(0)]],
+               device float* o [[buffer(1)]],
+               device const float* q [[buffer(2)]],
+               device const KT* kc [[buffer(3)]],
+               device const KT* vc [[buffer(4)]],
+               device const uint4* rmeta [[buffer(5)]],
+               device const uint* pages [[buffer(6)]],
+               uint3 wg [[threadgroup_position_in_grid]],
+               uint sg [[simdgroup_index_in_threadgroup]],
+               uint lane [[thread_index_in_simdgroup]]) {{
+    threadgroup float acc[GT * HD];
+    threadgroup float ms[NSG * GT];
+    threadgroup float ls[NSG * GT];
+    const uint h0 = wg.x * GT;  // the threadgroup's first query head
+    const uint kvh = h0 / (p.nh / p.nkv);
+    const uint r = wg.y;
+    const uint4 m = rmeta[r];
+    const uint len = m.x + 1u;
+    const uint base = (p.window > 0u && len > p.window) ? len - p.window : 0u;
+    if (len - base > p.limit) {{ return; }}
+    const uint d0 = lane * DL;
+    float qv[GT][DL];
+    float ov[GT][DL];
+    float mx[GT];
+    float l[GT];
+    FOR_UNROLL (uint h = 0; h < GT; h++) {{
+        device const float* qh = q + (r * p.nh + h0 + h) * HD + d0;
+        FOR_UNROLL (uint i = 0; i < DL; i++) {{ qv[h][i] = qh[i]; ov[h][i] = 0.0f; }}
+        mx[h] = -3.0e38f;
+        l[h] = 0.0f;
+    }}
+    // (B keys at a time a simdgroup, their loads issued before any is used)
+    for (uint j0 = base + B * sg; j0 < len; j0 += B * NSG) {{
+        KT4 kr[B][DL / 4u];
+        KT4 vr[B][DL / 4u];
+        FOR_UNROLL (uint b = 0; b < B; b++) {{
+            const uint j = min(j0 + b, len - 1u);
+            const uint at = (pages[m.z + j / 128u] * 128u + j % 128u) * p.kvd + kvh * HD + d0;
+            FOR_UNROLL (uint i = 0; i < DL / 4u; i++) {{
+                kr[b][i] = *(device const KT4*)(kc + at + 4u * i);
+                vr[b][i] = *(device const KT4*)(vc + at + 4u * i);
+            }}
+        }}
+        FOR_UNROLL (uint b = 0; b < B; b++) {{
+            if (j0 + b >= len) {{ break; }}
+            FOR_UNROLL (uint h = 0; h < GT; h++) {{
+                float d = 0.0f;
+                FOR_UNROLL (uint i = 0; i < DL / 4u; i++) {{
+                    const float4 kv = float4(kr[b][i]);
+                    d = fma(qv[h][4u * i], kv.x, d);
+                    d = fma(qv[h][4u * i + 1u], kv.y, d);
+                    d = fma(qv[h][4u * i + 2u], kv.z, d);
+                    d = fma(qv[h][4u * i + 3u], kv.w, d);
+                }}
+                const float sc = simd_sum(d) * p.scale;
+                const float nm = max(mx[h], sc);
+                const float c = exp(mx[h] - nm);
+                const float e = exp(sc - nm);
+                l[h] = l[h] * c + e;
+                FOR_UNROLL (uint i = 0; i < DL / 4u; i++) {{
+                    const float4 vv = float4(vr[b][i]);
+                    ov[h][4u * i] = fma(e, vv.x, ov[h][4u * i] * c);
+                    ov[h][4u * i + 1u] = fma(e, vv.y, ov[h][4u * i + 1u] * c);
+                    ov[h][4u * i + 2u] = fma(e, vv.z, ov[h][4u * i + 2u] * c);
+                    ov[h][4u * i + 3u] = fma(e, vv.w, ov[h][4u * i + 3u] * c);
+                }}
+                mx[h] = nm;
+            }}
+        }}
+    }}
+    if (lane == 0u) {{
+        FOR_UNROLL (uint h = 0; h < GT; h++) {{ ms[sg * GT + h] = mx[h]; ls[sg * GT + h] = l[h]; }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float f[GT];
+    float tot[GT];
+    FOR_UNROLL (uint h = 0; h < GT; h++) {{
+        float mm = ms[h];
+        for (uint s = 1; s < NSG; s++) {{ mm = max(mm, ms[s * GT + h]); }}
+        float t = 0.0f;
+        for (uint s = 0; s < NSG; s++) {{ t += ls[s * GT + h] * exp(ms[s * GT + h] - mm); }}
+        f[h] = exp(mx[h] - mm);
+        tot[h] = t;
+    }}
+    // (the simdgroups' O added in order, the last one writing the result)
+    for (uint s = 0; s + 1u < NSG; s++) {{
+        if (sg == s) {{
+            FOR_UNROLL (uint h = 0; h < GT; h++) {{
+                FOR_UNROLL (uint i = 0; i < DL; i++) {{
+                    const float v = ov[h][i] * f[h];
+                    acc[h * HD + d0 + i] = s == 0u ? v : acc[h * HD + d0 + i] + v;
+                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    if (sg == NSG - 1u) {{
+        FOR_UNROLL (uint h = 0; h < GT; h++) {{
+            device float* oh = o + (r * p.nh + h0 + h) * HD + d0;
+            FOR_UNROLL (uint i = 0; i < DL; i++) {{
+                const float v = ov[h][i] * f[h];
+                oh[i] = (NSG == 1u ? v : acc[h * HD + d0 + i] + v) / tot[h];
+            }}
+        }}
+    }}
+}}
+"
+    ));
+    s
+}

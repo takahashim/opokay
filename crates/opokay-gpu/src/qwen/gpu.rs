@@ -161,6 +161,9 @@ impl QwenGpu {
                     add(KernelId::QwAttnCoop { hd });
                 }
                 let g = cfg.num_heads / nkv;
+                if let Some(k) = attn_dec(&caps, &apple, hd, g, f16) {
+                    add(KernelId::GmAttnDec(k));
+                }
                 if f16 && self.coop_attention && caps.msl && apple.attn_msl && crate::msl::attn_takes(hd, g) {
                     add(KernelId::QwVTail);
                     add(KernelId::QwAttnMsl(crate::msl::Attn::new(hd, g, apple.attn_msl_heads, apple.attn_msl_rows)));
@@ -195,6 +198,21 @@ impl QwenGpu {
         }
         ids
     }
+}
+
+/// Gemma 4's `msl::decode` kernel for head size `hd`, `g` query heads per KV head, where the
+/// device takes it.
+fn attn_dec(
+    caps: &crate::device::DeviceCaps,
+    a: &crate::device::AppleTuning,
+    hd: usize,
+    g: usize,
+    f16: bool,
+) -> Option<crate::msl::AttnDec> {
+    (caps.msl && a.attn_dec && crate::msl::AttnDec::takes(hd, g, 1)).then(|| {
+        let gt = (1..=a.attn_dec_heads.min(g)).rev().find(|d| g.is_multiple_of(*d)).unwrap_or(1);
+        crate::msl::AttnDec { hd, gt, sgs: a.attn_dec_sgs, f16 }
+    })
 }
 
 impl QwenGpu {
@@ -293,9 +311,53 @@ impl QwenGpu {
             );
             return o;
         }
+        // Apple GPUs: the rows that see few keys on `msl::decode`, the others (if any) on the
+        // split kernel, dispatched first (HISTORY 8.103).
+        let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
+        let a = g.tuning.apple;
+        let dec = attn_dec(&g.caps, &a, hd, nh / nkv, store.kv.f16);
+        if dec.is_none() || keys > a.attn_dec_keys {
+            Self::split_attention(&mut g, &o, &qo, &kc, &vc, spec, keys, store.kv.f16, kvd);
+        }
+        if let Some(k) = dec {
+            g.dispatch(
+                KernelId::GmAttnDec(k),
+                &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages],
+                &[
+                    nh as u32,
+                    nkv as u32,
+                    a.attn_dec_keys as u32,
+                    scale.to_bits(),
+                    0,
+                    0,
+                    window.unwrap_or(0) as u32,
+                    kvd as u32,
+                ],
+                ((nh / k.gt) as u32, t as u32),
+            );
+        }
+        o
+    }
+
+    /// Gemma 4's split attention (`GmAttention`, then `GmAttnCombine` when the keys are split)
+    /// of the pass's rows into `o`.
+    #[allow(clippy::too_many_arguments)]
+    fn split_attention(
+        g: &mut crate::Gpu,
+        o: &Tensor,
+        qo: &Tensor,
+        kc: &crate::dev::Buf,
+        vc: &crate::dev::Buf,
+        spec: &AttnSpec,
+        keys: usize,
+        f16: bool,
+        kvd: usize,
+    ) {
+        let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, scale, .. } = spec;
+        let t = qo.rows;
+        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
         // Split the keys when the rows alone give few workgroups (decode).
         const TARGET_WGS: usize = 256;
-        let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
         let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, g.tuning.attn_min_span);
         let (po, pml) = if nsplit > 1 {
             (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
@@ -303,8 +365,8 @@ impl QwenGpu {
             (g.tensor(1, 1), g.tensor(1, 1))
         };
         g.dispatch(
-            KernelId::GmAttention { g: nh / nkv, hd, f16: store.kv.f16 },
-            &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages, po.buf(), pml.buf()],
+            KernelId::GmAttention { g: nh / nkv, hd, f16 },
+            &[o.buf(), qo.buf(), kc, vc, &rows, &pages, po.buf(), pml.buf()],
             &[
                 nh as u32,
                 nkv as u32,
@@ -325,7 +387,6 @@ impl QwenGpu {
                 (nh as u32, t as u32),
             );
         }
-        o
     }
 }
 

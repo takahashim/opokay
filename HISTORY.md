@@ -3093,6 +3093,33 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
 `f32::max` で NaN を落とす形が残っていないか。
 
 
+### 8.103 Apple の GPU で Gemma 4 のデコードの attention を MSL で (2026-12-04)
+
+8.98 の計画の段階 2 の D4。E4B のデコードの attention は、キーを分ける `gm_attention` と、分けた分を合わせる `gm_attn_combine`
+の 2 つで、文脈 64 で 1 トークン 3.0〜4.7 ms かかっていた (`OPOKAY_ABLATE` で飛ばした差)。
+
+**カーネル** `msl::AttnDec` (`gm_attn_dec_d{256,512}_h{G}_s{S}[_kvh]`): (q ヘッド, 行) ごとに 1 スレッドグループ。
+- キーを 4 つずつのブロックで simdgroup に配る。ブロックの K と V を先に読んでから、キーごとに online softmax を進める。
+- simdgroup ごとの結果は、スレッドグループのメモリで決まった順にまとめ、最後の simdgroup が `o` に書く。キーを分けないので
+  `gm_attn_combine` は要らない。
+- 行ごとに、その行が見るキーの数で選ぶ。`attn_dec_keys` (1,024) を超える行はこのカーネルではすぐ返り、前の分割のカーネルが
+  受け持つ (分割のカーネルを先に出す)。パスの `max_pos` では選ばないので、行の値はパスの行数によらない。
+- `AppleTuning::attn_dec` で切り替える (Apple の GPU の既定はオン。780M と 26B-A4B の経路は変わらない)。
+
+**決め方** (`OPOKAY_PROFILE=2` の 1 呼び出しの時間):
+- ブロックのキーの数 1 / 2 / 4 / 8 で 31.3 / 23.0 / 22.4 / 29.5 µs。4 にした。
+- スレッドグループの simdgroup 4 / 8 / 16 で、480 キーの 1 トークン 4.7〜7.8 / 3.6〜5.6 / 4.0〜5.2 ms (分割のカーネル 4.6〜6.2)。
+  8 にした。1 スレッドグループに q ヘッドを 2 つ以上まとめると遅かった。
+
+**結果** (M2、E4B、直接の Metal):
+- `OPOKAY_ABLATE` で見た attention の重さは、文脈 64 で 1 トークン 3.0〜4.7 ms から約 0.9 ms。
+- `qwen_timing` のデコードを前 (8.100) と交互に 10 回: 中央値 43.3 → 37.6 ms、最小 36.5 → 35.3 ms。10 回とも速い。
+- greedy の出力は、6 つのプロンプト (短い 4、長い 2) で llama.cpp と一字一句同じ。
+- `cargo test --workspace`、clippy、wasm32 の check が通る。
+
+**残り**: E4B の `qwen_vs_cpu` (KV f32 と f16、wgpu の経路) を、最終の形 (simdgroup 8) でまだ流していない。前の形 (simdgroup 4) では
+`rows_of_a_pass_match_one_at_a_time` (ビット単位) と `long_context_decode_matches_cpu` が通った。
+
 ### 8.104 NaN を落とす比べ方の洗い出しと、端数の K だけの select (2026-12-04)
 
 8.102、8.103 の「残り」。

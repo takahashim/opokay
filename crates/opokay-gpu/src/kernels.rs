@@ -195,6 +195,8 @@ pub(crate) enum KernelId {
     QwVTail,
     /// qwen35: the prefill attention of `QwAttnCoop` in MSL on Apple GPUs (`msl::attn`).
     QwAttnMsl(msl::Attn),
+    /// Gemma 4's attention of rows that see few keys, on Apple GPUs (`msl::decode`).
+    GmAttnDec(msl::AttnDec),
     /// Gemma 4: q/k/v norms, RoPE and the KV write; the attention without a gate, within a
     /// window, for `g` query heads per KV head and head size `hd`; its merge.
     GmPrep {
@@ -302,6 +304,7 @@ impl KernelId {
             QwAttnCoop { hd } => format!("qw_attn_coop_d{hd}"),
             QwVTail => "qw_v_tail".into(),
             QwAttnMsl(k) => format!("qw_attn_msl_d{}_g{}_h{}_r{}", k.hd, k.g, k.gt, k.r),
+            GmAttnDec(k) => format!("gm_attn_dec_d{}_h{}_s{}{}", k.hd, k.gt, k.sgs, kv(k.f16)),
             GmPrep { f16 } => format!("gm_prep{}", kv(f16)),
             GmAttention { g, hd, f16 } => format!("gm_attention_g{g}_d{hd}{}", kv(f16)),
             GmAttnCombine => "gm_attn_combine".into(),
@@ -362,6 +365,7 @@ impl KernelId {
             QwAttnCoop { .. } => &[false, true, true, true, true, true, true, true, false],
             QwVTail => &[false, true, true, true],
             QwAttnMsl(_) => &[false, true, true, true, true, true, true, true],
+            GmAttnDec(_) => &[false, true, true, true, true, true],
             GmPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
             GmAttention { .. } => &[false, true, true, true, true, true, false, false],
             GmAttnCombine => &[false, true, true],
@@ -480,6 +484,7 @@ impl KernelId {
             QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
             QwVTail => crate::qwen::shaders::V_TAIL.into(),
             QwAttnMsl(k) => k.source(),
+            GmAttnDec(k) => k.source(),
             GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
             GmAttention { g, hd, f16 } => crate::qwen::shaders::with_min_span(
                 crate::qwen::shaders::attention_plain(g, hd, f16),

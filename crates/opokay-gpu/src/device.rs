@@ -203,6 +203,15 @@ pub struct AppleTuning {
     /// A two-stage head's exact logits of its candidates on gemv2's gather kernel, in place
     /// of the host's dot products (HISTORY 8.100).
     pub gather_head: bool,
+    /// Gemma 4's attention of rows that see at most `attn_dec_keys` keys on `msl::decode`
+    /// (`attn_dec_heads` query heads and `attn_dec_sgs` simdgroups a threadgroup), in place of
+    /// the split kernel (M2, E4B, decode at 480 keys: 4 / 8 / 16 simdgroups 4.7-7.8 / 3.6-5.6 /
+    /// 4.0-5.2 ms a token, the split kernel 4.6-6.2; more heads a threadgroup were slower;
+    /// HISTORY 8.103).
+    pub attn_dec: bool,
+    pub attn_dec_keys: usize,
+    pub attn_dec_heads: usize,
+    pub attn_dec_sgs: usize,
     /// The prefill attention of qwen35 (head size 256, f16 KV) on `msl::attn` in place of
     /// the per-row kernel.
     pub attn_msl: bool,
@@ -225,6 +234,10 @@ impl Default for AppleTuning {
             gemm_msl: false,
             gemm_glu: false,
             gather_head: false,
+            attn_dec: false,
+            attn_dec_keys: 1024,
+            attn_dec_heads: 1,
+            attn_dec_sgs: 8,
             attn_msl: false,
             attn_msl_rows: 16,
             attn_msl_heads: 1,
@@ -296,6 +309,7 @@ impl Tuning {
                 gemm_msl: true,
                 gemm_glu: true,
                 gather_head: true,
+                attn_dec: true,
                 attn_msl: true,
                 ..t.apple
             };
