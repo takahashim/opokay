@@ -166,25 +166,24 @@ impl PassTimes {
         }
     }
 
-    /// What a pass of `rows` rows costs, in passes of one row: the measured cost, or one row's
-    /// [`crate::model::ROW_COST`] more for each row, and not less than that of fewer rows.
+    /// What a pass of `rows` rows costs, in passes of one row: the measured cost, or that of the
+    /// most rows measured below it and one row's [`crate::model::ROW_COST`] more for each row
+    /// past them, and not less than that of fewer rows.
     pub fn cost(&self, rows: usize) -> f64 {
-        let measured = |r: usize| self.seen[r] >= 2;
-        let at = |r: usize| {
-            if r > 1 && measured(1) && measured(r) {
-                self.ms[r] / self.ms[1]
-            } else {
-                1.0 + crate::model::ROW_COST * (r - 1) as f64
-            }
-        };
-        (1..=rows).map(at).fold(1.0, f64::max)
+        let measured = |r: usize| r > 1 && self.seen[1] >= 2 && self.seen[r] >= 2;
+        (2..=rows).fold(1.0, |c, r| {
+            if measured(r) { f64::max(c, self.ms[r] / self.ms[1]) } else { c + crate::model::ROW_COST }
+        })
     }
 
     /// The number of drafts in `0..=max` that gives the most tokens per unit of time when each is
     /// kept with chance `a` (until the first one that is not), and that many tokens per pass of
-    /// one row.
+    /// one row. A pass is at most one row longer than the longest tried: the costs of longer
+    /// ones are not known, and trying them from the longest down cost more than they gained
+    /// (Gemma 4 E4B on the M2, HISTORY 8.109).
     pub fn best(&self, a: f64, max: usize) -> (usize, f64) {
-        (0..=max.min(MAX_CHECKPOINTS))
+        let tried = (1..self.seen.len()).rev().find(|&r| self.seen[r] > 0).unwrap_or(1);
+        (0..=max.min(MAX_CHECKPOINTS).min(tried))
             .map(|k| (k, (0..=k).map(|i| a.powi(i as i32)).sum::<f64>() / self.cost(k + 1)))
             .max_by(|x, y| x.1.total_cmp(&y.1))
             .unwrap_or((0, 1.0))
@@ -719,15 +718,25 @@ mod tests {
     fn drafts_by_what_passes_take() {
         use super::PassTimes;
         let mut t = PassTimes::default();
-        // (unmeasured: a row costs ROW_COST, so drafts kept often are worth many)
-        assert_eq!(t.best(0.9, 7).0, 7);
+        // (nothing tried: one draft, a row longer than a pass of one)
+        assert_eq!(t.best(0.9, 7).0, 1);
         assert_eq!(t.best(0.9, 0), (0, 1.0));
+        // (a row longer than the longest tried, by ROW_COST from the longest measured)
+        t.record(1, 1000.0); // (the first is not counted)
+        t.record(1, 42.0);
+        t.record(2, 1000.0);
+        t.record(2, 50.4);
+        assert!((t.cost(2) - 1.2).abs() < 1e-9);
+        assert!((t.cost(4) - (1.2 + 2.0 * crate::model::ROW_COST)).abs() < 1e-9);
+        assert_eq!(t.best(0.9, 7).0, 2);
         // M2's Gemma 4 E4B (HISTORY 8.98): 2 rows as 1, 3 rows 1.4, 4 rows 2.1 passes of one
+        let mut t = PassTimes::default();
         for (rows, ms) in [(1, 42.0), (2, 43.0), (3, 59.0), (4, 90.0), (8, 100.0)] {
-            t.record(rows, 1000.0); // (the first is not counted)
+            t.record(rows, 1000.0);
             t.record(rows, ms);
         }
         assert!((t.cost(2) - 43.0 / 42.0).abs() < 1e-9);
+        assert!((t.cost(6) - (90.0 / 42.0 + 2.0 * crate::model::ROW_COST)).abs() < 1e-9);
         assert_eq!(t.best(0.6, 7).0, 1);
         assert_eq!(t.best(0.95, 3).0, 2);
         // (drafts seldom kept: none)

@@ -26,8 +26,9 @@ What changed, for somebody deciding whether to upgrade.
 - Models without an MTP head (Gemma 4, Qwen3.5 without `--mtp`) decode speculatively with drafts
   from the context when one sequence generates: the tokens that followed the last three earlier
   are verified in one pass when, by the times the engine's passes took, they promise more tokens
-  a second. Greedy output is the same and sampled output is distributed the same; `--drafts 0`
-  turns it off.
+  a second (Gemma 4 E4B on an M2: rewriting code 1.5 to 2.6 times as fast, chat and summaries
+  within a few percent). Greedy output is the same and sampled output is distributed the same;
+  `--drafts 0` turns it off.
 - Gemma 4's GELU no longer turns into NaN on Metal for large activations.
 
 ## 0.1.2 - 2026-12-02
