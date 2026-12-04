@@ -3154,3 +3154,19 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
   gelu_glu 1,028、xquant 1,037、rmsnorm 1,031、add 1,040、attention (`gm_prep`、`gm_att`、`qw_attn`) 1,034 tok/s で、各 3〜4%。
   1 種類をなくしても 1,122 に届かない。llama.cpp との差は行列積 (Q4_0 の整数 GEMM) とこれらの合計で、融合 (rmsnorm と xquant、
   gelu_glu と xquant など) で縮めるなら 30 ms ほど (見積もり、6%)。
+
+**E4B のプリフィルが llama.cpp より遅い理由 (同じ日、`GGML_VK_PERF_LOGGER=1 llama-bench -p 512` との並べ)**:
+- llama.cpp は `int dot: 0`、`matrix cores: KHR_coopmat` と報告し、Q4_0 の GEMM を行列コアの f16 で動かす (opokay の整数 dot4 とは別の経路)。
+  層 24 以降は 1 行だけ通す (`MUL_MAT_VEC n=1` が 36 回)。opokay と同じ枝刈り。
+- 演算ごとの合計 (ms、512 トークン): llama.cpp は全体 454 で、q4_0 の GEMM 360、f16 の層ごとの射影 7.5、GEMV 19.8 (出力行列 7.8 を含む)、
+  GLU 19.5、FLASH_ATTN 15.1、RMS_NORM の仲間 約 29。opokay (`OPOKAY_PROFILE=2`、カーネルの時間) は GEMM 約 405、それ以外 約 100、全体 510。
+  差 56 ms の内訳は GEMM が約 38、非 GEMM が約 13。
+- 大きい GEMM (カーネルの時間): gate/up 相当は opokay の 20480x2560 が 8.85 ms、llama.cpp は 10240x2560 を 2 回で 7.8〜9.0 ms。
+  down は 4.34 ms 対 3.9〜4.5 ms。llama.cpp の 1 回目と 2 回目が 10% ほど違う (517 対 454 ms) ので、この差は誤差と同じ大きさ。
+  小さい形 (q/o の 2048x2560 など) は同じか opokay が速い。つまり 1 つの形が飛び抜けて遅いのではなく、全体に 1 割ほど。
+- GEMM の速さは (2 x 512 x n x k) / 時間 で、opokay の MLP が約 6.1 TFLOPs、llama.cpp が 5.9〜6.9。9B の Q4_K_S は opokay 約 4.9 で、llama.cpp は
+  Q4_K を f16 に戻す仕事が重く opokay が速い。Q4_0 は戻す仕事が軽いので、行列コアの経路が整数 dot4 の経路に追いつく。
+- 単体のテスト (`gemm_coop_timing` に Int8 を足して、乱数の重みと入力) は 20480x2560 が 12.9 ms (2.08 T MAC/s) と、実際の
+  パスの中 (8.85 ms) より遅く出て、10240x2560 の 2 倍 (8.3 ms) にもならない。値依存の電力で周波数が下がる可能性があり、絶対値は
+  実際のパスの中のカーネルの時間で見る。(原因は未確認。)
+- `OPOKAY_ABLATE=only:gemmint` の 431 ms は、カーネルの間の隙間と CPU を含むので、llama.cpp の演算の合計とは比べない。
