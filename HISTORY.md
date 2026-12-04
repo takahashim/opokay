@@ -3182,3 +3182,45 @@ PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」に�
   (f16 の WMMA) は 469 tok/s で、整数 dot4 の 1,000 より遅い。
 - 環境変数での切り替え (`llama-bench -p 512`、4 回): 既定 1,122、`GGML_VK_DISABLE_COOPMAT=1` 700、`GGML_VK_DISABLE_FUSION=1` 1,020。
   llama.cpp の融合 (RMS_NORM_MUL_ADD などの 5 種) は 9% (約 45 ms) 効いている。
+
+**E4B のプリフィルの差の内訳 (同じ日、780M、512 トークン)**
+
+調べ方と結果:
+1. **同じ形・同じデータの GEMM** (`llama.cpp` の `test-backend-ops perf -o MUL_MAT`、別ディレクトリにビルド、m=4096 n=512 k=14336、
+   乱数) とうちの `gemm_coop_timing` (Int8 を足して一時的に測った、3 周目): Q4_0 は llama.cpp 7.01 TFLOPs、opokay 6.46 (9.31 ms、92%)。
+   Q8_0 は 4.76 対 5.54、Q4_K は 4.58 対 6.18 で opokay が速い。f16 の重み (行列コア f16) は llama.cpp でも 4.07。
+   Q4_0 だけ llama.cpp の整数 WMMA (`v_wmma_i32_16x16x16_iu8`) が優る。
+2. **カーネル時間のカテゴリ別の並べ** (opokay は `OPOKAY_PROFILE=2` の合計から、ウォームアップ分 (`gemvi2_1ix4` 80 回のうち 61 回) を引いた。
+   両方ともタイムスタンプの合計で、llama.cpp の合計 454 ms は壁時計 456 ms と一致):
+
+   | 分類 | llama.cpp (ms) | opokay (ms) |
+   |---|---|---|
+   | GEMM (llama.cpp は活性化の量子化を含む) | 367 | 376 + xquant 23 = 399 |
+   | GEMV (1 行の層 18 と出力行列 7) | 19.8 | 約 21 |
+   | attention とその前処理 (q/k/v の norm、RoPE、KV への書き込み) | 約 22 | 22.8 |
+   | norm、足し算、スケール | 約 26 | 32.3 |
+   | GLU / gelu | 20.1 | 18.4 |
+   | 合計 | 454 | 約 494 |
+
+   差の約 40 ms のうち GEMM と量子化が約 32 ms、norm と足し算が約 6 ms、ほかは同じ。壁時計では 511 対 456 ms で、差 55 ms のうち残りの約 15 ms は
+   プロファイルの膨らみ (ディスパッチごとの計時) と層ごとの入力のホスト側 (512 行で 5.9 ms、うち展開 4.2、アップロード 1.6)。
+3. **GPU の遊びは無い**: `OPOKAY_PROFILE=2` のカーネル時間の合計 (約 520 ms、ウォームアップ補正前) とパスの壁時計 (0.53 s) がほぼ一致。
+4. **提出の間隔** (一時的に `OPOKAY_SUBMIT_FLOPS` で `submit_flops` を上書きして測った、プリフィル 512、tok/s): 既定の 32e9 が 995〜1,000、
+   0.25e9 が 1,010、1e9 が 1,007〜1,020、2e9 が 1,014〜1,020、4e9 が 1,015〜1,020、8e9 が 1,007〜1,017、100e9 が 958〜968、1e13 (1 パス 1 回) が 959〜961。
+   2e9〜8e9 で +1.8%。小さい間隔ほど GPU が早く動き出す (1 回の提出ではホストの記録 (約 120 ms) が終わるまで GPU が待つ)。ほかのモデルでは未確認。
+5. **ISA の比較** (`RADV_DEBUG=shaders`、`tools` は scratchpad の `isa.py`): opokay の Q4_0、`tn` 8、1 plane の `gemm_int` は VGPR 96、LDS 10,240 B、
+   SIMD あたり 10 wave、命令 2,538 (VALU 1,864 のうち `v_dot4_i32_iu8` が 1,024 で 55%、`cvt` 128、`fma` 130、`mul` 141、その他 約 440)。
+   llama.cpp の `matmul_q4_0_q8_1` は VGPR 128、LDS 40,960 B、SIMD あたり 8 wave、命令 1,821 (VALU 726、VOPD 131)。
+   dot4 は 8.61 の通り 2.0〜4.0 サイクル (GEMM のオペランドの並びでは約 2.8、約 11.5 TOPS)。opokay の 6.46 TFLOPs は、ピーク
+   15.95 TOPS (2 サイクル) の 40%、約 11.5 TOPS の 56%。dot4 以外の命令を詰めても、dot4 だけで上限が決まる (見積もり)。
+6. **llama.cpp の融合**: Vulkan バックエンドの融合は RMS_NORM+MUL、+ADD、+ADD+MUL、+ROPE (+VIEW+SET_ROWS)、UNARY+MUL、ADD の連なり、MUL_MAT+ADD、
+   top-k の MoE など。`GGML_VK_DISABLE_FUSION=1` で 1,122 → 1,020 tok/s (9%)。opokay には `add_norm_sg`、`norm2`、`gm_prep`、`gelu_glu` が既にあり、
+   llama.cpp にあって opokay に無いのは RMS_NORM+MUL+ADD+MUL (残差の足し算とレイヤーのスカラーを norm に入れる) 程度。
+   活性化の量子化を前のカーネルに入れる融合は llama.cpp に無い (MoE の GLU と量子化の融合は opokay に既にある、`glu_epilogue`)。
+
+**結論**: E4B のプリフィルが llama.cpp より約 1 割遅いのは、主に Q4_0 の GEMM (llama.cpp は整数の行列コア iu8、opokay はベクトルの dot4 で、
+単体で 8%、パス全体で約 32 ms)。非 GEMM は 6〜8 ms の差。整数の行列コアは naga 30 が受け付けない (f16 と f32 のみ)。
+
+見込める短縮 (見積もり、プリフィル 512、E4B): 提出の間隔 約 18 ms (測定済み)。gelu_glu と量子化の融合 約 12 ms (gate/up の出力 42 MB の読み書きが
+消える、`xquant` 23 ms の一部)。rmsnorm と量子化の融合 約 9 ms。残差の足し算とスケールの norm への融合 約 6 ms。dot4 以外の命令を詰める
+GEMM 約 10〜20 ms。合わせて 55 ms の差に届く範囲だが、どれも単体では 1〜4%。
