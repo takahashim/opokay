@@ -3030,3 +3030,26 @@ logits を GPU で計算するようにした。
   23.04 tok/s (この時間帯は llama.cpp も普段の 26 tok/s から落ちていた)。
 - greedy の出力は 6 つのプロンプトで llama.cpp と一字一句同じまま。`cargo test --workspace`、clippy、wasm32 の check
   (wasm32 の `attn_takes` の未使用の警告は 8.97 から)。780M の経路は変わらない (`gather_head` は Apple だけ)。
+
+### 8.101 780M での E4B の確認と、`serve` が E4B の答えを reasoning に入れていた件 (2026-12-04)
+
+PR #19 (gemma-e4b) を 780M (Vulkan) で確かめた。8.95 の「残り」にあった 780M での 26B-A4B と E4B の確認。
+
+**確認** (E4B の QAT Q4_0、`HF_HUB_DISABLE_XET=1` で取得。xet 経由は何度か止まった):
+- `cargo test --workspace`、clippy、wasm32 の check、Qwen3.5-0.8B の GPU のテスト (ignored の 17 + 14 本) が通る。26B-A4B の chat も動く (29 tok/s)。
+- `qwen_vs_cpu` (`OPOKAY_QWEN35` に E4B): 14 本中 13 本が通る。`gpu_matches_cpu` はデコードの 2 行目が 5.56e-2 で基準 (5e-2) を超える
+  (8.94 の M2 の 5.55e-2 と同じ。40 行のパスは各層 1.6e-2 以下、logits 4.33e-3、argmax 40/40)。
+- llama.cpp (Vulkan、同じ GGUF) との照合、`/v1/chat/completions` の温度 0 で 5 つのプロンプト: 思考オフは 3 つが一字一句同じ、2 つは
+  末尾の空白だけの差 (opokay は `trim_end`)。思考オン (reasoning と content をつなげて) は 4/5 が同じで、1 つが約 280 トークン目で分かれた。
+- 速さ (opokay は `qwen_timing --two-stage` の 1 回、llama.cpp は `llama-bench` の 2 回): プリフィル 512 / 4,096 で 1,006 / 1,065 対
+  1,120 / 1,096 tok/s、デコード 23.4 / 22.7 対 25.7 tok/s。
+
+**`serve` の不具合**: 思考オン (既定) で E4B が思考チャンネルを開かずに答えると、`Splitter` が出力の先頭から reasoning としていたので、
+答え全体が `reasoning_content` に入り `content` が空だった (llama-server は `content`)。E4B のテンプレートはプロンプトに空のチャンネルを
+置かず、簡単な質問には思考なしで答える。E4B (`empty_thought: false`) で思考がオンのときは、`<|channel>` が来るまでを答えとし、
+来たら reasoning にする (`Splitter::opens`)。開かれていない `<channel|>` は捨てる。
+
+26B-A4B は従来どおり (先頭から reasoning)。最初は Gemma 全部に入れたが、26B-A4B の「17*23は? 考えてから答えて。」(モデルは
+`1*23` と読み、思考が `<|channel>` なしで `-thought` から始まる) で思考の本文が content に流れたので、E4B だけにした。
+
+**残り**: 26B-A4B が「17*23」を「1*23」と読む件 (変更前も同じ出力)。

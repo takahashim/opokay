@@ -227,6 +227,10 @@ struct Splitter {
     /// A word the thinking starts with, not shown (Gemma 4's `thought`).
     think_word: &'static str,
     reasoning: bool,
+    /// The thinking is on but the reply has not opened it yet: the text is the answer's until
+    /// `think_start` comes (Gemma 4's turn does not begin inside its thought channel, and a
+    /// reply to a plain question may not open one at all).
+    opens: bool,
     dec: StreamDecoder,
     /// Still at the start of the current part (whitespace is dropped).
     lead: bool,
@@ -240,13 +244,20 @@ enum Part {
 
 impl Splitter {
     fn new(app: &App, thinking: bool) -> Self {
+        // (26B-A4B's turn is taken as inside its thought channel from the start, as before;
+        // E4B's template has no channel in the prompt and its reply may open none)
+        let opens = thinking
+            && matches!(app.format, Format::Gemma4 { empty_thought: false })
+            && app.think_start.is_some()
+            && app.think_end.is_some();
         Splitter {
             tok: app.tok.clone(),
             think_end: app.think_end,
             think_start: app.think_start,
             think_word: if matches!(app.format, Format::Gemma4 { .. }) { "thought" } else { "" },
             // (a model with no end of thinking has none)
-            reasoning: thinking && app.think_end.is_some(),
+            reasoning: thinking && app.think_end.is_some() && !opens,
+            opens,
             dec: StreamDecoder::new(),
             lead: true,
         }
@@ -272,7 +283,19 @@ impl Splitter {
     }
 
     fn push(&mut self, id: u32) -> Vec<(Part, String)> {
+        if self.opens && Some(id) == self.think_start {
+            let rest = self.dec.finish();
+            let out = self.emit(rest);
+            self.opens = false;
+            self.reasoning = true;
+            self.lead = true;
+            return out.into_iter().collect();
+        }
         if self.reasoning && Some(id) == self.think_start {
+            return Vec::new();
+        }
+        if self.opens && Some(id) == self.think_end {
+            // (a thought closed that was never opened)
             return Vec::new();
         }
         if self.reasoning && Some(id) == self.think_end {
@@ -449,6 +472,7 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opokay_model::AddedToken;
 
     #[test]
     fn requests_parse_into_messages_and_options() {
@@ -473,6 +497,72 @@ mod tests {
         let off = parse(&json!({"messages": [], "chat_template_kwargs": {"enable_thinking": false}})).unwrap();
         assert!(!off.opts.enable_thinking);
         assert!(!parse(&json!({"messages": [], "reasoning_effort": "none"})).unwrap().opts.enable_thinking);
+    }
+
+    /// A tokenizer of the single bytes and Gemma 4's channel tokens.
+    fn channel_tokenizer() -> Arc<Tokenizer> {
+        // (GPT-2's byte -> character table, as the tokenizer reads a vocabulary)
+        let keep: Vec<u32> = (33..=126).chain(161..=172).chain(174..=255).collect();
+        let mut extra = 0;
+        let vocab: Vec<(String, u32)> = (0u32..256)
+            .map(|b| {
+                let c = if keep.contains(&b) {
+                    char::from_u32(b).unwrap()
+                } else {
+                    extra += 1;
+                    char::from_u32(255 + extra).unwrap()
+                };
+                (c.to_string(), b)
+            })
+            .collect();
+        // (`thought` is one token in the real vocabulary, which the word's removal relies on)
+        let added = [("<|channel>", 300, true), ("<channel|>", 301, true), ("thought", 302, false)]
+            .map(|(content, id, special)| AddedToken { content: content.into(), id, special })
+            .to_vec();
+        Arc::new(Tokenizer::new(&vocab, &[], added).unwrap())
+    }
+
+    /// What a reply's tokens make of a `Splitter` with the thinking `thinking`, as (reasoning, content).
+    fn split_reply(tok: &Arc<Tokenizer>, thinking: bool, ids: &[u32]) -> (String, String) {
+        let (think_end, think_start) = (tok.token_id("<channel|>"), tok.token_id("<|channel>"));
+        let opens = thinking;
+        let mut split = Splitter {
+            tok: tok.clone(),
+            think_end,
+            think_start,
+            think_word: "thought",
+            reasoning: false,
+            opens,
+            dec: StreamDecoder::new(),
+            lead: true,
+        };
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let mut parts: Vec<(Part, String)> = ids.iter().flat_map(|&id| split.push(id)).collect();
+        parts.extend(split.finish());
+        for (part, t) in parts {
+            match part {
+                Part::Reasoning => reasoning += &t,
+                Part::Content => content += &t,
+            }
+        }
+        (reasoning, content)
+    }
+
+    #[test]
+    fn gemma_answers_without_a_thought_channel_are_content() {
+        let tok = channel_tokenizer();
+        let ids = |s: &str| tok.encode(s);
+        // thinking on, a reply that opens no channel (E4B on a plain question): all answer
+        assert_eq!(split_reply(&tok, true, &ids("Tokyo.")), (String::new(), "Tokyo.".to_string()));
+        // thinking on, a reply that thinks first
+        assert_eq!(
+            split_reply(&tok, true, &ids("<|channel>thought\nhmm<channel|>Yes.")),
+            ("hmm".to_string(), "Yes.".to_string())
+        );
+        // a thought closed that was never opened is not shown
+        assert_eq!(split_reply(&tok, true, &ids("a<channel|>b")), (String::new(), "ab".to_string()));
+        // thinking off, the channel already empty in the prompt: the reply is the answer
+        assert_eq!(split_reply(&tok, false, &ids("Yes.")), (String::new(), "Yes.".to_string()));
     }
 
     #[test]
