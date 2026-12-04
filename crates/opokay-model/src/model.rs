@@ -1389,18 +1389,29 @@ impl<B: QwenOps> Model<B> {
             // pass reads: only the rows whose logits are asked go through them, and a pass with
             // none skips them (as llama.cpp prunes the rows before its first KV-shared layer).
             let own = self.cfg.gemma.as_ref().map_or(self.layers.len(), |g| g.kv_layers);
+            // The last layer with K and V of its own passes on only its K and V to them: it writes
+            // all rows' and goes on with the rows asked alone (HISTORY 8.99).
             if trace || keep_h || own == self.layers.len() || out.len() == t {
                 let h = trace.then_some(&mut hidden);
-                gemma_layers(b, &mut self.store, &self.layers, 0, eps, &mut x, per_layer, h);
+                gemma_layers(b, &mut self.store, &self.layers, 0, eps, &mut x, per_layer, false, h);
             } else {
-                gemma_layers(b, &mut self.store, &self.layers[..own], 0, eps, &mut x, per_layer, None);
+                let last = own - 1;
+                gemma_layers(b, &mut self.store, &self.layers[..last], 0, eps, &mut x, per_layer, false, None);
+                let layer = &self.layers[last];
+                let Mixer::Attn { spec, kv: Ok((k, k_norm)), v, .. } = &layer.mixer else {
+                    unreachable!("a Gemma 4 layer with K and V of its own")
+                };
+                let n = b.rmsnorm(&x, &layer.in_norm, eps);
+                let kt = b.matmul(&n, k);
+                let vt = v.as_ref().map(|v| b.matmul(&n, v));
+                b.store_kv(&mut self.store, last, spec, &kt, vt.as_ref(), k_norm);
                 if !out.is_empty() {
                     x = b.select_rows(&x, out);
                     let picked = per_layer.map(|(all, dim)| (b.select_rows(all, out), dim));
                     let picked = picked.as_ref().map(|(all, dim)| (all, *dim));
                     let slot = out.iter().map(|&r| pass.slot[r]).collect();
                     b.begin_pass(&Pass { meta: pass.meta.select(out), slot, ckpt: false });
-                    gemma_layers(b, &mut self.store, &self.layers[own..], own, eps, &mut x, picked, None);
+                    gemma_layers(b, &mut self.store, &self.layers[last..], last, eps, &mut x, picked, true, None);
                 }
                 pruned = true;
             }
@@ -1642,7 +1653,8 @@ fn per_layer_inputs<B: QwenOps>(
 
 /// Gemma 4's layers `layers` (the model's from its layer `first` on) on `x` (the scaled
 /// embeddings, or the output of the layer before), which becomes the last one's output.
-/// `per_layer`: the rows' per-layer inputs and their width (E2B, E4B).
+/// `per_layer`: the rows' per-layer inputs and their width (E2B, E4B). `stored`: the first
+/// layer's K and V of these rows are in its arena already ([`QwenOps::store_kv`]).
 #[allow(clippy::too_many_arguments)]
 fn gemma_layers<B: QwenOps>(
     b: &mut B,
@@ -1652,6 +1664,7 @@ fn gemma_layers<B: QwenOps>(
     eps: f32,
     x: &mut B::Tensor,
     per_layer: Option<(&B::Tensor, usize)>,
+    stored: bool,
     mut hidden: Option<&mut Vec<Vec<f32>>>,
 ) {
     // (each layer's input norm is taken by the end of the layer before: `gemma_tail`)
@@ -1667,6 +1680,7 @@ fn gemma_layers<B: QwenOps>(
         };
         let qt = b.matmul(&n, q);
         let att = match kv {
+            Ok(_) if stored && i == 0 => b.attention_shared(store, li, spec, &qt, q_norm),
             Ok((k, k_norm)) => {
                 let kt = b.matmul(&n, k);
                 let vt = v.as_ref().map(|v| b.matmul(&n, v));

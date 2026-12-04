@@ -458,6 +458,18 @@ impl QwenOps for Cpu {
         self.attend(store, layer, spec, q_all, q_norm, Some((k_all, v_all, k_norm)))
     }
 
+    fn store_kv(
+        &mut self,
+        store: &mut Store,
+        layer: usize,
+        spec: &AttnSpec,
+        k: &Tensor,
+        v: Option<&Tensor>,
+        k_norm: &Weight,
+    ) {
+        self.write_kv(store, layer, spec, k, v, k_norm);
+    }
+
     fn attention_shared(
         &mut self,
         store: &mut Store,
@@ -485,23 +497,15 @@ impl Cpu {
         q_norm: &Weight,
         kv: Option<(&Tensor, Option<&Tensor>, &Weight)>,
     ) -> Tensor {
+        if let Some((k_all, v_all, k_norm)) = kv {
+            self.write_kv(store, layer, spec, k_all, v_all, k_norm);
+        }
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
         let eps = store.cfg.rms_norm_eps;
         let (t, kv_dim, meta) = (q_all.rows, store.kv_dim(), &self.pass.meta);
-        let (q_norm, ones) = (q_norm.vec(), vec![0f32; hd]);
+        let q_norm = q_norm.vec();
         let inv_freq = if global_rope { &store.inv_freq_global } else { &store.inv_freq };
         let half = inv_freq.len();
-        // (NeoX's halves: pair i with i + half, half of the rotated dimensions)
-        let rope = |row: &mut [f32], cos: &[f32], sin: &[f32]| {
-            for i in 0..half {
-                let (x1, x2) = (row[i], row[i + half]);
-                row[i] = x1 * cos[i] - x2 * sin[i];
-                row[i + half] = x2 * cos[i] + x1 * sin[i];
-            }
-        };
-        let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;
-        ensure_len(&mut store.k[layer], need, store.kv_pages * PAGE * kv_dim);
-        ensure_len(&mut store.v[layer], need, store.kv_pages * PAGE * kv_dim);
         let mut q = vec![0f32; t * nh * hd];
         for ti in 0..t {
             let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
@@ -513,18 +517,7 @@ impl Cpu {
                 let src = &q_all.data[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
                 let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
                 rmsnorm_row(src, q_norm, 1.0, eps, dst);
-                rope(dst, &cos, &sin);
-            }
-            let at = meta.kv_slot[ti] as usize * kv_dim;
-            let Some((k_all, v_all, k_norm)) = kv else { continue };
-            for hh in 0..nkv {
-                let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
-                let dst = &mut store.k[layer][at + hh * hd..at + (hh + 1) * hd];
-                rmsnorm_row(src, k_norm.vec(), 1.0, eps, dst);
-                rope(dst, &cos, &sin);
-                let vs = v_all.unwrap_or(k_all);
-                let src = &vs.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
-                rmsnorm_row(src, &ones, 1.0, eps, &mut store.v[layer][at + hh * hd..at + (hh + 1) * hd]);
+                rope_neox(dst, &cos, &sin);
             }
         }
         let (kc, vc) = (&store.k[layer], &store.v[layer]);
@@ -556,6 +549,56 @@ impl Cpu {
             })
             .collect();
         tensor(t, nh * hd, heads.concat())
+    }
+
+    /// The rows' K (normed with `k_norm`, rotated) and V (normed without weights; the keys'
+    /// projection without `v`) of layer `layer` to its arena.
+    fn write_kv(
+        &mut self,
+        store: &mut Store,
+        layer: usize,
+        spec: &AttnSpec,
+        k_all: &Tensor,
+        v_all: Option<&Tensor>,
+        k_norm: &Weight,
+    ) {
+        let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
+        let eps = store.cfg.rms_norm_eps;
+        let (t, kv_dim, meta) = (k_all.rows, store.kv_dim(), &self.pass.meta);
+        let ones = vec![0f32; hd];
+        let inv_freq = if global_rope { &store.inv_freq_global } else { &store.inv_freq };
+        let half = inv_freq.len();
+        let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;
+        ensure_len(&mut store.k[layer], need, store.kv_pages * PAGE * kv_dim);
+        ensure_len(&mut store.v[layer], need, store.kv_pages * PAGE * kv_dim);
+        for ti in 0..t {
+            let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
+            for (i, &f) in inv_freq.iter().enumerate() {
+                let ang = meta.pos[ti] as f32 * f;
+                (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
+            }
+            let at = meta.kv_slot[ti] as usize * kv_dim;
+            for hh in 0..nkv {
+                let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
+                let dst = &mut store.k[layer][at + hh * hd..at + (hh + 1) * hd];
+                rmsnorm_row(src, k_norm.vec(), 1.0, eps, dst);
+                rope_neox(dst, &cos, &sin);
+                let vs = v_all.unwrap_or(k_all);
+                let src = &vs.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
+                rmsnorm_row(src, &ones, 1.0, eps, &mut store.v[layer][at + hh * hd..at + (hh + 1) * hd]);
+            }
+        }
+    }
+}
+
+/// NeoX's rotation: pairs `i` and `i + half` (`half` the length of `cos`), half of the
+/// rotated dimensions.
+fn rope_neox(row: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = cos.len();
+    for i in 0..half {
+        let (x1, x2) = (row[i], row[i + half]);
+        row[i] = x1 * cos[i] - x2 * sin[i];
+        row[i + half] = x2 * cos[i] + x1 * sin[i];
     }
 }
 

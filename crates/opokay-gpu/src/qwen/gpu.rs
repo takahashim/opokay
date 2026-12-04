@@ -581,10 +581,7 @@ impl QwenOps for QwenGpu {
     fn matmul_glu_act(&mut self, x: &Tensor, w: &Weight, act: Act) -> Tensor {
         match act {
             Act::Silu => self.gpu.matmul_glu(x, w),
-            Act::Gelu => {
-                let gu = self.gpu.matmul(x, w);
-                self.gpu.gelu_glu(&gu)
-            }
+            Act::Gelu => self.gpu.matmul_gelu_glu(x, w),
         }
     }
 
@@ -608,6 +605,56 @@ impl QwenOps for QwenGpu {
         k_norm: &Weight,
     ) -> Tensor {
         self.attend(store, layer, spec, q, q_norm, Some((k, v, k_norm)))
+    }
+
+    fn store_kv(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        k: &Tensor,
+        v: Option<&Tensor>,
+        k_norm: &Weight,
+    ) {
+        // (`attend`'s preparation without query heads: its K and V workgroups alone, the
+        // queries' bindings filled by what they do not read)
+        let c = &store.cfg;
+        let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
+        let rope = match (&store.rope_global, global_rope) {
+            (Some(tab), true) => (tab, c.gemma.as_ref().map_or(0, |g| g.global_head_dim / 2)),
+            _ => (&store.rope, c.rotary_dim / 2),
+        };
+        let mut g = self.gpu.g();
+        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
+        let rows = g.meta_buf(MetaBuf::Rows);
+        let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
+        let none = g.tensor(1, 1);
+        g.dispatch(
+            KernelId::GmPrep { f16: store.kv.f16 },
+            &[
+                none.buf(),
+                &kc,
+                &vc,
+                k.buf(),
+                k.buf(),
+                v.unwrap_or(k).buf(),
+                vector(k_norm),
+                vector(k_norm),
+                rope.0,
+                &rows,
+            ],
+            &[
+                0,
+                nkv as u32,
+                hd as u32,
+                c.rms_norm_eps.to_bits(),
+                rope.1 as u32,
+                store.max_pos as u32,
+                c.kv_dim() as u32,
+                v.is_some() as u32,
+            ],
+            (nkv as u32, k.rows as u32),
+        );
     }
 
     fn attention_shared(

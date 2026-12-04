@@ -51,8 +51,8 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
   カーネル (0.8B の 16k で行ごとのカーネルの約 2 倍、mlx-lm の 8 ビットの約 94%。512 と 4k は mlx-lm より速い、HISTORY 8.92、8.93)。
   プリフィルの行列積は half のタイル (llama.cpp と同じ丸め、f32 のタイルより 11% 速い、`--gemm coop` で f32、HISTORY 8.97)。9B は未確認、載るのは 9B まで。
 - Gemma 4 E4B (google の QAT Q4_0、5.15 GB) も CPU と GPU で動く (HISTORY 8.94): 密な FFN、層ごとの入力、KV の共有 (後ろの 18 層は
-  前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィルは llama.cpp と並ぶ (512 で 484〜521 対
-  499〜540 tok/s、4,096 で 484〜510 対 459〜475)、デコードは 89% (1 トークン 42.1 対 37.3 ms、HISTORY 8.97)。26B-A4B はこの Mac に
+  前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィルは llama.cpp より速い (512 で 542〜552 対
+  531〜537 tok/s、4,096 で 532〜538 対 447〜466、HISTORY 8.99)、デコードは 89% (1 トークン 42.1 対 37.3 ms、HISTORY 8.97)。26B-A4B はこの Mac に
   載らないので、Gemma の経路を変えたら 780M で確かめる。
 - Mac には llama.cpp が Homebrew で入っている (`llama-server`、`llama-bench`。照合は `/completion` に生のプロンプトと温度 0)。
 - 次の候補 (DESIGN §9): thinking の量の制御など。

@@ -537,7 +537,13 @@ impl GpuBackend {
     /// `swiglu(x · wᵀ)` for a matrix of rows `[gate | up]`, in one kernel where it can.
     pub fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let gemv = self.gemv;
-        self.g().matmul_glu(x, w, gemv)
+        self.g().matmul_glu(x, w, gemv, msl::GluAct::Silu)
+    }
+    /// `gelu(gate) * up` of `x · wᵀ` for a matrix of rows `[gate | up]`, in one kernel where it
+    /// can.
+    pub fn matmul_gelu_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
+        let gemv = self.gemv;
+        self.g().matmul_glu(x, w, gemv, msl::GluAct::Gelu)
     }
     /// The given rows of `x`.
     pub fn select_rows(&mut self, x: &Tensor, rows: &[usize]) -> Tensor {

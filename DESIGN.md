@@ -43,7 +43,9 @@ Mac (Apple M2、GPU 10 コア、ユニファイドメモリ 16 GB) でも動く 
 0.8B で GPU のカーネルテスト、CPU との一致 (`qwen_vs_cpu`)、投機ありと無しの greedy の一致を確かめた。DeltaNet の状態の更新はヘッドを 4 つのワークグループに分ける (デコード 7%、プリフィル 10〜17% 速い、HISTORY 8.78)。整数の内積の命令が無いので
 行列積は f32 (yaxus の Apple 向けのカーネル)。17 行以上のパスの行列積は 8x8 の simdgroup 行列の MSL のカーネル (`msl::gemm`) で、
 重みと活性を half に丸めたタイルを掛けて f32 で足す (llama.cpp と同じ。f32 のタイルより 11% 速い、`--gemm coop` で f32、
-HISTORY 8.97)。f16 のタイルのときはパスの残りの行もタイルに通す (行の値がパスの組み方によらない)。16 行までのパスは `msl::gemv2`
+HISTORY 8.97)。f16 のタイルのときはパスの残りの行もタイルに通す (行の値がパスの組み方によらない)。gate / up を積み重ねた
+行列 (GLU) では、タイルの各 simdgroup が gate の 16 行とその up の 16 行を持ち、`act(gate) * up` を書く (SiLU と GELU、
+`AppleTuning::gemm_glu`、E4B のプリフィルで 1〜3%、HISTORY 8.99)。16 行までのパスは `msl::gemv2`
 で、行の値はパスの行数によらずビット単位で同じ。Q4_0 は専用の計算 (ブロックごとに `s (Σ q x - 8 Σ x)`、3 行までスカラー、
 4 行から同じ順の行列) で、1 行の読み出しが Q8_0 と同じ 85〜90 GB/s (HISTORY 8.97)。16x16 の行列コアが無いので、17 行以上の
 パスの attention は Metal の 8x8 の simdgroup 行列で MSL のカーネル (`qw_attn_msl_*`、0.8B の 16,384 トークンのプリフィルが
@@ -82,9 +84,10 @@ HISTORY 8.97)。f16 のタイルのときはパスの残りの行もタイルに
   (トークンの表 `per_layer_token_embd` の行と、埋め込みの射影を足した 42 x 256 の値) を、各層が MLP の後で
   `x += rmsnorm(proj · (gelu(inp_gate · x) * 入力), post_norm)` と使う (`PerLayerInputs`、`PerLayer`)。表 (Q6_K、2.3 GB) は GPU に
   載せず、パスの行をホストで展開して送る (`Weight::Lookup`。読み込み時に別のスレッドで表のページを読んでおく、HISTORY 8.97)。KV を書かない層 24 以降は logits の要る行だけを通し、プリフィルの
-  途中のパスでは飛ばす (HISTORY 8.95)。チャットは 26B-A4B と同じ形式で、思考なしのときの空の思考チャンネルだけ GGUF の
+  途中のパスでは飛ばす (HISTORY 8.95)。KV を持つ最後の層 (層 23) も、全行では K と V を書くだけ (`QwenOps::store_kv`) で、
+  attention と MLP は logits の要る行だけ (自分の KV を `attention_shared` で読む。プリフィル 4,096 で 5〜7%、HISTORY 8.99)。チャットは 26B-A4B と同じ形式で、思考なしのときの空の思考チャンネルだけ GGUF の
   テンプレートに従う (E4B は付けない、`Gemma4::empty_thought`)。greedy の出力は llama.cpp と一字一句同じ (6 つのプロンプト)。
-  M2 でプリフィル 512 / 4,096 が 484〜521 / 484〜510 tok/s (llama.cpp 499〜540 / 459〜475)、デコードは 1 トークン 42.1 ms
+  M2 でプリフィル 512 / 4,096 が 542〜552 / 532〜538 tok/s (llama.cpp 531〜537 / 447〜466、HISTORY 8.99)、デコードは 1 トークン 42.1 ms
   (llama.cpp 37.3 ms、HISTORY 8.97)。12B と 31B (密、共有なし) も同じ経路で読めるはずだが未確認、
   E2B も未確認。
 - **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
@@ -458,8 +461,9 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - 4 系列以上が並んで生成するときの投機 (3 系列までは済、HISTORY 8.56。プリフィルとデコードを同じパスに混ぜることも済、8.63)。
 - ツール呼び出し、画像、`stop` の文字列。Q5_K と IQ4_XS の MSL (Metal) の読み方。
 - Mac (HISTORY 8.77): 9B Q4_K_S での確認と計測、llama.cpp の Metal との比較、Apple 向けの `Tuning` の値 (780M のまま)。
-  E4B のデコードは llama.cpp の 89% (HISTORY 8.97): 残りは小さな演算の融合 (1 トークン 636 ディスパッチ)、GELU を gate / up の積に
-  入れること、q / k / v を 1 つの行列にすること。f16 のタイルでの perplexity は未確認。
+  E4B のデコードは llama.cpp の 89% (HISTORY 8.97)。差は行列以外 (2〜4 ms) と、モデルの中での行列の読み出し (約 80 GB/s、
+  単体では 88〜90) にある (HISTORY 8.98、並行ディスパッチは効いていない)。残りの案: デコードの attention を MSL で、小さな演算の
+  融合、GELU を 1 行の積に、2 段の出力の候補を GPU で、MTP なしの投機 (文脈からの下書き)。f16 のタイルでの perplexity は未確認。
   MLX の attention だけとの差 (0.8B の 16,384 トークンで 6 層 3.7 秒対 2.9 秒、HISTORY 8.93)。
   `scripts/docs.sh` は macOS の bash 3.2 と `flock`、`bwrap` が無いので動かない。
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、

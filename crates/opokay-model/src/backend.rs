@@ -300,6 +300,20 @@ pub trait QwenOps {
         k_norm: &Self::Weight,
     ) -> Self::Tensor;
 
+    /// The K and V writes of [`QwenOps::attention`] alone: the rows' K and V of layer `layer`
+    /// go to the arena (as `attention` writes them, to the bit) and nothing attends. A Gemma 4
+    /// layer whose outputs only some rows need (the last with K and V of its own, HISTORY 8.99)
+    /// writes all rows' with this and attends on those rows with [`QwenOps::attention_shared`].
+    fn store_kv(
+        &mut self,
+        store: &mut Self::Store,
+        layer: usize,
+        spec: &AttnSpec,
+        k: &Self::Tensor,
+        v: Option<&Self::Tensor>,
+        k_norm: &Self::Weight,
+    );
+
     /// [`QwenOps::attention`] for a layer without K and V of its own (Gemma 4 E2B, E4B): `q`
     /// attends to the K and V that `layer` wrote in this pass and before, and nothing is
     /// written.

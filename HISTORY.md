@@ -2957,3 +2957,51 @@ attention を飛ばすと 36.4〜37.9、小さな演算 (rmsnorm、add、scale�
   (llama.cpp は演算ごとに飛ばせない)。
 - 2 段の出力の候補を GPU で計算する案 (D5b) は、ホストの 1.2 ms が条件 (0.7 ms 以上) を満たす。
 - 文脈からの下書きは、コードの書き直しで 1.35〜1.9 倍、会話と要約では数 % (llama-bench の比較には入らない)。
+
+### 8.99 E4B のプリフィルが llama.cpp を超える: 層 23 の省略と GLU の融合 (2026-12-04)
+
+8.98 の計測の後、計画の段階 1 のうち確実な 2 つ。
+
+**P1 KV を持つ最後の層は、logits の要らない行では K と V だけ**。E4B の層 24〜41 は層 22 と 23 の KV を読むだけなので、層 23 の
+出力 (attention と MLP) が要るのは logits の要る行だけ。`QwenOps::store_kv` を足し (CPU は `attend` の K / V の書き込みを
+`write_kv` に分けたもの、GPU は `GmPrep` を `nh = 0`、グリッド `(nkv, t)` で)、`Model::pass` の省く枝で、全行に in_norm、k、v の積と
+`store_kv`、続けて選んだ行だけで層 23 から (層 23 は自分の KV を `attention_shared` で読む、`gemma_layers` の `stored`)。
+`trace`、`keep_h`、全行の logits、共有の層の無いモデル (26B-A4B) は前のまま。
+- テスト `pruned_pass_matches_all_rows` (40 トークンを最後の行だけと全行で、続けて 2 トークン): CPU はビット単位で同じ、GPU は
+  最初の logits が f32 の経路 8.0e-5、既定の経路 3.4e-4 (1 行の積とパスの積の丸めの差)、続く 2 トークンは 0 (K と V が同じビット)。
+- 交互に 4 回 (直接の Metal、tok/s): 4,096 は前 494.9〜504.7、後 528.4〜530.5 (+5〜7%)。512 は前 482.0〜521.2、後 505.3〜543.7。
+
+**P2 GLU を `msl::gemm` の書き出しに**。gate / up を積み重ねた行列で、タイルの 64 の重みの行を simdgroup の列ごとに「gate の 16 行、
+その up の 16 行」に並べ、ブロック 0、1 が gate、2、3 が up になるようにした。`thread_elements()` の同じ位置が同じ (行, 列) なので、
+レーンの上で `act(g) * u` を作って書く (バリアは増えない)。gate と up の和は普通の積と同じ順。SiLU (Qwen) と GELU (Gemma、
+`tanh` の引数は ±10 に) の両方 (`msl::GluAct`、`GluPlan::GemmMsl`、`AppleTuning::gemm_glu`)。GELU は融合したカーネルのときだけ
+`steps::glu` が受け持ち、ほかは積と `gelu_glu` のまま (780M と 26B-A4B の経路は変わらない)。
+- 誤り: 最初は出力の行数を `t` にしていて、タイルが書くパスの先の行 (64 の倍数まで) がプールの次のバッファにはみ出した。0.8B の
+  `resumed_from_a_snapshot_matches_fresh` が落ちて気づいた。積と同じ `output_rows(t)` に。
+- テスト: `gelu_glu_matches_host` (Q4_0、Q8_0、Q4_K、1〜150 行)、`gemm_glu_rows_do_not_depend_on_the_pass` (300 行のパスの
+  行 100〜199 と、その 100 行のパスがビット単位で同じ。普通の積の gate / up からホストで作った値との差は最大値の 1e-6 未満。
+  E4B の形 20480x2560 でも同じ)。
+- E4B の `chunked_prefill_matches_one_pass` (既定の経路、KV は f32) が 4.3e-4 から 3.4e-3 に。調べると、融合なしでも 64 行ずつに
+  区切ると 2.9e-3 (100 行ずつの 4.3e-4 はたまたま小さかった)、融合あり / なしの差そのものが 2.5e-3 (融合は MSL の精確な `tanh`、
+  `gelu_glu` は wgpu の fast math)。同じ 1 パスは何度回しても同じビット、150 行ずつと 300 行の 1 パスもビット単位で同じ。
+  既定の経路の基準を 5e-3 にした。
+- プロファイル (512 トークン): gate / up の積 19.49 ms と `gelu_glu` が、融合で 19.87 ms に。
+- 交互に 5 回 (P1 のみ対 P1 + P2、tok/s): 512 は 517.1〜546.5 対 547.4〜553.2、4,096 は 508.6〜534.2 対 512.4〜541.0。
+  Qwen3.5-0.8B (SiLU) は 4 回で 512 が 1,836〜1,871 対 1,779〜1,905、4,096 が 1,614〜1,670 対 1,646〜1,714 (揺れの中、損はない)。
+
+**結果** (E4B、M2、直接の Metal、3 回交互、tok/s):
+
+| | 前 (8.98) | 後 | llama.cpp (`llama-bench -r 2`) |
+|---|---|---|---|
+| プリフィル 512 | 500.2〜523.3 | 541.6〜551.7 | 530.9〜536.6 |
+| プリフィル 4,096 | 492.5〜502.2 | 532.1〜538.2 | 447.1〜466.1 (3 回目は 352 ± 118 で除いた) |
+
+- プリフィルは 512 で llama.cpp より 1〜4%、4,096 で 15〜20% 速い。
+- greedy の出力は 6 つのプロンプトで llama.cpp と一字一句同じ (wgpu の Metal と直接の Metal)。
+
+**確認**: カーネルテスト 16 本 (wgpu の Metal と直接の Metal)。`qwen_vs_cpu` は 0.8B で f32 の経路 14 本、既定の経路 13 本
+(`two_stage_head_keeps_the_top` は前から)。E4B の既定の経路で `coop_attention_matches_the_other_kernels`、
+`rows_of_a_pass_match_one_at_a_time`、`two_sequences_in_one_pass_match_alone`、`chunked_prefill_matches_one_pass`、
+`pruned_pass_matches_all_rows`、`resumed_from_a_snapshot_matches_fresh`、`rollback_matches_feeding_the_kept_tokens`。
+`cargo test --workspace`、clippy、wasm32 の check。780M では動かしていない: P1 は E4B / E2B の値を 780M でも変える
+(層 23 の出力の行が 1 行の積に移る) ので、780M での確認をユーザーに頼む。P2 は Apple の `Tuning` と MSL だけ。

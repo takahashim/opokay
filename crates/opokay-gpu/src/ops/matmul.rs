@@ -4,6 +4,7 @@
 use crate::commands::grid;
 use crate::dev::Buf;
 use crate::kernels::KernelId;
+use crate::msl::GluAct;
 use crate::plan::MatmulCase;
 use crate::steps::{self, Binds, MatmulSteps};
 use crate::{Gemv, Gpu, Matrix, Tensor, Weight};
@@ -82,15 +83,18 @@ impl Gpu {
         t
     }
 
-    /// `swiglu(x · w^T)` of a fused gate/up matrix.
-    pub(crate) fn matmul_glu(&mut self, x: &Tensor, w: &Weight, gemv: Gemv) -> Tensor {
+    /// `act(gate) * up` of `x · w^T` for a fused gate/up matrix.
+    pub(crate) fn matmul_glu(&mut self, x: &Tensor, w: &Weight, gemv: Gemv, act: GluAct) -> Tensor {
         let m = w.matrix();
         assert_eq!(x.cols, m.k, "matmul inner dim");
-        match steps::glu(&self.case(x, m, gemv), &self.caps, &self.tuning) {
+        match steps::glu(&self.case(x, m, gemv), &self.caps, &self.tuning, act) {
             Some(steps) => self.record(x, m, &steps),
             None => {
                 let gu = self.matmul(x, w, gemv);
-                self.swiglu(&gu)
+                match act {
+                    GluAct::Silu => self.swiglu(&gu),
+                    GluAct::Gelu => self.gelu_glu(&gu),
+                }
             }
         }
     }

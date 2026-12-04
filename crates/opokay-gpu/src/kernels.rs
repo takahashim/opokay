@@ -220,7 +220,14 @@ impl KernelId {
                 None => format!("gemv2_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
                 Some(nt) => format!("gemv2m{nt}_{}{}_{}", k.t, gl(k.glu), fmt.suffix()),
             },
-            GemmMsl { fmt, k } => format!("gemm{}{}_{}", if k.f16 { "h" } else { "f" }, k.rb, fmt.suffix()),
+            GemmMsl { fmt, k } => {
+                let glu = match k.glu {
+                    None => "",
+                    Some(msl::GluAct::Silu) => "_silu",
+                    Some(msl::GluAct::Gelu) => "_gelu",
+                };
+                format!("gemm{}{}{glu}_{}", if k.f16 { "h" } else { "f" }, k.rb, fmt.suffix())
+            }
             Xquant { planes } => format!("xquant{planes}"),
             XquantRows { planes } => format!("xquantr{planes}"),
             GemmInt { fmt, planes, tn } => format!("gemmint{planes}_{tn}_{}", fmt.suffix()),
@@ -617,9 +624,11 @@ pub(crate) fn ahead_kernels(
         for t in 1..=AHEAD_ROWS {
             let case = MatmulCase { t, n, k, fmt, gemm, gemv };
             let mut ids: Vec<KernelId> = steps::matmul(&case, caps, tuning).kernels().collect();
-            match steps::glu(&case, caps, tuning) {
-                Some(s) => ids.extend(s.kernels()),
-                None => ids.push(KernelId::Swiglu),
+            for (act, apart) in [(msl::GluAct::Silu, KernelId::Swiglu), (msl::GluAct::Gelu, KernelId::GeluGlu)] {
+                match steps::glu(&case, caps, tuning, act) {
+                    Some(s) => ids.extend(s.kernels()),
+                    None => ids.push(apart),
+                }
             }
             out.extend(ids.into_iter().filter(|id| seen.insert(*id)));
         }

@@ -197,6 +197,9 @@ pub struct AppleTuning {
     /// The matrix GEMM (`GemmKind::Coop`, `CoopF16`) on `msl::gemm` in place of
     /// `gemm_coop8`.
     pub gemm_msl: bool,
+    /// GLUs on `msl::gemm` store `act(gate) * up` themselves, in place of the product and
+    /// `swiglu` / `gelu_glu` (HISTORY 8.99).
+    pub gemm_glu: bool,
     /// The prefill attention of qwen35 (head size 256, f16 KV) on `msl::attn` in place of
     /// the per-row kernel.
     pub attn_msl: bool,
@@ -217,6 +220,7 @@ impl Default for AppleTuning {
             gemv2_max_rows: 16,
             gemv2_tail_rows: 40,
             gemm_msl: false,
+            gemm_glu: false,
             attn_msl: false,
             attn_msl_rows: 16,
             attn_msl_heads: 1,
@@ -282,7 +286,8 @@ impl Tuning {
             // 40.9 / 59.4 / 140, gemv2 21.1 / 26.4 / 34.0 / 34.9 / 55.8; gemv2 is checked
             // at start, `Gpu::gemv2_rows_agree`. 32 / 64 / 256 rows: `gemm_coop8` 161 / 166
             // / 648, MSL f32 tiles about 78 / 136 / 536; llama.cpp, f16 tiles, 71 / 140 / 515)
-            t.apple = AppleTuning { msl_small: true, gemv2: true, gemm_msl: true, attn_msl: true, ..t.apple };
+            t.apple =
+                AppleTuning { msl_small: true, gemv2: true, gemm_msl: true, gemm_glu: true, attn_msl: true, ..t.apple };
             // (the tiled attention without staged queries: M2, 2B, ms per pass of 256 /
             // 512 / 1024 rows with 64 / 128 / 192 / 384 workgroups 677 / 686 / 678 / 716,
             // 1403 / 1399 / 1396 / 1427, 2931 / 2933 / 2933 / 2996; per-row 732 / 1628 / 3886)
