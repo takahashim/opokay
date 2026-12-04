@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
             m.forward_batch(&mut [(&mut a2, &[t][..]), (&mut b, &tb[..]), (&mut c, &[777][..])])?
         };
         let same = alone.iter().zip(&together[0]).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
-        let maxd = alone.iter().zip(&together[0]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let maxd = opokay_core::max_abs_diff(&alone, &together[0]);
         println!("step {step}: {same} of {} logits the same bits, largest difference {maxd:.3e}", alone.len());
         differ += alone.len() - same;
         la = alone;

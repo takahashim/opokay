@@ -222,7 +222,7 @@ fn main() {
     let base = run(&mut gpu, 0.0);
     for fill in [1.0, -3.0, 1234.5, 6.0e4, 1.0e-6] {
         let got = run(&mut gpu, fill);
-        let diff = got.iter().zip(&base).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let diff = opokay_core::max_abs_diff(&got, &base);
         eprintln!("B rows past A's columns = {fill}: max difference {diff:e}");
     }
 }

@@ -33,7 +33,7 @@ fn main() -> anyhow::Result<()> {
         let l = m.forward(&mut st, &x, false, false)?.logits;
         m.free_state(st);
         let same = first.iter().zip(&l).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
-        let maxd = first.iter().zip(&l).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let maxd = opokay_core::max_abs_diff(&first, &l);
         println!("after prompt {k}: {same} of {} the same bits, largest difference {maxd:.3e}", l.len());
     }
     Ok(())
