@@ -124,8 +124,9 @@ pub struct LoadArgs {
     /// speculative decoding.
     #[arg(long)]
     pub mtp: Option<std::path::PathBuf>,
-    /// The most tokens the MTP head drafts per step (0: no speculation; at most 3). How many
-    /// is chosen each step from how often drafts were kept.
+    /// The most tokens the MTP head drafts per step (0: no speculation, not even with drafts
+    /// from the context; at most 3). How many is chosen each step from how often drafts were
+    /// kept.
     #[arg(long, default_value_t = 3)]
     pub drafts: usize,
     /// Keep the MTP head's matrices in Q4_K (quantized at load) instead of Q8: cheaper drafts
@@ -140,6 +141,8 @@ pub struct LoadArgs {
     pub argmax_drafts: bool,
     /// The most drafts taken from the context (the tokens that followed the last 3 earlier;
     /// 0: none), at most 7. A round takes them instead of the head's when they promise more.
+    /// Without the head, a sequence generating alone verifies them in its pass when they promise
+    /// more tokens per second (by the times its passes took, HISTORY 8.109).
     #[arg(long, default_value_t = 7)]
     pub context_drafts: usize,
     /// Keep the output matrix in another format (`q4k`: Q4_K, quantized at load; read at every

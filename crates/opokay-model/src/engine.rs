@@ -14,8 +14,14 @@
 //! them, and the sampler keeps them with their probability (`Sampler::sample_draft`), so the
 //! tokens are distributed as without drafts. Sequences generating side by side are decoded
 //! one token per pass, as without the head.
+//!
+//! Without the head, a sequence generating alone takes drafts from the context
+//! ([`context_drafts`]) and verifies them in one pass (`Model::lookup_round`) when they promise
+//! more tokens per second than a pass of one row; what a pass of `n` rows costs is measured as
+//! the engine goes ([`PassTimes`]), since it depends on the model and the device (HISTORY 8.109).
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use anyhow::Result;
 
@@ -132,6 +138,59 @@ fn best(a: f64, fixed: f64, cost: f64, max: usize) -> (usize, f64) {
     (1..=max.max(1)).map(|k| (k, rate(a, k, fixed, cost))).max_by(|x, y| x.1.total_cmp(&y.1)).unwrap_or((1, 0.0))
 }
 
+/// What a pass of `n` rows of one sequence takes (ms, decayed), measured as the engine decodes:
+/// drafts from the context are verified when they promise more tokens per second. Until a size is
+/// measured, a row is taken to cost [`crate::model::ROW_COST`] of a pass of one. The first pass of
+/// a size is not counted (it may compile kernels).
+#[derive(Debug, Clone)]
+pub struct PassTimes {
+    ms: [f64; MAX_CHECKPOINTS + 2],
+    seen: [u32; MAX_CHECKPOINTS + 2],
+}
+
+impl Default for PassTimes {
+    fn default() -> Self {
+        PassTimes { ms: [0.0; MAX_CHECKPOINTS + 2], seen: [0; MAX_CHECKPOINTS + 2] }
+    }
+}
+
+impl PassTimes {
+    /// Counts a pass of `rows` rows that took `ms`.
+    pub fn record(&mut self, rows: usize, ms: f64) {
+        let Some(seen) = self.seen.get_mut(rows) else { return };
+        *seen += 1;
+        match *seen {
+            1 => {}
+            2 => self.ms[rows] = ms,
+            _ => self.ms[rows] = 0.8 * self.ms[rows] + 0.2 * ms,
+        }
+    }
+
+    /// What a pass of `rows` rows costs, in passes of one row: the measured cost, or one row's
+    /// [`crate::model::ROW_COST`] more for each row, and not less than that of fewer rows.
+    pub fn cost(&self, rows: usize) -> f64 {
+        let measured = |r: usize| self.seen[r] >= 2;
+        let at = |r: usize| {
+            if r > 1 && measured(1) && measured(r) {
+                self.ms[r] / self.ms[1]
+            } else {
+                1.0 + crate::model::ROW_COST * (r - 1) as f64
+            }
+        };
+        (1..=rows).map(at).fold(1.0, f64::max)
+    }
+
+    /// The number of drafts in `0..=max` that gives the most tokens per unit of time when each is
+    /// kept with chance `a` (until the first one that is not), and that many tokens per pass of
+    /// one row.
+    pub fn best(&self, a: f64, max: usize) -> (usize, f64) {
+        (0..=max.min(MAX_CHECKPOINTS))
+            .map(|k| (k, (0..=k).map(|i| a.powi(i as i32)).sum::<f64>() / self.cost(k + 1)))
+            .max_by(|x, y| x.1.total_cmp(&y.1))
+            .unwrap_or((0, 1.0))
+    }
+}
+
 pub struct Engine<B: QwenOps> {
     pub model: Model<B>,
     /// Requests not yet started (no state slot yet).
@@ -161,6 +220,11 @@ pub struct Engine<B: QwenOps> {
     pub mix: bool,
     /// Passes that took a piece of a prompt with other sequences' tokens.
     pub mixed_passes: usize,
+    /// Without the head: what passes of one sequence take, by rows.
+    pub pass_times: PassTimes,
+    /// Without the head: rounds that verified drafts from the context, and drafts kept.
+    pub lookup_rounds: usize,
+    pub lookup_kept: usize,
 }
 
 /// A sequence's sampler in a speculative round.
@@ -200,6 +264,9 @@ impl<B: QwenOps> Engine<B> {
             rounds_of: Vec::new(),
             mix: true,
             mixed_passes: 0,
+            pass_times: PassTimes::default(),
+            lookup_rounds: 0,
+            lookup_kept: 0,
         }
     }
 
@@ -374,6 +441,69 @@ impl<B: QwenOps> Engine<B> {
         self.drafts > 0 && self.model.has_mtp()
     }
 
+    /// Whether the sequence generating alone, without the head, may take drafts from the
+    /// context.
+    fn lookup_on(&self) -> bool {
+        self.drafts > 0 && self.context_drafts > 0 && !self.model.has_mtp() && self.active.len() == 1
+    }
+
+    /// The drafts from the context of the sequence generating alone, and how many of them to
+    /// verify (0: a pass of its token alone).
+    fn lookup_plan(&self) -> (Vec<u32>, usize) {
+        let a = &self.active[0];
+        let ctx = context_drafts(&a.req.prompt, &a.out, self.context_drafts.min(MAX_CHECKPOINTS));
+        if ctx.is_empty() {
+            return (ctx, 0);
+        }
+        let left = a.req.max_new.saturating_sub(a.out.len()).max(1);
+        // (the last token of the reply is chosen from the last row: drafts past `left - 1` are
+        // not needed)
+        let (k, _) = self.pass_times.best(a.ctx_kept / a.ctx_tried, ctx.len().min(left - 1));
+        (ctx, k)
+    }
+
+    /// Counts the context's drafts `ctx` against the tokens chosen `new` (as far as they go).
+    fn count_context(a: &mut Active<B::Tensor>, ctx: &[u32], new: &[u32]) {
+        if ctx.is_empty() {
+            return;
+        }
+        let decay = 0.9;
+        let same = ctx.iter().zip(new).take_while(|(x, y)| x == y).count();
+        let seen = new.len().min(ctx.len());
+        a.ctx_kept = a.ctx_kept * decay + same as f64;
+        a.ctx_tried = a.ctx_tried * decay + (same + 1).min(seen) as f64;
+    }
+
+    /// A round of the sequence generating alone that verifies `k` drafts of `ctx` (no piece of a
+    /// prompt goes in its pass).
+    fn lookup_decode(&mut self, ctx: Vec<u32>, k: usize) -> Result<bool> {
+        let mut a = self.active.pop().expect("one sequence");
+        let mut sp = Spec { sampler: &mut a.sampler, seen: a.out.clone(), sampled: false };
+        let t = Instant::now();
+        let new = self.model.lookup_round(&mut a.st, a.next, &ctx[..k], &mut sp);
+        let new = match new {
+            Ok(new) => new,
+            Err(e) => {
+                self.active.push(a);
+                return Err(e);
+            }
+        };
+        self.pass_times.record(k + 1, t.elapsed().as_secs_f64() * 1e3);
+        self.lookup_rounds += 1;
+        self.lookup_kept += new.len() - 1;
+        Self::count_context(&mut a, &ctx, &new);
+        for (i, &tok) in new.iter().enumerate() {
+            // (only the round's last token is not fed: a stop before it leaves the state past
+            // the reply, which is then not kept)
+            if let Some(finish) = Self::emit(&mut a, tok) {
+                self.finish(a, finish, i + 1 == new.len())?;
+                return Ok(false);
+            }
+        }
+        self.active.push(a);
+        Ok(false)
+    }
+
     /// One token for every generating sequence, in one pass (with a piece of the prompt being
     /// prefilled, if there is room). Whether it took the piece.
     fn decode(&mut self) -> Result<bool> {
@@ -386,23 +516,37 @@ impl<B: QwenOps> Engine<B> {
         if self.spec_on() && all && self.active.len() <= self.model.spec_seqs() {
             return self.spec_decode();
         }
+        let lookup = self.lookup_on().then(|| self.lookup_plan());
+        if let Some((ctx, k)) = lookup.as_ref().filter(|(_, k)| *k > 0) {
+            return self.lookup_decode(ctx.clone(), *k);
+        }
         for a in &mut self.active {
             a.pend = None;
         }
         let toks: Vec<[u32; 1]> = self.active.iter().map(|a| [a.next]).collect();
         let plan = self.piece_plan(toks.len(), false);
         let hidden = self.spec_on();
+        let t = Instant::now();
         let (logits, piece_out) = {
             let mut items: Vec<(&mut State, &[u32])> =
                 self.active.iter_mut().zip(&toks).map(|(a, t)| (&mut a.st, &t[..])).collect();
             let piece = Self::piece(&mut self.prefill, plan, hidden);
             self.model.forward_batch_with(&mut items, piece)?
         };
+        if lookup.is_some() && piece_out.is_none() {
+            self.pass_times.record(1, t.elapsed().as_secs_f64() * 1e3);
+        }
         let mut still = Vec::with_capacity(self.active.len());
         for (mut a, l) in std::mem::take(&mut self.active).into_iter().zip(logits) {
             match Self::take(&mut a, &l) {
                 Some(finish) => self.finish(a, finish, true)?,
-                None => still.push(a),
+                None => {
+                    if let Some((ctx, _)) = &lookup {
+                        let tok = a.next;
+                        Self::count_context(&mut a, ctx, &[tok]);
+                    }
+                    still.push(a)
+                }
             }
         }
         self.active = still;
@@ -495,13 +639,7 @@ impl<B: QwenOps> Engine<B> {
                 a.kept = a.kept * decay + kept as f64;
                 a.tried = a.tried * decay + (kept + 1).min(k) as f64;
             }
-            if !ctx.is_empty() {
-                // (the context's drafts against the tokens chosen, as far as they go)
-                let same = ctx.iter().zip(&new).take_while(|(x, y)| x == y).count();
-                let seen = new.len().min(ctx.len());
-                a.ctx_kept = a.ctx_kept * decay + same as f64;
-                a.ctx_tried = a.ctx_tried * decay + (same + 1).min(seen) as f64;
-            }
+            Self::count_context(&mut a, &ctx, &new);
             let mut ended = None;
             for (i, &tok) in new.iter().enumerate() {
                 // (only the round's last token is not fed: a stop before it leaves the state
@@ -575,6 +713,25 @@ mod tests {
         assert_eq!(context_drafts(&[5, 6], &[7, 5, 6, 7, 5, 6, 7], 9), vec![5, 6, 7]);
         assert!(context_drafts(&prompt, &[8, 8], 4).is_empty());
         assert!(context_drafts(&[1, 2], &[], 4).is_empty());
+    }
+
+    #[test]
+    fn drafts_by_what_passes_take() {
+        use super::PassTimes;
+        let mut t = PassTimes::default();
+        // (unmeasured: a row costs ROW_COST, so drafts kept often are worth many)
+        assert_eq!(t.best(0.9, 7).0, 7);
+        assert_eq!(t.best(0.9, 0), (0, 1.0));
+        // M2's Gemma 4 E4B (HISTORY 8.98): 2 rows as 1, 3 rows 1.4, 4 rows 2.1 passes of one
+        for (rows, ms) in [(1, 42.0), (2, 43.0), (3, 59.0), (4, 90.0), (8, 100.0)] {
+            t.record(rows, 1000.0); // (the first is not counted)
+            t.record(rows, ms);
+        }
+        assert!((t.cost(2) - 43.0 / 42.0).abs() < 1e-9);
+        assert_eq!(t.best(0.6, 7).0, 1);
+        assert_eq!(t.best(0.95, 3).0, 2);
+        // (drafts seldom kept: none)
+        assert_eq!(t.best(0.02, 7).0, 0);
     }
 
     use super::best_drafts;
