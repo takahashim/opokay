@@ -498,13 +498,19 @@ fn pk(v: vec4<i32>) -> u32 {{
         // Per block and group of 4 tokens: their units, sums of the first 16 values, of the
         // last 16, of all 32.
         // (`h`: the sub-block whose sums are wanted; None: all of them)
+        // (Without the branch, the units and sums of a block past K are read from where `xquant`
+        // wrote none: whatever an earlier pass left there, NaN or infinity among it, times the
+        // zero scales would be NaN. So they are zeros.)
+        let rd = |idx: String| {
+            if checked { format!("xs[{idx}]") } else { format!("select(vec4<f32>(0.0), xs[{idx}], kb < p.k / 32u)") }
+        };
         let xs_of = |v: usize, h: Option<usize>| {
-            let mut t = format!("        let xu{v} = {};\n", pick(format!("xs[{} * 4u]", xb(v))));
+            let mut t = format!("        let xu{v} = {};\n", pick(rd(format!("{} * 4u", xb(v)))));
             if f.has_min && ks == 1 {
-                t += &format!("        let xm0_{v} = {};\n", pick(format!("xs[{} * 4u + 3u]", xb(v))));
+                t += &format!("        let xm0_{v} = {};\n", pick(rd(format!("{} * 4u + 3u", xb(v)))));
             } else if f.has_min {
                 for hh in (0..2).filter(|&hh| h.is_none_or(|h| h == hh)) {
-                    t += &format!("        let xm{hh}_{v} = {};\n", pick(format!("xs[{} * 4u + {}u]", xb(v), hh + 1)));
+                    t += &format!("        let xm{hh}_{v} = {};\n", pick(rd(format!("{} * 4u + {}u", xb(v), hh + 1))));
                 }
             }
             t

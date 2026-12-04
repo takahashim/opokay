@@ -231,6 +231,7 @@ fn ggml_blocks(t: GgmlType, n: usize, k: usize, seed: u64) -> Vec<u8> {
 #[ignore]
 fn ggml_matmul_kernels_match_host() {
     let mut gpu = GpuBackend::new().unwrap();
+    let mut not_finite: Vec<String> = Vec::new();
     // K a multiple of 256 (K-quant super-blocks); K = 4096 and 8192 pad the per-16 scale
     // rows, K = 8192 and 16384 the Q4_K header rows.
     // (K = 1120: 35 blocks of 32, not whole steps of the integer GEMM's 4 blocks)
@@ -272,6 +273,12 @@ fn ggml_matmul_kernels_match_host() {
                         gpu.set_gemm(kind);
                         gpu.set_gemv(Gemv { planes: gemv, single_f32: false });
                         let got = gpu.debug_matmul_ggml(&x, t, dtype, &bytes, n, k, glu);
+                        // (`f32::max` below drops a NaN)
+                        let nans = got.iter().filter(|v| !v.is_finite()).count();
+                        if nans > 0 {
+                            not_finite.push(format!("{dtype:?} {kind:?} {gemv:?} n={n} k={k} t={t} glu={glu}: {nans}"));
+                            continue;
+                        }
                         let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                         // Q4_K/Q6_K scales are rounded to f16 on the GPU (~5e-4 relative).
                         let tol = tol.max(1e-3);
@@ -284,6 +291,7 @@ fn ggml_matmul_kernels_match_host() {
             }
         }
     }
+    assert!(not_finite.is_empty(), "values not finite:\n{}", not_finite.join("\n"));
 }
 
 /// `gelu(gate) * up` of a fused gate/up matrix (Gemma 4's MLP: on Apple GPUs stored by the
@@ -559,7 +567,19 @@ fn moe_matches_host() {
 #[ignore]
 fn gemma_moe_matches_host() {
     let Some(mut gpu) = moe_gpu() else { return };
-    let (experts, used, h, ff) = (16, 8, 512, 704);
+    // (with 64 experts, 16 to 47 rows are on the tiled GEMV: the GEMM starts at 6 pairs an
+    // expert on average; 128 experts and 2816 are Gemma 4's own)
+    for (experts, h, ts) in [
+        (16, 512, vec![1, 3, 16, 40, 64, 100, 300]),
+        (64, 512, vec![16, 29, 40, 47, 48]),
+        (128, 2816, vec![16, 29, 47, 95]),
+    ] {
+        gemma_moe_case(&mut gpu, experts, h, &ts);
+    }
+}
+
+fn gemma_moe_case(gpu: &mut GpuBackend, experts: usize, h: usize, ts: &[usize]) {
+    let (used, ff) = (8, 704);
     let gelu = |x: f32| 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
     let gu = ggml_blocks(GgmlType::Q4_0, experts * 2 * ff, h, 7);
     let dn = ggml_blocks(GgmlType::Q4_0, experts * h, ff, 8);
@@ -570,7 +590,7 @@ fn gemma_moe_matches_host() {
     let esc: Vec<f32> = (0..experts).map(|e| 0.9 + 0.01 * e as f32).collect();
     // (64 and 100 rows: 512 and 800 pairs, 32 and 50 per expert, on the expert GEMM; 300:
     // 150 per expert, tiles of 128 and the rest in tiles of 32)
-    for t in [1, 3, 16, 40, 64, 100, 300] {
+    for &t in ts {
         let x = values(t * h, 50 + t as u64);
         let rx = values(t * h, 60 + t as u64);
         let mut want = vec![0f32; t * h];
@@ -605,10 +625,17 @@ fn gemma_moe_matches_host() {
         );
         assert_eq!(got.len(), want.len());
         let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        // (`f32::max` drops a NaN: count them apart)
+        let nans = got.iter().filter(|v| !v.is_finite()).count();
         let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        eprintln!("t={t}: err {err} (scale {scale})");
+        eprintln!("experts={experts} h={h} t={t}: err {err} (scale {scale}), {nans} not finite");
+        assert_eq!(nans, 0, "experts={experts} h={h} t={t}: {nans} values not finite");
         let tol = if t >= 16 && t * used >= 6 * experts { 1.5e-2 } else { 3e-3 };
-        assert!(err <= tol * scale, "t={t}: err {err} (scale {scale})");
+        // (a row whose 8th and 9th router logits are nearly equal may take the other: with
+        // random rows, one in 32 at most)
+        let bad: Vec<usize> =
+            (0..t).filter(|&r| (0..h).any(|c| (got[r * h + c] - want[r * h + c]).abs() > tol * scale)).collect();
+        assert!(bad.len() <= t / 32, "t={t}: rows {bad:?} off by more than {tol} of {scale} (worst {err})");
     }
 }
 
