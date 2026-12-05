@@ -428,7 +428,8 @@ impl Config {
             .get("rope_theta")
             .or_else(|| rope_params.and_then(|r| r.get("rope_theta")))
             .and_then(Value::as_f64)
-            .context("config.json: rope_theta missing")?;
+            // (HF's default, which `opokay convert` and llama.cpp take too when a file names none)
+            .unwrap_or(10000.0);
         let rope_factors = match scaling {
             None => Vec::new(),
             Some(s) => {
@@ -585,6 +586,8 @@ impl Config {
         let m = ArchMeta { g, arch: "llama" };
         let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
         let tensor = |name: &str| gguf_tensor(g, name);
+        // (llama.cpp files Mixtral under this architecture too)
+        ensure!(num("expert_count").ok().is_none_or(|n| n == 0.0), "a Llama with experts is not supported");
         let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
         let (hidden, heads) = (u("embedding_length")?, u("attention.head_count")?);
         let head_dim = match num("attention.key_length") {
