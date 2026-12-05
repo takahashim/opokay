@@ -110,6 +110,9 @@ pub struct Tuning {
     /// A dense MLP's gate/up GEMM ends with the GLU and the rounding for the down GEMM
     /// (`ops::mlp_glu`; `OPOKAY_GLU_FUSE=0` turns it off).
     pub glu_fuse: bool,
+    /// Prefill attention on cooperative matrices, or Apple's simdgroup matrices, where the
+    /// device has them (`OPOKAY_ATTN_COOP=0` turns it off, to compare with the other kernels).
+    pub matrix_attention: bool,
     /// Dispatches of a small pass recorded before it is first submitted (about one layer):
     /// the GPU then runs while the host records the rest. 2B GGUF decode 44.0 -> 44.8 tok/s.
     pub early_submit_dispatches: usize,
@@ -237,6 +240,7 @@ impl Tuning {
         Tuning {
             submit_flops: 4e9,
             glu_fuse: true,
+            matrix_attention: true,
             early_submit_dispatches: 12,
             early_submit_max_rows: 16,
             gemv_int_max_rows: 48,
@@ -311,13 +315,6 @@ impl Tuning {
                 t.multi_split_max_rows = GEMVM_MAX_T;
             }
         }
-        if std::env::var("OPOKAY_GLU_FUSE").is_ok_and(|v| v == "0") {
-            t.glu_fuse = false;
-        }
-        // (`OPOKAY_SUBMIT_FLOPS=4e9`: to measure the submission interval)
-        if let Some(v) = std::env::var("OPOKAY_SUBMIT_FLOPS").ok().and_then(|v| v.parse::<f64>().ok()) {
-            t.submit_flops = v;
-        }
         t
     }
 
@@ -371,16 +368,70 @@ pub(crate) struct Environment {
     /// `OPOKAY_DEVICE=metal` (macOS): Metal directly, without wgpu.
     #[cfg(target_os = "macos")]
     pub metal_direct: bool,
+    /// `OPOKAY_GLU_FUSE=0`: the gate/up GEMM does not end with the GLU.
+    pub glu_fuse_off: bool,
+    /// `OPOKAY_ATTN_COOP=0`: no prefill attention on matrix units.
+    pub matrix_attention_off: bool,
+    /// `OPOKAY_SUBMIT_FLOPS=4e9`: the submission interval, to measure it.
+    pub submit_flops: Option<f64>,
+    pub ablation: Ablation,
 }
 
 impl Environment {
     pub(crate) fn read() -> Self {
+        let var = |name: &str| std::env::var(name).ok();
+        let ablate = var("OPOKAY_ABLATE").unwrap_or_default();
         Environment {
-            profile: std::env::var("OPOKAY_PROFILE").ok().map(|v| if v == "2" { 2 } else { 1 }),
+            profile: var("OPOKAY_PROFILE").map(|v| if v == "2" { 2 } else { 1 }),
             compile_log: std::env::var_os("OPOKAY_COMPILE_LOG").is_some(),
             software: std::env::var_os("OPOKAY_SOFTWARE_GPU").is_some_and(|v| v == "1"),
             #[cfg(target_os = "macos")]
-            metal_direct: std::env::var("OPOKAY_DEVICE").is_ok_and(|v| v == "metal"),
+            metal_direct: var("OPOKAY_DEVICE").is_some_and(|v| v == "metal"),
+            glu_fuse_off: var("OPOKAY_GLU_FUSE").is_some_and(|v| v == "0"),
+            matrix_attention_off: var("OPOKAY_ATTN_COOP").is_some_and(|v| v == "0"),
+            submit_flops: var("OPOKAY_SUBMIT_FLOPS").and_then(|v| v.parse().ok()),
+            ablation: Ablation::parse(&ablate),
         }
+    }
+
+    /// `tuning` with what the environment sets over it.
+    pub(crate) fn tune(&self, mut tuning: Tuning) -> Tuning {
+        if self.glu_fuse_off {
+            tuning.glu_fuse = false;
+        }
+        if self.matrix_attention_off {
+            tuning.matrix_attention = false;
+        }
+        if let Some(flops) = self.submit_flops {
+            tuning.submit_flops = flops;
+        }
+        tuning
+    }
+}
+
+/// `OPOKAY_ABLATE=a,b,...` (measurement only): dispatches whose label (kernel name, and
+/// `NxK` for a matrix product) start with one of these are not recorded, so that the
+/// wall-clock time without them can be measured; `OPOKAY_ABLATE=only:a,b,...` keeps only
+/// those. The results are wrong.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ablation {
+    only: bool,
+    prefixes: Vec<String>,
+}
+
+impl Ablation {
+    fn parse(spec: &str) -> Self {
+        let (only, list) = spec.strip_prefix("only:").map_or((false, spec), |rest| (true, rest));
+        Ablation { only, prefixes: list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect() }
+    }
+
+    /// Whether the dispatch labelled `label` is left out (the label is built only if some
+    /// prefix is set).
+    pub(crate) fn skips(&self, label: impl FnOnce() -> String) -> bool {
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        let label = label();
+        self.prefixes.iter().any(|p| label.starts_with(p.as_str())) != self.only
     }
 }

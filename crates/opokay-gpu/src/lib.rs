@@ -182,14 +182,14 @@ impl Gpu {
     }
 
     fn from_device(mut dev: Dev, caps: DeviceCaps, env: Environment) -> Self {
-        let tuning = Tuning::for_device(&caps);
+        let tuning = env.tune(Tuning::for_device(&caps));
         let argmax_out = dev.storage("argmax", (ARGMAX_ROWS * 8) as u64);
         let argmax_part = dev.storage("argmax-part", (ARGMAX_ROWS * ARGMAX_SLICES * 16) as u64);
         let mut kernels = KernelCache::new(CompileSettings::for_device(&caps), env.compile_log);
         kernels.compile_ahead(&dev, &caps, &tuning, &kernels::base_kernels(&caps), "base kernels");
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] // (the gemv2 check is native)
         let mut b = Gpu {
-            rec: Recorder::new(dev, &tuning, env.profile.is_some()),
+            rec: Recorder::new(dev, &tuning, env.profile.is_some(), env.ablation),
             kernels,
             gemm: tuning.gemm,
             tuning,
