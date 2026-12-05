@@ -175,54 +175,16 @@ fn dequant_block(t: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
         GgmlType::Q2K => {
-            let (sc, qs) = (&b[0..16], &b[16..80]);
-            let (d, dmin) = (h(b, 80), h(b, 82));
-            let (mut is, mut o) = (0, 0);
-            for n in 0..2 {
-                let q = &qs[32 * n..];
-                for shift in [0, 2, 4, 6] {
-                    for half in 0..2 {
-                        let s = sc[is];
-                        is += 1;
-                        let (dl, ml) = (d * (s & 0xF) as f32, dmin * (s >> 4) as f32);
-                        for l in 0..16 {
-                            y[o] = dl * ((q[l + 16 * half] >> shift) & 3) as f32 - ml;
-                            o += 1;
-                        }
-                    }
-                }
+            let (sc, d, dmin) = (&b[0..16], h(b, 80), h(b, 82));
+            for (e, q) in q2k_values(b).into_iter().enumerate() {
+                let s = sc[e / 16];
+                y[e] = d * (s & 0xF) as f32 * q as f32 - dmin * (s >> 4) as f32;
             }
         }
         GgmlType::Q3K => {
-            let (hm, qs, raw) = (&b[0..32], &b[32..96], &b[96..108]);
             let d = h(b, 108);
-            let mut aux = [0u32; 4];
-            for (i, a) in aux.iter_mut().enumerate().take(3) {
-                *a = u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
-            }
-            let (k1, k2) = (0x0303_0303u32, 0x0f0f_0f0fu32);
-            let tmp = aux[2];
-            aux[2] = ((aux[0] >> 4) & k2) | (((tmp >> 4) & k1) << 4);
-            aux[3] = ((aux[1] >> 4) & k2) | (((tmp >> 6) & k1) << 4);
-            aux[0] = (aux[0] & k2) | ((tmp & k1) << 4);
-            aux[1] = (aux[1] & k2) | (((tmp >> 2) & k1) << 4);
-            let scales: Vec<i8> = aux.iter().flat_map(|a| a.to_le_bytes()).map(|x| x as i8).collect();
-            let (mut is, mut o, mut m) = (0, 0, 1u8);
-            for n in 0..2 {
-                let q = &qs[32 * n..];
-                for shift in [0, 2, 4, 6] {
-                    for half in 0..2 {
-                        let dl = d * (scales[is] as i32 - 32) as f32;
-                        is += 1;
-                        for l in 0..16 {
-                            let i = l + 16 * half;
-                            let v = ((q[i] >> shift) & 3) as i32 - if hm[i] & m != 0 { 0 } else { 4 };
-                            y[o] = dl * v as f32;
-                            o += 1;
-                        }
-                    }
-                    m <<= 1;
-                }
+            for (e, (q, sc)) in q3k_values(b).into_iter().enumerate() {
+                y[e] = d * sc as f32 * q as f32;
             }
         }
         GgmlType::Q4K | GgmlType::Q5K => {
@@ -544,9 +506,8 @@ pub fn q2_from_q2_k(bytes: &[u8], n: usize, k: usize) -> Q2Data {
     Q2Data { qs, meta, pairs16 }
 }
 
-/// The 256 `(q - 4, scale - 32)` pairs of a Q3_K block in element order.
-fn q3k_values(b: &[u8]) -> Vec<(i8, i8)> {
-    let (hm, qs, raw) = (&b[0..32], &b[32..96], &b[96..108]);
+/// The 16 signed 6-bit scales of a Q3_K block (before the offset of 32), from the 12 packed bytes.
+fn q3k_scales(raw: &[u8]) -> [i8; 16] {
     let mut aux = [0u32; 4];
     for (i, a) in aux.iter_mut().enumerate().take(3) {
         *a = u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
@@ -557,16 +518,24 @@ fn q3k_values(b: &[u8]) -> Vec<(i8, i8)> {
     aux[3] = ((aux[1] >> 4) & k2) | (((tmp >> 6) & k1) << 4);
     aux[0] = (aux[0] & k2) | ((tmp & k1) << 4);
     aux[1] = (aux[1] & k2) | (((tmp >> 2) & k1) << 4);
-    let scales: Vec<i8> = aux.iter().flat_map(|a| a.to_le_bytes()).map(|x| x as i8 - 32).collect();
-    (0..256)
-        .map(|e| {
-            let (n, r) = (e / 128, e % 128);
-            let (j, idx) = (r / 32, r % 32);
-            let lo = (qs[32 * n + idx] >> (2 * j)) & 3;
-            let hi = (hm[idx] >> (4 * n + j)) & 1;
-            ((lo | (hi << 2)) as i8 - 4, scales[e / 16])
-        })
-        .collect()
+    let mut scales = [0i8; 16];
+    for (o, x) in scales.iter_mut().zip(aux.iter().flat_map(|a| a.to_le_bytes())) {
+        *o = x as i8;
+    }
+    scales
+}
+
+/// The 256 `(q - 4, scale - 32)` pairs of a Q3_K block in element order.
+fn q3k_values(b: &[u8]) -> [(i8, i8); 256] {
+    let (hm, qs) = (&b[0..32], &b[32..96]);
+    let scales = q3k_scales(&b[96..108]);
+    std::array::from_fn(|e| {
+        let (n, r) = (e / 128, e % 128);
+        let (j, idx) = (r / 32, r % 32);
+        let lo = (qs[32 * n + idx] >> (2 * j)) & 3;
+        let hi = (hm[idx] >> (4 * n + j)) & 1;
+        ((lo | (hi << 2)) as i8 - 4, scales[e / 16] - 32)
+    })
 }
 
 /// Q3_K as [`Q3Data`] for an `[n, k]` matrix: the same values.
