@@ -788,13 +788,17 @@ mod tests {
 
             let hf = Config::from_hf_dir(&m).unwrap();
             let gg = Config::from_gguf(&opokay_core::gguf::Gguf::open(&out).unwrap()).unwrap();
-            assert!(gg.qwen2 && gg.gemma.is_none() && gg.moe.is_none());
+            assert!(gg.is_qwen2() && gg.moe.is_none());
             let shape = |c: &Config| {
                 (c.hidden_size, c.intermediate_size, c.vocab_size, c.num_layers(), c.num_heads, c.num_kv_heads)
             };
             assert_eq!(shape(&gg), shape(&hf));
             assert_eq!((gg.head_dim, gg.rotary_dim, gg.rope_theta), (hf.head_dim, hf.rotary_dim, hf.rope_theta));
-            assert_eq!((gg.tie_embeddings, gg.qwen2_system), (tied, hf.qwen2_system));
+            let system = |c: &Config| match c.family {
+                opokay_model::Family::Qwen2 { system } => system,
+                _ => unreachable!(),
+            };
+            assert_eq!((gg.tie_embeddings, system(&gg)), (tied, system(&hf)));
             assert_eq!(gg.rms_norm_eps, hf.rms_norm_eps);
 
             let ids = [0, 5, 3, 1, 4, 2];

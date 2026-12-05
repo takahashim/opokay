@@ -39,7 +39,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use opokay_model::chat::{ChatOptions, Effort, Format, Message, render};
 use opokay_model::engine::{Engine, Event, Finish, Request};
-use opokay_model::{Config, QwenOps, SamplerConfig, StreamDecoder, Tokenizer};
+use opokay_model::{Backend, Config, SamplerConfig, StreamDecoder, Tokenizer};
 use serde_json::{Value, json};
 
 use crate::LoadArgs;
@@ -305,7 +305,7 @@ struct Serve {
 
 impl OnModel for Serve {
     type Out = ();
-    fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<()> {
+    fn run<B: Backend>(self, mut engine: Engine<B>) -> Result<()> {
         let Serve { ctx, rx, load_id, start, kv, slots } = self;
         emit(json!({
             "id": load_id, "event": "loaded", "kv_tokens": kv, "slots": slots,

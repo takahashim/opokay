@@ -1,4 +1,4 @@
-//! What drafts from the context (`engine::context_drafts`) would have saved on a reply already
+//! What drafts from the context (`drafts::context_drafts`) would have saved on a reply already
 //! generated: `cargo run --release -p opokay-model --example ctx_drafts_sim -- MODEL PROMPT.txt
 //! REPLY.txt [ROW_COST ..]`. Walks the reply's tokens; at each round the drafts found are
 //! checked against the reply (kept up to the first that differs). Prints the share of tokens
@@ -18,14 +18,14 @@ fn main() -> anyhow::Result<()> {
             let (mut i, mut time, mut kept) = (0usize, 0.0f64, 0usize);
             let (mut io, mut time_o) = (0usize, 0.0f64);
             while i < reply.len() {
-                let ctx = opokay_model::engine::context_drafts(&prompt, &reply[..i], kmax);
+                let ctx = opokay_model::drafts::context_drafts(&prompt, &reply[..i], kmax);
                 let m = ctx.iter().zip(&reply[i..]).take_while(|(x, y)| x == y).count();
                 time += 1.0 + r * ctx.len() as f64;
                 kept += m;
                 i += m + 1;
             }
             while io < reply.len() {
-                let ctx = opokay_model::engine::context_drafts(&prompt, &reply[..io], kmax);
+                let ctx = opokay_model::drafts::context_drafts(&prompt, &reply[..io], kmax);
                 let m = ctx.iter().zip(&reply[io..]).take_while(|(x, y)| x == y).count();
                 time_o += 1.0 + r * m as f64;
                 io += m + 1;

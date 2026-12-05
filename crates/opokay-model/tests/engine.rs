@@ -60,7 +60,7 @@ fn side_by_side_matches_alone() {
         e.step().unwrap();
     }
     // (b's prompt went in a's passes)
-    assert!(e.mixed_passes > 0);
+    assert!(e.stats.mixed_passes > 0);
     assert_eq!(tokens(&la), ga);
     assert_eq!(tokens(&lb), gb);
     assert_eq!(done(&la), (Finish::Length, 0, 12));
@@ -136,8 +136,8 @@ fn drafts_from_the_context_keep_the_output() {
     while e.busy() {
         e.step().unwrap();
     }
-    eprintln!("{} rounds verified drafts, {} kept", e.lookup_rounds, e.lookup_kept);
-    assert!(e.lookup_rounds > 0 && e.lookup_kept > 0);
+    eprintln!("{} rounds verified drafts, {} kept", e.stats.lookup_rounds, e.stats.lookup_kept);
+    assert!(e.stats.lookup_rounds > 0 && e.stats.lookup_kept > 0);
     assert_eq!(tokens(&log), want);
     assert_eq!(done(&log), (Finish::Length, 0, 40));
 

@@ -7,14 +7,14 @@ use anyhow::Result;
 use opokay_core::Quant;
 use opokay_gpu::{GpuBackend, QwenGpu};
 use opokay_model::engine::Engine;
-use opokay_model::{Cpu, Model, Options, QwenOps, repl};
+use opokay_model::{Backend, Cpu, Model, Options, repl};
 
 use crate::LoadArgs;
 
 /// What runs on a loaded model (an engine over it), whichever the backend.
 pub trait OnModel {
     type Out;
-    fn run<B: QwenOps>(self, engine: Engine<B>) -> Result<Self::Out>;
+    fn run<B: Backend>(self, engine: Engine<B>) -> Result<Self::Out>;
 }
 
 /// The GPU's memory in use and in all (bytes) as the amdgpu driver counts it: GTT (system
@@ -81,7 +81,7 @@ fn warn_on_gpu_memory(a: &LoadArgs, before: u64) {
     }
 }
 
-fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<Engine<B>> {
+fn engine<B: Backend>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<Engine<B>> {
     if let Some(mtp) = &a.mtp {
         model.load_mtp_as(mtp, a.mtp_q4k.then_some(opokay_core::ggml::GgmlType::Q4K))?;
     }
@@ -108,10 +108,10 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
         }
     );
     let mut e = Engine::new(model, a.slots);
-    e.drafts = a.drafts;
-    e.adaptive = !a.fixed_drafts;
-    e.sampled_drafts = !a.argmax_drafts;
-    e.context_drafts = a.context_drafts;
+    e.policy.drafts = a.drafts;
+    e.policy.adaptive = !a.fixed_drafts;
+    e.policy.sampled = !a.argmax_drafts;
+    e.policy.context_drafts = a.context_drafts;
     e.mix = match a.mix {
         crate::Mix::Auto => !e.model.is_moe(),
         crate::Mix::On => true,
@@ -144,7 +144,7 @@ pub fn chat(load: &LoadArgs, args: &repl::Args, file: Option<&std::path::Path>) 
     struct Chat<'a>(&'a repl::Args, opokay_model::Tokenizer);
     impl OnModel for Chat<'_> {
         type Out = ();
-        fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<()> {
+        fn run<B: Backend>(self, mut engine: Engine<B>) -> Result<()> {
             repl::run(&mut engine, &self.1, self.0)
         }
     }

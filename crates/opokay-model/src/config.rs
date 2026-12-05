@@ -77,6 +77,62 @@ impl Gemma4 {
     }
 }
 
+/// The Gated DeltaNet layers' shape (Qwen3.5's [`LayerKind::Linear`] layers).
+#[derive(Debug, Clone)]
+pub struct DeltaNet {
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
+    pub conv_kernel: usize,
+    pub v_order: VOrder,
+}
+
+impl DeltaNet {
+    /// Channels of the depthwise convolution: q, k and v concatenated.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.k_heads * self.k_dim + self.v_heads * self.v_dim
+    }
+
+    /// The key head that value head `h` uses.
+    pub fn key_head(&self, h: usize) -> usize {
+        match self.v_order {
+            VOrder::Grouped => h / (self.v_heads / self.k_heads),
+            VOrder::Tiled => h % self.k_heads,
+        }
+    }
+
+    /// Values of a sequence's convolution state (the last `conv_kernel - 1` inputs) in a layer.
+    pub fn conv_state(&self) -> usize {
+        self.conv_dim() * (self.conv_kernel - 1)
+    }
+
+    /// Values of a sequence's recurrent state in a layer.
+    pub fn rec_state(&self) -> usize {
+        self.v_heads * self.k_dim * self.v_dim
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.v_heads.is_multiple_of(self.k_heads), "value heads must be a multiple of key heads");
+        ensure!(self.conv_kernel >= 1, "conv kernel must be positive");
+        Ok(())
+    }
+}
+
+/// The architecture, with what only it has.
+#[derive(Debug, Clone)]
+pub enum Family {
+    /// Qwen3.5 (`qwen35`, `qwen35moe`): Gated DeltaNet layers and gated attention ones.
+    Qwen35(DeltaNet),
+    /// Qwen2 (`model_type: "qwen2"`): every layer is a plain attention layer (no output gate, no
+    /// q/k norms, a bias on q, k and v) and an MLP, with the norms' weights used as they are (not
+    /// as `1 + w`). `system` is what the chat template puts in a system turn when the
+    /// conversation has none ([`Config::from_hf_dir`] reads it from the checkpoint's template).
+    Qwen2 { system: Option<&'static str> },
+    /// Gemma 4.
+    Gemma4(Gemma4),
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub hidden_size: usize,
@@ -84,33 +140,18 @@ pub struct Config {
     pub vocab_size: usize,
     pub rms_norm_eps: f32,
     pub layers: Vec<LayerKind>,
-    // Gated attention.
+    // Attention.
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     /// Leading dimensions of each head that RoPE rotates.
     pub rotary_dim: usize,
     pub rope_theta: f64,
-    // Gated DeltaNet.
-    pub lin_k_heads: usize,
-    pub lin_v_heads: usize,
-    pub lin_k_dim: usize,
-    pub lin_v_dim: usize,
-    pub conv_kernel: usize,
     pub tie_embeddings: bool,
-    pub v_order: VOrder,
     /// Experts in place of the MLPs (`intermediate_size` is then unused), or beside them
     /// (Gemma 4).
     pub moe: Option<Moe>,
-    /// The architecture is Gemma 4's.
-    pub gemma: Option<Gemma4>,
-    /// The architecture is Qwen2's (`model_type: "qwen2"`): every layer is a plain attention layer
-    /// (no output gate, no q/k norms, a bias on q, k and v) and an MLP, with the norms' weights
-    /// used as they are (not as `1 + w`).
-    pub qwen2: bool,
-    /// Qwen2: what the chat template puts in a system turn when the conversation has none
-    /// ([`Config::from_hf_dir`] reads it from the checkpoint's template).
-    pub qwen2_system: Option<&'static str>,
+    pub family: Family,
 }
 
 impl Config {
@@ -118,24 +159,43 @@ impl Config {
         self.layers.len()
     }
 
-    /// Channels of the depthwise convolution: q, k and v concatenated.
-    pub fn conv_dim(&self) -> usize {
-        2 * self.lin_k_heads * self.lin_k_dim + self.lin_v_heads * self.lin_v_dim
-    }
-
-    /// The key head that value head `h` uses.
-    pub fn key_head(&self, h: usize) -> usize {
-        match self.v_order {
-            VOrder::Grouped => h / (self.lin_v_heads / self.lin_k_heads),
-            VOrder::Tiled => h % self.lin_k_heads,
+    /// The DeltaNet layers' shape (Qwen3.5).
+    pub fn deltanet(&self) -> Option<&DeltaNet> {
+        match &self.family {
+            Family::Qwen35(d) => Some(d),
+            _ => None,
         }
     }
 
+    /// What Gemma 4 has besides the common fields.
+    pub fn gemma(&self) -> Option<&Gemma4> {
+        match &self.family {
+            Family::Gemma4(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The architecture is Qwen2's.
+    pub fn is_qwen2(&self) -> bool {
+        matches!(self.family, Family::Qwen2 { .. })
+    }
+
+    /// Values of a sequence's convolution and recurrent states in a DeltaNet layer (none
+    /// without such layers).
+    pub fn state_sizes(&self) -> (usize, usize) {
+        self.deltanet().map_or((0, 0), |d| (d.conv_state(), d.rec_state()))
+    }
+
     fn validate(&self) -> Result<()> {
-        ensure!(self.lin_v_heads.is_multiple_of(self.lin_k_heads), "value heads must be a multiple of key heads");
         ensure!(self.num_heads.is_multiple_of(self.num_kv_heads), "heads must be a multiple of KV heads");
         ensure!(self.rotary_dim <= self.head_dim && self.rotary_dim.is_multiple_of(2), "bad rotary_dim");
-        ensure!(self.conv_kernel >= 1, "conv kernel must be positive");
+        if let Some(d) = self.deltanet() {
+            d.validate()?;
+        }
+        ensure!(
+            self.layers.iter().all(|k| *k == LayerKind::Full) || self.deltanet().is_some(),
+            "DeltaNet layers without their shape"
+        );
         if let Some(m) = self.moe {
             ensure!(m.used >= 1 && m.used <= m.experts, "bad expert counts {m:?}");
         }
@@ -149,7 +209,7 @@ impl Config {
     pub fn from_hf_dir(dir: &Path) -> Result<Self> {
         let mut cfg =
             Self::from_hf_json(&std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?)?;
-        if cfg.qwen2 {
+        if let Family::Qwen2 { system } = &mut cfg.family {
             let from_config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -164,7 +224,7 @@ impl Config {
                 });
             let template = from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok());
             if let Some(t) = template {
-                cfg.qwen2_system = crate::chat::qwen2_default_system(&t);
+                *system = crate::chat::qwen2_default_system(&t);
             }
         }
         Ok(cfg)
@@ -215,17 +275,16 @@ impl Config {
             head_dim,
             rotary_dim: (head_dim as f64 * factor) as usize,
             rope_theta: rope.get("rope_theta").and_then(Value::as_f64).context("rope_theta missing")?,
-            lin_k_heads: u("linear_num_key_heads")?,
-            lin_v_heads: u("linear_num_value_heads")?,
-            lin_k_dim: u("linear_key_head_dim")?,
-            lin_v_dim: u("linear_value_head_dim")?,
-            conv_kernel: u("linear_conv_kernel_dim")?,
             tie_embeddings: tie.and_then(Value::as_bool).unwrap_or(false),
-            v_order: VOrder::Grouped,
             moe,
-            gemma: None,
-            qwen2: false,
-            qwen2_system: None,
+            family: Family::Qwen35(DeltaNet {
+                k_heads: u("linear_num_key_heads")?,
+                v_heads: u("linear_num_value_heads")?,
+                k_dim: u("linear_key_head_dim")?,
+                v_dim: u("linear_value_head_dim")?,
+                conv_kernel: u("linear_conv_kernel_dim")?,
+                v_order: VOrder::Grouped,
+            }),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -275,18 +334,9 @@ impl Config {
             head_dim,
             rotary_dim: head_dim,
             rope_theta,
-            // (no Gated DeltaNet layers; values the checks accept)
-            lin_k_heads: 1,
-            lin_v_heads: 1,
-            lin_k_dim: 128,
-            lin_v_dim: 128,
-            conv_kernel: 1,
             tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
-            v_order: VOrder::Grouped,
             moe: None,
-            gemma: None,
-            qwen2: true,
-            qwen2_system: Some(crate::chat::QWEN2_SYSTEM),
+            family: Family::Qwen2 { system: Some(crate::chat::QWEN2_SYSTEM) },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -305,20 +355,15 @@ impl Config {
             arch == "qwen35" || arch == "qwen35moe",
             "GGUF architecture {arch:?} is not supported (expected qwen35, qwen35moe, qwen2 or gemma4)"
         );
-        let num = |k: &str| -> Result<f64> {
-            g.meta
-                .get(&format!("{arch}.{k}"))
-                .and_then(Meta::as_f64)
-                .with_context(|| format!("GGUF metadata {arch}.{k} missing"))
-        };
-        let u = |k: &str| num(k).map(|v| v as usize);
+        let m = ArchMeta { g, arch };
+        let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
         let nextn = num("nextn_predict_layers").unwrap_or(0.0) as usize;
         let n_layers = u("block_count")? - nextn;
         let interval = u("full_attention_interval")?;
         let layers = (0..n_layers)
             .map(|i| if (i + 1).is_multiple_of(interval) { LayerKind::Full } else { LayerKind::Linear })
             .collect();
-        let embd = g.tensors.iter().find(|(n, _)| n == "token_embd.weight").context("token_embd.weight missing")?;
+        let embd = gguf_tensor(g, "token_embd.weight").context("token_embd.weight missing")?;
         let v_heads = u("ssm.time_step_rank")?;
         let moe = if arch == "qwen35moe" {
             Some(Moe {
@@ -333,7 +378,7 @@ impl Config {
         let cfg = Config {
             hidden_size: u("embedding_length")?,
             intermediate_size: if moe.is_some() { 0 } else { u("feed_forward_length")? },
-            vocab_size: embd.1.shape[0],
+            vocab_size: embd.shape[0],
             rms_norm_eps: num("attention.layer_norm_rms_epsilon")? as f32,
             layers,
             num_heads: u("attention.head_count")?,
@@ -341,17 +386,16 @@ impl Config {
             head_dim: u("attention.key_length")?,
             rotary_dim: u("rope.dimension_count")?,
             rope_theta: num("rope.freq_base")?,
-            lin_k_heads: u("ssm.group_count")?,
-            lin_v_heads: v_heads,
-            lin_k_dim: u("ssm.state_size")?,
-            lin_v_dim: u("ssm.inner_size")? / v_heads,
-            conv_kernel: u("ssm.conv_kernel")?,
-            tie_embeddings: !g.tensors.iter().any(|(n, _)| n == "output.weight"),
-            v_order: VOrder::Tiled,
+            tie_embeddings: gguf_tensor(g, "output.weight").is_none(),
             moe,
-            gemma: None,
-            qwen2: false,
-            qwen2_system: None,
+            family: Family::Qwen35(DeltaNet {
+                k_heads: u("ssm.group_count")?,
+                v_heads,
+                k_dim: u("ssm.state_size")?,
+                v_dim: u("ssm.inner_size")? / v_heads,
+                conv_kernel: u("ssm.conv_kernel")?,
+                v_order: VOrder::Tiled,
+            }),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -362,19 +406,14 @@ impl Config {
     /// The default system prompt comes from the file's chat template, as `from_hf_dir` takes it
     /// from the checkpoint's (none in the file: Qwen2.5's).
     fn from_gguf_qwen2(g: &Gguf) -> Result<Self> {
-        let num = |k: &str| -> Result<f64> {
-            g.meta
-                .get(&format!("qwen2.{k}"))
-                .and_then(Meta::as_f64)
-                .with_context(|| format!("GGUF metadata qwen2.{k} missing"))
-        };
-        let u = |k: &str| num(k).map(|v| v as usize);
+        let m = ArchMeta { g, arch: "qwen2" };
+        let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
         if let Some(kind) = g.meta.get("qwen2.rope.scaling.type").and_then(Meta::as_str) {
             ensure!(kind == "none", "rope scaling {kind:?} is not supported");
         }
         // (`qwen2.attention.sliding_window` is not looked at: llama.cpp's converter does not write it
         // for Qwen2, and its `qwen2` model, which this one follows, attends to every position)
-        let tensor = |name: &str| g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t);
+        let tensor = |name: &str| gguf_tensor(g, name);
         let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
         let (hidden, heads) = (u("embedding_length")?, u("attention.head_count")?);
         let head_dim = match num("attention.key_length") {
@@ -400,42 +439,20 @@ impl Config {
             rotary_dim: head_dim,
             // (llama.cpp's default when the file names none)
             rope_theta: num("rope.freq_base").unwrap_or(10000.0),
-            // (no Gated DeltaNet layers; values the checks accept)
-            lin_k_heads: 1,
-            lin_v_heads: 1,
-            lin_k_dim: 128,
-            lin_v_dim: 128,
-            conv_kernel: 1,
             tie_embeddings: tensor("output.weight").is_none(),
-            v_order: VOrder::Grouped,
             moe: None,
-            gemma: None,
-            qwen2: true,
-            qwen2_system,
+            family: Family::Qwen2 { system: qwen2_system },
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// From the `gemma4.*` metadata of a GGUF file (and its `rope_freqs.weight`). Only the
-    /// 26B-A4B's kind is read: experts in every layer, no per-layer inputs, no shared KV.
+    /// From the `gemma4.*` metadata of a GGUF file (and its `rope_freqs.weight`): the 26B-A4B's
+    /// kind (experts in every layer) and the E2B's and E4B's (a dense MLP, per-layer inputs, and
+    /// the last layers reading the KV of earlier ones).
     fn from_gguf_gemma4(g: &Gguf) -> Result<Self> {
-        let get =
-            |k: &str| g.meta.get(&format!("gemma4.{k}")).with_context(|| format!("GGUF metadata gemma4.{k} missing"));
-        let num = |k: &str| -> Result<f64> { get(k)?.as_f64().with_context(|| format!("gemma4.{k} is not a number")) };
-        let u = |k: &str| num(k).map(|v| v as usize);
-        let list = |k: &str| -> Result<Vec<f64>> {
-            match get(k)? {
-                Meta::Array(v) => Ok(v
-                    .iter()
-                    .map(|x| match x {
-                        Meta::Bool(b) => *b as u8 as f64,
-                        x => x.as_f64().unwrap_or(0.0),
-                    })
-                    .collect()),
-                v => Ok(vec![v.as_f64().unwrap_or(0.0)]),
-            }
-        };
+        let m = ArchMeta { g, arch: "gemma4" };
+        let (num, u, list) = (|k: &str| m.num(k), |k: &str| m.usize(k), |k: &str| m.list(k));
         let n = u("block_count")?;
         let sliding: Vec<bool> = list("attention.sliding_window_pattern")?.iter().map(|&v| v != 0.0).collect();
         ensure!(sliding.len() == n, "gemma4.attention.sliding_window_pattern has {} entries", sliding.len());
@@ -456,7 +473,7 @@ impl Config {
         ensure!(kv_heads.len() == n, "gemma4.attention.head_count_kv is not per layer");
         let swa_kv = (0..n).find(|&i| sliding[i]).map(|i| kv_heads[i] as usize).context("no sliding-window layer")?;
         let glob_kv = (0..n).find(|&i| !sliding[i]).map_or(swa_kv, |i| kv_heads[i] as usize);
-        let tensor = |name: &str| g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t);
+        let tensor = |name: &str| gguf_tensor(g, name);
         let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
         let global_head_dim = u("attention.key_length")?;
         let rope_factors = match tensor("rope_freqs.weight") {
@@ -464,7 +481,7 @@ impl Config {
             None => vec![1.0; global_head_dim / 2],
         };
         ensure!(rope_factors.len() == global_head_dim / 2, "rope_freqs.weight has {} entries", rope_factors.len());
-        let has_experts = g.tensors.iter().any(|(t, _)| t == "blk.0.ffn_gate_inp.weight");
+        let has_experts = tensor("blk.0.ffn_gate_inp.weight").is_some();
         ensure!(
             per_layer_dim == 0 || tensor("per_layer_token_embd.weight").is_some(),
             "per_layer_token_embd.weight missing"
@@ -489,16 +506,9 @@ impl Config {
             head_dim: u("attention.key_length_swa")?,
             rotary_dim: u("rope.dimension_count_swa")?,
             rope_theta: num("rope.freq_base_swa")?,
-            // (no Gated DeltaNet layers; values the checks accept)
-            lin_k_heads: 1,
-            lin_v_heads: 1,
-            lin_k_dim: 128,
-            lin_v_dim: 128,
-            conv_kernel: 1,
             tie_embeddings: tensor("output.weight").is_none(),
-            v_order: VOrder::Grouped,
             moe,
-            gemma: Some(Gemma4 {
+            family: Family::Gemma4(Gemma4 {
                 sliding,
                 window: u("attention.sliding_window")?,
                 global_head_dim,
@@ -514,8 +524,6 @@ impl Config {
                     .and_then(Meta::as_str)
                     .is_none_or(crate::chat::gemma4_empty_thought),
             }),
-            qwen2: false,
-            qwen2_system: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -523,7 +531,7 @@ impl Config {
 
     /// The attention of layer `i`: (KV heads, head size, sliding window if any).
     pub fn attention_of(&self, i: usize) -> (usize, usize, Option<usize>) {
-        match &self.gemma {
+        match self.gemma() {
             Some(g) if !g.sliding[i] => (g.global_kv_heads, g.global_head_dim, None),
             Some(g) => (self.num_kv_heads, self.head_dim, Some(g.window)),
             None => (self.num_kv_heads, self.head_dim, None),
@@ -533,7 +541,7 @@ impl Config {
     /// Attention layers that keep K and V in the arena: the full-attention layers, or for Gemma 4
     /// those with their own ([`Gemma4::kv_layers`]).
     pub fn kv_arenas(&self) -> usize {
-        match &self.gemma {
+        match self.gemma() {
             Some(g) => g.kv_layers,
             None => self.layers.iter().filter(|k| **k == LayerKind::Full).count(),
         }
@@ -547,6 +555,46 @@ impl Config {
             .max()
             .unwrap_or(0)
             .max(self.num_kv_heads * self.head_dim)
+    }
+}
+
+/// A GGUF file's tensor by name.
+fn gguf_tensor<'a>(g: &'a Gguf, name: &str) -> Option<&'a opokay_core::TensorRef> {
+    g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t)
+}
+
+/// A GGUF file's metadata under an architecture's prefix (`qwen35.`, `qwen2.`, `gemma4.`).
+struct ArchMeta<'a> {
+    g: &'a Gguf,
+    arch: &'a str,
+}
+
+impl ArchMeta<'_> {
+    fn get(&self, k: &str) -> Result<&Meta> {
+        let arch = self.arch;
+        self.g.meta.get(&format!("{arch}.{k}")).with_context(|| format!("GGUF metadata {arch}.{k} missing"))
+    }
+
+    fn num(&self, k: &str) -> Result<f64> {
+        self.get(k)?.as_f64().with_context(|| format!("{}.{k} is not a number", self.arch))
+    }
+
+    fn usize(&self, k: &str) -> Result<usize> {
+        self.num(k).map(|v| v as usize)
+    }
+
+    /// A per-layer array (booleans as 0 and 1), or one value as an array of one.
+    fn list(&self, k: &str) -> Result<Vec<f64>> {
+        Ok(match self.get(k)? {
+            Meta::Array(v) => v
+                .iter()
+                .map(|x| match x {
+                    Meta::Bool(b) => *b as u8 as f64,
+                    x => x.as_f64().unwrap_or(0.0),
+                })
+                .collect(),
+            v => vec![v.as_f64().unwrap_or(0.0)],
+        })
     }
 }
 

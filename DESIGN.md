@@ -54,7 +54,7 @@ gemv2 のスカラーのカーネルで重みの行を id で引いて GPU で�
 行ごとのカーネルの約 2 倍、HISTORY 8.92、8.93。Gemma 4 の窓つきの層とヘッド 512 の全文の層も、HISTORY 8.97)。
 gemv2 の GLU も `act(gate) * up` を書く (SiLU と GELU。E4B のデコードの GELU は別の `gelu_glu` をやめた、HISTORY 8.110)。
 Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d, w)) * scale`、続けて次の層の入力の norm) は
-`QwenOps::add_normed_scaled` で、Apple の GPU では 1 つの MSL のカーネル (`add_norm_scale_msl`。rmsnorm、add、scale、rmsnorm の
+`GemmaOps::add_normed_scaled` で、Apple の GPU では 1 つの MSL のカーネル (`add_norm_scale_msl`。rmsnorm、add、scale、rmsnorm の
 4 つと同じ演算を同じ順で行い、ビット単位で同じ。1 層 6 回のディスパッチが 2 回、HISTORY 8.110)。
 
 ### 1.2 モデル
@@ -86,11 +86,11 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
 - **Gemma 4 E4B** (google の QAT Q4_0 GGUF、5.15 GB、HISTORY 8.94): 42 層、hidden 2560、q 8、KV 2、窓 512 の局所の層 5 つごとに
   全文の層 (V は K と別)。FFN は密な GELU の MLP だけ (`Ffn::GemmaDense`)。層 24〜41 は K と V を持たず、局所の層は層 22 の、
-  全文の層は層 23 の KV を読む (`Gemma4::kv_source`、`QwenOps::attention_shared`。KV の領域は 24 層分)。層ごとの入力
+  全文の層は層 23 の KV を読む (`Gemma4::kv_source`、`GemmaOps::attention_shared`。KV の領域は 24 層分)。層ごとの入力
   (トークンの表 `per_layer_token_embd` の行と、埋め込みの射影を足した 42 x 256 の値) を、各層が MLP の後で
   `x += rmsnorm(proj · (gelu(inp_gate · x) * 入力), post_norm)` と使う (`PerLayerInputs`、`PerLayer`)。表 (Q6_K、2.3 GB) は GPU に
   載せず、パスの行をホストで展開して送る (`Weight::Lookup`。読み込み時に別のスレッドで表のページを読んでおく、HISTORY 8.97)。KV を書かない層 24 以降は logits の要る行だけを通し、プリフィルの
-  途中のパスでは飛ばす (HISTORY 8.95)。KV を持つ最後の層 (層 23) も、全行では K と V を書くだけ (`QwenOps::store_kv`) で、
+  途中のパスでは飛ばす (HISTORY 8.95)。KV を持つ最後の層 (層 23) も、全行では K と V を書くだけ (`GemmaOps::store_kv`) で、
   attention と MLP は logits の要る行だけ (自分の KV を `attention_shared` で読む。プリフィル 4,096 で 5〜7%、HISTORY 8.99)。チャットは 26B-A4B と同じ形式で、思考なしのときの空の思考チャンネルだけ GGUF の
   テンプレートに従う (E4B は付けない、`Gemma4::empty_thought`)。greedy の出力は llama.cpp と一字一句同じ (6 つのプロンプト)。
   M2 でプリフィル 512 / 4,096 が 542〜552 / 532〜538 tok/s (llama.cpp 531〜537 / 447〜466、HISTORY 8.99)、デコードは 1 トークン 42.1 ms
@@ -140,6 +140,9 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   `load_embedding`、`load_vector`)、状態の置き場 (`new_store`、`clear_slot`、`copy_slot`、`restore_checkpoint`、`copy_kv_page`)、
   パス (`begin_pass`、`embed`、`rmsnorm`、`add_rmsnorm`、`matmul`、`matmul_glu`、`select_rows`、`deltanet`、
   `gated_attention` (q の幅でゲートの有無、q / k の norm は `Option`)、`add_bias`、`moe`、`to_host`)。テンソルは行優先の f32。
+  Gemma 4 だけが使う演算は `GemmaOps: QwenOps` に分ける (層ごとの入力の `load_lookup` と `lookup`、norm の組み合わせ
+  `add_normed_rmsnorm`、`add_normed_scaled`、`gemma_tail`、GELU の MLP の `mlp_gelu_glu`、`attention`、`store_kv`、
+  `attention_shared`)。`Model<B>` が求めるのは両方 (`Backend`、両方を実装した型に自動で付く)。
 - `Model<B>` (`model.rs`) が重みを持ち層を回す。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
   連結して 1 本の行列にする (ファイルの型のまま)。MoE の層 (`Ffn::Moe`、`MoeWeights`) は、ルーターと共有エキスパートのゲートを
   `[experts + 1, hidden]` に、エキスパートの gate と up をエキスパートごとに `[gate_e; up_e]` と並べた 1 本の行列
@@ -179,10 +182,10 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   トークン)。受理は `Sampler::sample_draft`: 本体の分布 `p` で `min(1, p/q)` の確率で残し、外れたら `max(0, p − q)` から引く
   (投機的サンプリング。これで分布は変わらない)。greedy では下書きは argmax で、一致するかどうか。`Model::spec_round` は
   サンプラーを `Speculate` (draft と choose) で受け取る。
-- 下書きの数は系列ごとに選ぶ (`engine::best_drafts`): 受理の割合 `a` を減衰つきで数え、`(1 + a + … + a^k) / (1 + c k)` が最大の
+- 下書きの数は系列ごとに選ぶ (判断は `drafts::DraftPolicy`、エンジンはその計画を実行するだけ。`drafts::best_k`、`drafts::Rate`): 受理の割合 `a` を減衰つきで数え、`(1 + a + … + a^k) / (1 + c k)` が最大の
   `k` (`c` は下書き 1 つのコスト、`Model::draft_cost`: backend が持つ形式での MTP と下書きの出力行列 (粗い写し) の大きさ ÷ 本体
   + 検証の 1 行 (`ROW_COST` 4.5%)。9B で 0.21、27B で 0.11)。
-- 文脈からの下書き (`engine::context_drafts`、prompt lookup): 入力と出力をつないだ列で、最後の 3 トークンが前に現れた最も新しい
+- 文脈からの下書き (`drafts::context_drafts`、prompt lookup): 入力と出力をつないだ列で、最後の 3 トークンが前に現れた最も新しい
   ところの続きを最大 7 個 (`--context-drafts`)。one-hot の下書きとして同じ受理で検証する (MTP は下書きせず、ペアを KV に入れる
   だけ、`Model::mtp_feed_cost`)。各ラウンドで、文脈の下書きの当たり (毎ラウンド出たトークンと照らして数える) と MTP の受理から
   期待するトークン数 / コストを比べ、大きいほうを使う。コピーの多い出力 (コードの編集) で効き、普通のチャットでは使われない
@@ -190,7 +193,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
 - MTP の層が無いモデル (Gemma 4、MTP を読まない Qwen3.5) では、1 系列だけが生成しているとき、文脈からの下書きを
   `Model::lookup_round` で検証する (最後のトークンと下書きを 1 パスで、チェックポイントと巻き戻しは MTP の投機と同じ)。
   `n` 行のパスの費用は機種とモデルで形が違う (M2 の E4B は 2 行がほぼ 1 行ぶん、4 行で約 2.1 倍、HISTORY 8.98) ので、
-  エンジンが行数ごとのパスの時間を測って (`engine::PassTimes`、最初の 1 回はシェーダのコンパイルを含みうるので数えない、
+  エンジンが行数ごとのパスの時間を測って (`drafts::PassTimes`、最初の 1 回はシェーダのコンパイルを含みうるので数えない、
   測っていない行数は測った最も長いパスから `ROW_COST` ずつ足して見積もり、行の少ないパスより安くはしない。試すのは試した最も長い
   パスの 1 行先まで)、`(1 + a + … + a^k) / (k + 1 行の費用)` が 1 行のパスより大きいときだけ下書きを入れる。`--drafts 0` で
   切れる。E4B のコードの書き直しで 1.5〜2.6 倍、会話と要約では下書きがほとんど当たらず 1〜2% (HISTORY 8.109)。
@@ -491,6 +494,6 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、
   8.47)。KV ヘッドを共有する q ヘッドで K と V の読み込みを分け合う余地がある (プリフィルの話。デコードと検証は 8.79 で分け合う)。
   35B-A3B の MTP 層。
-  Gemma 4 の画像入力。Gemma 4 は入力の丸めの違いが層ごとに広がるので、`qwen_vs_cpu` の CPU は GPU と同じに埋め込みを bf16 に丸める (`Cpu::gpu_embedding`、E4B で通る、HISTORY 8.108。HISTORY 8.39、8.40)。
+  Gemma 4 の画像入力。Gemma 4 は入力の丸めの違いが層ごとに広がるので、`qwen_vs_cpu` の CPU は GPU と同じに埋め込みを bf16 に丸める (`Cpu::with_embedding(EmbeddingRows::LikeGpu)`、E4B で通る、HISTORY 8.108。HISTORY 8.39、8.40)。
 - IQ4_XS の MTP つきのチャット (検証は複数行の GEMV) が Q4_K_S より遅いという 8.27 の記録は、8.90 の後に測り直していない
   (プリフィルは 8.90 で Q4_K_S より速くなった)。

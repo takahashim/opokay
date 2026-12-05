@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
-use crate::backend::QwenOps;
+use crate::backend::Backend;
 use crate::chat::{ChatOptions, Message, render};
 use crate::engine::{Engine, Event, Request};
 use crate::sampler::SamplerConfig;
@@ -92,7 +92,7 @@ pub fn tokenizer(model: &Path) -> Result<Tokenizer> {
 /// turn's prompt starts with the previous one, and the engine keeps the state at the end of
 /// each prompt and reply as a snapshot (when the model has room for them,
 /// `Options::snapshots`), so the next turn feeds only what follows it.
-pub fn run<B: QwenOps>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Result<()> {
+pub fn run<B: Backend>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Result<()> {
     let format = crate::chat::Format::of(&engine.model.cfg);
     let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
     let opts = ChatOptions { format, enable_thinking: a.think, ..Default::default() };

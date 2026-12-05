@@ -159,7 +159,8 @@ fn pieces_equal_whole() {
 fn gguf_value_heads_are_tiled() {
     use opokay_model::VOrder;
     let mut model = Model::open(&model_path()).unwrap();
-    if model.cfg.lin_v_heads == model.cfg.lin_k_heads || model.cfg.v_order != VOrder::Tiled {
+    let d = model.cfg.deltanet().expect("a Qwen3.5 model");
+    if d.v_heads == d.k_heads || d.v_order != VOrder::Tiled {
         eprintln!("skipped: needs a GGUF model with more value heads than key heads");
         return;
     }

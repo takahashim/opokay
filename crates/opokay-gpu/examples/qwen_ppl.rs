@@ -50,7 +50,7 @@ fn main() -> Result<()> {
     let vocab = model.cfg.vocab_size;
     let chunks = (ids.len() / ctx).min(max_chunks);
     eprintln!("{} tokens, {chunks} chunks of {ctx} on {}", ids.len(), model.backend.name());
-    let bos = model.cfg.gemma.as_ref().and(tok.token_id("<bos>"));
+    let bos = model.cfg.gemma().and(tok.token_id("<bos>"));
     let first = ctx / 2;
     let rows: Vec<usize> = (first..ctx - 1).collect();
     let (mut nll, mut nll2, mut count) = (0f64, 0f64, 0usize);

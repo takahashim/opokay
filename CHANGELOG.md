@@ -30,6 +30,7 @@ What changed, for somebody deciding whether to upgrade.
   within a few percent). Greedy output is the same and sampled output is distributed the same;
   `--drafts 0` turns it off.
 - Gemma 4's GELU no longer turns into NaN on Metal for large activations.
+- A Qwen3.5 reply's thinking that begins with "thought" (as "thoughtful") keeps that word.
 
 ## 0.1.2 - 2026-12-02
 

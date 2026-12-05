@@ -1,4 +1,4 @@
-//! The qwen35 forward pass over any [`QwenOps`] backend, and loading its weights.
+//! The qwen35 forward pass over any [`Backend`], and loading its weights.
 //!
 //! One forward call takes consecutive tokens of one sequence, starting at `State::pos`, and
 //! returns the logits of the last token (or of all of them). What the sequence carries
@@ -7,18 +7,24 @@
 //! sequence's KV pages and state slot. Feeding a sequence in one call or in several gives
 //! the same result; this is also how decoding works (one token per call).
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use opokay_core::{KvCache, PAGE, SeqId, TensorRef, Weights, gguf::Gguf};
-use rayon::prelude::*;
+use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{Act, AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
+use crate::backend::{AttnSpec, Backend, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
+
+mod head;
+mod load;
+mod seqs;
+
+pub use head::CANDIDATES;
+use head::OutputHead;
+use seqs::SeqPool;
 
 enum Mixer<W> {
     Linear {
@@ -41,7 +47,7 @@ enum Mixer<W> {
         /// Qwen2's biases of q, k and v.
         bias: Option<[W; 3]>,
     },
-    /// Gemma 4's attention (`QwenOps::attention`): no output gate; `v` absent in 26B-A4B's
+    /// Gemma 4's attention (`GemmaOps::attention`): no output gate; `v` absent in 26B-A4B's
     /// global layers (the keys' projection serves). `kv`: the layer's own K projection and its
     /// norm, or (E2B, E4B's last layers) the layer whose K and V it reads.
     Attn { spec: AttnSpec, q: W, kv: Result<(W, W), usize>, v: Option<W>, o: W, q_norm: W },
@@ -144,47 +150,26 @@ impl Default for Options {
     }
 }
 
-/// The state of a sequence at the end of its tokens, kept for a later prompt that starts
-/// with them. A DeltaNet state cannot be wound back, so a prompt reuses a snapshot only as
-/// a whole.
-struct Snapshot {
-    seq: SeqId,
-    slot: u32,
-    /// Last use (a counter).
-    used: u64,
-}
-
-pub struct Model<B: QwenOps> {
+pub struct Model<B: Backend> {
     pub cfg: Config,
     pub backend: B,
     /// The most rows of one pass: longer inputs are fed in pieces of this many tokens
     /// (which gives the same result, and keeps the activations within a buffer).
     pub chunk: usize,
     embed: B::Weight,
-    lm_head: B::Weight,
-    /// The output matrix as in the file (its rows are read on the host for the two-stage head).
-    head_t: TensorRef,
-    /// A coarse (Q2_K) copy of the output matrix: the MTP head drafts with it, and with
-    /// `two_stage_head` the logits' candidates are picked with it.
-    coarse_head: Option<B::Weight>,
-    /// Logits in two stages ([`Model::enable_two_stage_head`]).
-    two_stage: bool,
+    /// The output matrix, and its coarse copy for drafts and two-stage logits.
+    head: OutputHead<B::Weight>,
     final_norm: B::Weight,
     layers: Vec<Layer<B::Weight>>,
     store: B::Store,
-    kv: KvCache,
-    free_slots: Vec<u32>,
-    snapshots: Vec<Snapshot>,
-    max_snapshots: usize,
+    /// The sequences' KV pages and state slots, and the snapshots.
+    pool: SeqPool,
     mtp: Option<Mtp<B::Weight>>,
     /// The KV layer of the MTP head (after those of the full-attention layers).
     mtp_full: usize,
-    /// The next pass keeps the DeltaNet state after each row (`Model::verify`).
-    ckpt_next: bool,
     /// Sequences generating at once (`Options::slots`): with the MTP head, up to
     /// [`SPEC_SEQS`] of them verify their drafts in one pass.
     seqs: usize,
-    clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
     /// A factor on the embeddings (Gemma 4: `sqrt(hidden)`, else 1).
@@ -215,6 +200,17 @@ pub struct Forward {
 /// What a pass returns: the logits of the rows asked for, with `trace` every layer's input
 /// (and the final norm's output), and with `keep_h` the final-normed hidden states.
 type PassOut<T> = (Vec<f32>, Vec<Vec<f32>>, Option<T>);
+
+/// What a forward pass keeps besides the logits of the rows asked for.
+#[derive(Clone, Copy, Default)]
+struct PassOpts {
+    /// Every layer's input and the final norm's output (and no layer is skipped).
+    trace: bool,
+    /// The final norm's output of every row (the MTP head and a piece's hidden rows read it).
+    keep_h: bool,
+    /// The DeltaNet state after each row, for a rollback ([`Model::verify`]).
+    ckpt: bool,
+}
 
 /// What a speculative round ([`Model::spec_round`]) asks of the sampler.
 pub trait Speculate {
@@ -313,7 +309,7 @@ impl Model<Cpu> {
     }
 }
 
-impl<B: QwenOps> Model<B> {
+impl<B: Backend> Model<B> {
     /// A model from an HF checkpoint directory (`config.json` and safetensors) or a GGUF file.
     pub fn load(path: &Path, backend: B, opts: Options) -> Result<Self> {
         Self::load_with(path, backend, opts, None)
@@ -339,7 +335,7 @@ impl<B: QwenOps> Model<B> {
                 w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
             if let Some(dir) = lora {
                 ensure!(
-                    cfg.qwen2,
+                    cfg.is_qwen2(),
                     "an adapter is applied to Qwen2 and Qwen2.5 models: the weights' names are the ones PEFT writes for them"
                 );
                 let applied = opokay_core::lora::apply(&mut map, dir)?;
@@ -355,7 +351,7 @@ impl<B: QwenOps> Model<B> {
                     }
                 );
             }
-            let plain_norm = cfg.qwen2;
+            let plain_norm = cfg.is_qwen2();
             Self::build(cfg, Source { map, gguf: false, plain_norm }, backend, opts)
         } else {
             let g = Gguf::open(path)?;
@@ -365,306 +361,9 @@ impl<B: QwenOps> Model<B> {
         }
     }
 
-    fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
-        let weight_bytes = Cell::new(0);
-        let count = |t: &TensorRef| weight_bytes.set(weight_bytes.get() + t.bytes().len());
-        let mat = |b: &mut B, t: &TensorRef| {
-            count(t);
-            b.load_matrix(t)
-        };
-        let hf = if cfg.qwen2 { "model." } else { "model.language_model." };
-        let embed_t = s.get(&format!("{hf}embed_tokens.weight"), "token_embd.weight")?;
-        ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
-        let embed = b.load_embedding(embed_t)?;
-        let head_t = if cfg.tie_embeddings { embed_t } else { s.get("lm_head.weight", "output.weight")? };
-        count(head_t);
-        let lm_head = b.load_output(head_t)?;
-        let head_t = head_t.clone();
-        let final_norm = b.load_vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
-        let mut layers = Vec::new();
-        if let Some(gm) = &cfg.gemma {
-            for (i, &sliding) in gm.sliding.iter().enumerate().take(cfg.num_layers()) {
-                let g = format!("blk.{i}.");
-                let get = |n: &str| s.get("", &format!("{g}{n}"));
-                let vec = |n: &str| s.vec("", &format!("{g}{n}"));
-                let norm = |n: &str| s.norm("", &format!("{g}{n}"));
-                let (kv_heads, head_dim, window) = cfg.attention_of(i);
-                let spec =
-                    AttnSpec { heads: cfg.num_heads, kv_heads, head_dim, window, global_rope: !sliding, scale: 1.0 };
-                let v = match s.map.get(&format!("{g}attn_v.weight")) {
-                    Some(t) => Some(mat(&mut b, t)?),
-                    None => None,
-                };
-                let kv = match gm.kv_source(i) {
-                    src if src == i => {
-                        Ok((mat(&mut b, get("attn_k.weight")?)?, b.load_vector(&norm("attn_k_norm.weight")?)?))
-                    }
-                    src => Err(src),
-                };
-                let mixer = Mixer::Attn {
-                    spec,
-                    q: mat(&mut b, get("attn_q.weight")?)?,
-                    kv,
-                    v,
-                    o: mat(&mut b, get("attn_output.weight")?)?,
-                    q_norm: b.load_vector(&norm("attn_q_norm.weight")?)?,
-                };
-                let h = cfg.hidden_size;
-                let mlp = |b: &mut B| -> Result<(B::Weight, B::Weight)> {
-                    let parts = [get("ffn_gate.weight")?, get("ffn_up.weight")?];
-                    parts.iter().for_each(|t| count(t));
-                    Ok((b.load_stacked(&parts)?, mat(b, get("ffn_down.weight")?)?))
-                };
-                let per_layer = match gm.per_layer_dim {
-                    0 => None,
-                    _ => Some(PerLayer {
-                        gate: mat(&mut b, get("inp_gate.weight")?)?,
-                        proj: mat(&mut b, get("proj.weight")?)?,
-                        post: b.load_vector(&norm("post_norm.weight")?)?,
-                    }),
-                };
-                let out_scale = s.map.get(&format!("{g}layer_output_scale.weight")).map_or(1.0, |t| t.to_f32_vec()[0]);
-                let Some(moe) = cfg.moe else {
-                    let (gate_up, down) = mlp(&mut b)?;
-                    let ffn = Ffn::GemmaDense { gate_up, down, post: b.load_vector(&norm("post_ffw_norm.weight")?)? };
-                    layers.push(Layer {
-                        in_norm: b.load_vector(&norm("attn_norm.weight")?)?,
-                        post_norm: b.load_vector(&norm("post_attention_norm.weight")?)?,
-                        mixer,
-                        ffn,
-                        ffn_norm: Some(b.load_vector(&norm("ffn_norm.weight")?)?),
-                        per_layer,
-                        out_scale,
-                    });
-                    continue;
-                };
-                let gate_up = get("ffn_gate_up_exps.weight")?;
-                ensure!(
-                    gate_up.shape == [moe.experts, 2 * moe.expert_ff, h],
-                    "layer {i}: ffn_gate_up_exps {:?}",
-                    gate_up.shape
-                );
-                let gate_up = gate_up.reshaped(vec![moe.experts * 2 * moe.expert_ff, h])?;
-                let down = get("ffn_down_exps.weight")?.reshaped(vec![moe.experts * h, moe.expert_ff])?;
-                let router = get("ffn_gate_inp.weight")?;
-                count(router);
-                count(&gate_up);
-                count(&down);
-                let experts = MoeWeights {
-                    router: b.load_router(router)?,
-                    gate_up: b.load_matrix(&gate_up)?,
-                    down: b.load_matrix(&down)?,
-                    experts: moe.experts,
-                    used: moe.used,
-                    act: Act::Gelu,
-                    expert_scale: Some(b.load_vector(&vec("ffn_down_exps.scale")?)?),
-                    shared_gate: false,
-                };
-                b.loaded_moe(&experts);
-                let r = (h as f32).sqrt();
-                let router_norm: Vec<f32> = vec("ffn_gate_inp.scale")?.iter().map(|v| v / r - 1.0).collect();
-                let (gate_up, down) = mlp(&mut b)?;
-                let ffn = Ffn::Gemma {
-                    gate_up,
-                    down,
-                    post_mlp: b.load_vector(&norm("post_ffw_norm_1.weight")?)?,
-                    experts,
-                    router_norm: b.load_vector(&router_norm)?,
-                    pre_moe: b.load_vector(&norm("pre_ffw_norm_2.weight")?)?,
-                    post_moe: b.load_vector(&norm("post_ffw_norm_2.weight")?)?,
-                    post: b.load_vector(&norm("post_ffw_norm.weight")?)?,
-                };
-                layers.push(Layer {
-                    in_norm: b.load_vector(&norm("attn_norm.weight")?)?,
-                    post_norm: b.load_vector(&norm("post_attention_norm.weight")?)?,
-                    mixer,
-                    ffn,
-                    ffn_norm: Some(b.load_vector(&norm("ffn_norm.weight")?)?),
-                    per_layer,
-                    out_scale,
-                });
-            }
-        }
-        for (i, kind) in cfg.layers.iter().enumerate().filter(|_| cfg.gemma.is_none()) {
-            let (p, g) = (format!("{hf}layers.{i}."), format!("blk.{i}."));
-            let get = |a: &str, n: &str| s.get(&format!("{p}{a}"), &format!("{g}{n}"));
-            let vec = |a: &str, n: &str| s.vec(&format!("{p}{a}"), &format!("{g}{n}"));
-            let norm = |a: &str, n: &str| s.norm(&format!("{p}{a}"), &format!("{g}{n}"));
-            let stacked = |b: &mut B, parts: &[&TensorRef]| {
-                parts.iter().for_each(|t| count(t));
-                b.load_stacked(parts)
-            };
-            let m = |b: &mut B, a: &str, n: &str| mat(b, get(a, n)?);
-            let mixer = match kind {
-                LayerKind::Linear => {
-                    let mut a_neg = vec("linear_attn.A_log", "ssm_a")?;
-                    if !s.gguf {
-                        a_neg.iter_mut().for_each(|v| *v = -v.exp());
-                    }
-                    let conv = vec("linear_attn.conv1d.weight", "ssm_conv1d.weight")?;
-                    ensure!(conv.len() == cfg.conv_dim() * cfg.conv_kernel, "layer {i}: conv1d has the wrong size");
-                    let ba = stacked(
-                        &mut b,
-                        &[
-                            get("linear_attn.in_proj_b.weight", "ssm_beta.weight")?,
-                            get("linear_attn.in_proj_a.weight", "ssm_alpha.weight")?,
-                        ],
-                    )?;
-                    let (qkv, z, out) = (
-                        m(&mut b, "linear_attn.in_proj_qkv.weight", "attn_qkv.weight")?,
-                        m(&mut b, "linear_attn.in_proj_z.weight", "attn_gate.weight")?,
-                        m(&mut b, "linear_attn.out_proj.weight", "ssm_out.weight")?,
-                    );
-                    let small = DeltaNetWeights {
-                        conv: b.load_vector(&conv)?,
-                        a_neg: b.load_vector(&a_neg)?,
-                        dt_bias: b.load_vector(&vec("linear_attn.dt_bias", "ssm_dt.bias")?)?,
-                        norm: b.load_vector(&vec("linear_attn.norm.weight", "ssm_norm.weight")?)?,
-                    };
-                    Mixer::Linear { qkv, z, ba, out, small }
-                }
-                LayerKind::Full => {
-                    let (q, k, v, o) = (
-                        m(&mut b, "self_attn.q_proj.weight", "attn_q.weight")?,
-                        m(&mut b, "self_attn.k_proj.weight", "attn_k.weight")?,
-                        m(&mut b, "self_attn.v_proj.weight", "attn_v.weight")?,
-                        m(&mut b, "self_attn.o_proj.weight", "attn_output.weight")?,
-                    );
-                    if cfg.qwen2 {
-                        let bias = [
-                            b.load_vector(&vec("self_attn.q_proj.bias", "attn_q.bias")?)?,
-                            b.load_vector(&vec("self_attn.k_proj.bias", "attn_k.bias")?)?,
-                            b.load_vector(&vec("self_attn.v_proj.bias", "attn_v.bias")?)?,
-                        ];
-                        Mixer::Full { q, k, v, o, q_norm: None, k_norm: None, bias: Some(bias) }
-                    } else {
-                        Mixer::Full {
-                            q,
-                            k,
-                            v,
-                            o,
-                            q_norm: Some(b.load_vector(&norm("self_attn.q_norm.weight", "attn_q_norm.weight")?)?),
-                            k_norm: Some(b.load_vector(&norm("self_attn.k_norm.weight", "attn_k_norm.weight")?)?),
-                            bias: None,
-                        }
-                    }
-                }
-            };
-            let ffn = match cfg.moe {
-                None => Ffn::Dense {
-                    gate_up: stacked(
-                        &mut b,
-                        &[get("mlp.gate_proj.weight", "ffn_gate.weight")?, get("mlp.up_proj.weight", "ffn_up.weight")?],
-                    )?,
-                    down: m(&mut b, "mlp.down_proj.weight", "ffn_down.weight")?,
-                },
-                Some(moe) => {
-                    ensure!(s.gguf, "mixture-of-experts models load from GGUF files only");
-                    let h = cfg.hidden_size;
-                    let router = get("", "ffn_gate_inp.weight")?;
-                    let sgate = get("", "ffn_gate_inp_shexp.weight")?.reshaped(vec![1, h])?;
-                    ensure!(router.shape == [moe.experts, h], "layer {i}: the router has shape {:?}", router.shape);
-                    let router = TensorRef::stack_rows(&[router, &sgate])?;
-                    let gate_up =
-                        TensorRef::stack_experts(&[get("", "ffn_gate_exps.weight")?, get("", "ffn_up_exps.weight")?])?;
-                    let down = get("", "ffn_down_exps.weight")?;
-                    let down = down.reshaped(vec![moe.experts * h, moe.expert_ff])?;
-                    count(&router);
-                    count(&gate_up);
-                    count(&down);
-                    let experts = MoeWeights {
-                        router: b.load_router(&router)?,
-                        gate_up: b.load_matrix(&gate_up)?,
-                        down: b.load_matrix(&down)?,
-                        experts: moe.experts,
-                        used: moe.used,
-                        act: Act::Silu,
-                        expert_scale: None,
-                        shared_gate: true,
-                    };
-                    b.loaded_moe(&experts);
-                    Ffn::Moe {
-                        experts,
-                        gate_up: stacked(
-                            &mut b,
-                            &[get("", "ffn_gate_shexp.weight")?, get("", "ffn_up_shexp.weight")?],
-                        )?,
-                        down: m(&mut b, "", "ffn_down_shexp.weight")?,
-                    }
-                }
-            };
-            // (llama.cpp names Qwen2's norm before the MLP for the MLP, Qwen3.5's for the attention)
-            let post = if cfg.qwen2 { "ffn_norm.weight" } else { "post_attention_norm.weight" };
-            layers.push(Layer {
-                in_norm: b.load_vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
-                post_norm: b.load_vector(&norm("post_attention_layernorm.weight", post)?)?,
-                mixer,
-                ffn,
-                ffn_norm: None,
-                per_layer: None,
-                out_scale: 1.0,
-            });
-        }
-        let embed_scale = if cfg.gemma.is_some() { (cfg.hidden_size as f32).sqrt() } else { 1.0 };
-        let per_layer = match cfg.gemma.as_ref().map_or(0, |g| g.per_layer_dim) {
-            0 => None,
-            dim => {
-                let table = s.get("", "per_layer_token_embd.weight")?;
-                ensure!(
-                    table.shape == [cfg.vocab_size, dim * cfg.num_layers()],
-                    "per_layer_token_embd {:?}",
-                    table.shape
-                );
-                let norm: Vec<f32> =
-                    s.vec("", "per_layer_proj_norm.weight")?.iter().map(|w| w / 2f32.sqrt() - 1.0).collect();
-                Some(PerLayerInputs {
-                    table: b.load_lookup(table)?,
-                    proj: mat(&mut b, s.get("", "per_layer_model_proj.weight")?)?,
-                    norm: b.load_vector(&norm)?,
-                    dim,
-                })
-            }
-        };
-        let kv_pages = opts.kv_tokens.div_ceil(PAGE);
-        let slots = opts.slots + opts.snapshots;
-        let store = b.new_store(&cfg, kv_pages, slots, 1)?;
-        let mut kv = KvCache::new(kv_pages, opts.kv_tokens);
-        // (a DeltaNet state cannot be resumed from the middle of another sequence)
-        kv.set_prefix_reuse(false);
-        let free_slots = (0..slots as u32).rev().collect();
-        // (longer passes for experts: more pairs per expert, so larger tiles of them on the
-        // GEMM, HISTORY 8.41; a dense model's prefill is no faster past 512)
-        let chunk = if cfg.moe.is_some() { 2048 } else { 512 };
-        Ok(Model {
-            cfg,
-            backend: b,
-            chunk,
-            embed,
-            lm_head,
-            head_t,
-            coarse_head: None,
-            two_stage: false,
-            final_norm,
-            layers,
-            store,
-            kv,
-            free_slots,
-            snapshots: Vec::new(),
-            max_snapshots: opts.snapshots,
-            mtp: None,
-            mtp_full: 0,
-            ckpt_next: false,
-            seqs: opts.slots.max(1),
-            clock: 0,
-            weight_bytes: weight_bytes.get(),
-            embed_scale,
-            per_layer,
-        })
-    }
-
     /// Tokens a sequence may reach (prompt and reply together).
     pub fn context(&self) -> usize {
-        self.kv.max_pos()
+        self.pool.kv.max_pos()
     }
 
     /// Bytes of the matrices as the file stores them.
@@ -676,11 +375,19 @@ impl<B: QwenOps> Model<B> {
     /// checks the order a file has). Every sequence is dropped.
     #[doc(hidden)]
     pub fn set_v_order(&mut self, order: crate::VOrder) -> Result<()> {
-        self.cfg.v_order = order;
+        match &mut self.cfg.family {
+            crate::Family::Qwen35(d) => d.v_order = order,
+            _ => anyhow::bail!("no DeltaNet layers"),
+        }
         self.drop_snapshots();
-        let slots = self.free_slots.len();
-        ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
-        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots, self.spec_seqs())?;
+        ensure!(self.pool.idle(), "free every state first");
+        self.rebuild_store()
+    }
+
+    /// A new store for the layers there are now (every sequence freed).
+    fn rebuild_store(&mut self) -> Result<()> {
+        let (pages, slots) = (self.pool.kv.total_pages(), self.pool.slots());
+        self.store = self.backend.new_store(&self.store_cfg(), pages, slots, self.spec_seqs())?;
         Ok(())
     }
 
@@ -706,7 +413,7 @@ impl<B: QwenOps> Model<B> {
     pub fn load_mtp_as(&mut self, path: &Path, requant: Option<opokay_core::ggml::GgmlType>) -> Result<()> {
         ensure!(self.cfg.moe.is_none(), "an MTP head for a mixture-of-experts model is not supported");
         self.drop_snapshots();
-        ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
+        ensure!(self.pool.idle(), "free every state first");
         let gguf = !path.is_dir() && opokay_core::gguf::is_gguf(path);
         let map: HashMap<String, TensorRef> = if gguf {
             Gguf::open(path)?.tensors.into_iter().collect()
@@ -766,9 +473,7 @@ impl<B: QwenOps> Model<B> {
         };
         self.mtp = Some(mtp);
         self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
-        let slots = self.free_slots.len();
-        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots, self.spec_seqs())?;
-        Ok(())
+        self.rebuild_store()
     }
 
     /// What one more draft costs, as a share of a decode step (estimated: decoding reads the
@@ -792,7 +497,7 @@ impl<B: QwenOps> Model<B> {
     fn sizes(&self) -> (usize, usize, usize) {
         let b = &self.backend;
         let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
-        let mut main = size(&[&self.lm_head]);
+        let mut main = size(&[&self.head.lm_head]);
         for l in &self.layers {
             main += match &l.ffn {
                 Ffn::Dense { gate_up, down } | Ffn::GemmaDense { gate_up, down, .. } => size(&[gate_up, down]),
@@ -813,7 +518,7 @@ impl<B: QwenOps> Model<B> {
         main += self.per_layer.as_ref().map_or(0, |p| size(&[&p.proj]));
         let head =
             self.mtp.as_ref().map_or(0, |m| size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]));
-        (head, size(&[self.coarse_head.as_ref().unwrap_or(&self.lm_head)]), main)
+        (head, size(&[self.head.for_drafts()]), main)
     }
 
     /// Whether the layers' feed-forward is a mixture of experts (Qwen3.5-35B-A3B, Gemma 4).
@@ -836,7 +541,7 @@ impl<B: QwenOps> Model<B> {
     /// final-normed hidden states of every row (the MTP head's input).
     pub fn forward_hidden(&mut self, st: &mut State, ids: &[u32], rows: &[usize]) -> Result<(Vec<f32>, B::Tensor)> {
         ensure!(!ids.is_empty() && ids.len() <= self.chunk, "a pass of 1..=chunk tokens");
-        let (logits, _, h) = self.pass(&mut [(st, ids)], rows, false, true)?;
+        let (logits, _, h) = self.pass(&mut [(st, ids)], rows, PassOpts { keep_h: true, ..PassOpts::default() })?;
         Ok((logits, h.expect("kept")))
     }
 
@@ -867,15 +572,13 @@ impl<B: QwenOps> Model<B> {
             let n = next.len();
             ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
             let end = first_pos + n;
-            let len = self.kv.seq_len(st.seq);
+            let len = self.pool.kv.seq_len(st.seq);
             let mut copies = Vec::new();
             if end > len {
-                self.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
+                self.pool.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
             }
-            for c in copies {
-                self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
-            }
-            let pages = self.kv.seq_pages(st.seq);
+            seqs::apply_copies(&mut self.backend, &mut self.store, &copies);
+            let pages = self.pool.kv.seq_pages(st.seq);
             let off = meta.pages.len() as u32;
             for p in first_pos..end {
                 meta.ids.push(next[p - first_pos]);
@@ -911,7 +614,7 @@ impl<B: QwenOps> Model<B> {
             return Ok((None, last));
         }
         // (a draft needs only the most likely token: the coarse copy, if there is one)
-        let logits = b.matmul(&last, self.coarse_head.as_ref().unwrap_or(&self.lm_head));
+        let logits = b.matmul(&last, self.head.for_drafts());
         Ok((Some(b.to_host(&logits)), last))
     }
 
@@ -924,22 +627,18 @@ impl<B: QwenOps> Model<B> {
     /// 64; see [`CANDIDATES`]). Every row's full logits (perplexity, comparisons) need
     /// [`Model::set_two_stage_head`]`(false)`.
     pub fn enable_two_stage_head(&mut self) -> Result<()> {
-        ensure!(self.two_stage_head_fits(), "the two-stage head needs a hidden size that is a multiple of 256");
-        let t = self.head_t.requantize(opokay_core::ggml::GgmlType::Q2K)?;
-        self.coarse_head = Some(self.backend.load_matrix(&t)?);
-        self.two_stage = true;
-        Ok(())
+        self.head.enable_two_stage(&mut self.backend)
     }
 
     /// Whether the output matrix can have a coarse (Q2_K) copy: its rows must be whole blocks of 256
     /// (Qwen2.5-0.5B's hidden size, 896, is not).
     pub fn two_stage_head_fits(&self) -> bool {
-        self.head_t.shape[1].is_multiple_of(256)
+        self.head.two_stage_fits()
     }
 
     /// Whether the logits are computed in two stages (the coarse copy stays for the drafts).
     pub fn set_two_stage_head(&mut self, on: bool) {
-        self.two_stage = on && self.coarse_head.is_some();
+        self.head.set_two_stage(on);
     }
 
     /// Feeds `ids` (one pass of at most `MAX_CHECKPOINTS + 1` tokens), keeping the DeltaNet
@@ -970,10 +669,8 @@ impl<B: QwenOps> Model<B> {
         let runs = items.len() + usize::from(piece.is_some());
         ensure!(runs <= self.spec_seqs(), "verify at most {} sequences at once", self.spec_seqs());
         let vrows: usize = items.iter().map(|(_, ids)| ids.len()).sum();
-        self.ckpt_next = true;
-        let r = self.pass_with(items, piece, (0..vrows).collect(), true);
-        self.ckpt_next = false;
-        let (logits, h, out) = r?;
+        let opts = PassOpts { keep_h: true, ckpt: true, ..PassOpts::default() };
+        let (logits, h, out) = self.pass_with(items, piece, (0..vrows).collect(), opts)?;
         Ok((logits, h.expect("kept"), out))
     }
 
@@ -987,11 +684,11 @@ impl<B: QwenOps> Model<B> {
         items: &mut [(&mut State, &[u32])],
         piece: Option<Piece<'_>>,
         mut out: Vec<usize>,
-        keep_h: bool,
+        opts: PassOpts,
     ) -> Result<(Vec<f32>, Option<B::Tensor>, Option<PieceOut<B::Tensor>>)> {
         let base: usize = items.iter().map(|(_, ids)| ids.len()).sum();
         let Some(piece) = piece else {
-            let (logits, _, h) = self.pass(items, &out, false, keep_h)?;
+            let (logits, _, h) = self.pass(items, &out, opts)?;
             return Ok((logits, h, None));
         };
         let n = piece.ids.len();
@@ -1003,13 +700,13 @@ impl<B: QwenOps> Model<B> {
         let hidden = piece.hidden;
         let mut all: Vec<(&mut State, &[u32])> = items.iter_mut().map(|(s, ids)| (&mut **s, *ids)).collect();
         all.push((piece.st, piece.ids));
-        let (mut logits, _, h) = self.pass(&mut all, &out, false, keep_h || hidden)?;
+        let (mut logits, _, h) = self.pass(&mut all, &out, PassOpts { keep_h: opts.keep_h || hidden, ..opts })?;
         let pl = if piece.logits { logits.split_off(n_out * self.cfg.vocab_size) } else { Vec::new() };
         let ph = match (&h, hidden) {
             (Some(h), true) => Some(self.backend.select_rows(h, &(base..base + n).collect::<Vec<_>>())),
             _ => None,
         };
-        Ok((logits, if keep_h { h } else { None }, Some(PieceOut { logits: pl, h: ph })))
+        Ok((logits, if opts.keep_h { h } else { None }, Some(PieceOut { logits: pl, h: ph })))
     }
 
     /// Keeps the first `keep` of the `n` tokens of the last [`Model::verify`] of `st`: the
@@ -1026,7 +723,7 @@ impl<B: QwenOps> Model<B> {
         }
         self.backend.restore_checkpoint(&mut self.store, st.slot, run, keep - 1);
         st.pos -= n - keep;
-        self.kv.truncate(st.seq, st.pos);
+        self.pool.kv.truncate(st.seq, st.pos);
     }
 
     /// Feeds a prompt (in passes of `chunk`) with the MTP head over it, and returns the
@@ -1191,10 +888,8 @@ impl<B: QwenOps> Model<B> {
         let vocab = self.cfg.vocab_size;
         let ids: Vec<u32> = std::iter::once(last).chain(given.iter().copied()).collect();
         let n = ids.len();
-        self.ckpt_next = true;
-        let r = self.pass(&mut [(&mut *st, &ids[..])], &(0..n).collect::<Vec<_>>(), false, false);
-        self.ckpt_next = false;
-        let (logits, _, _) = r?;
+        let opts = PassOpts { ckpt: true, ..PassOpts::default() };
+        let (logits, _, _) = self.pass(&mut [(&mut *st, &ids[..])], &(0..n).collect::<Vec<_>>(), opts)?;
         let mut out = Vec::with_capacity(n);
         for j in 0..n {
             let d = given.get(j).map(|&t| Draft::one_hot(t));
@@ -1210,118 +905,29 @@ impl<B: QwenOps> Model<B> {
 
     /// A new, empty sequence.
     pub fn new_state(&mut self) -> Result<State> {
-        let slot = self.take_slot()?;
-        self.backend.clear_slot(&mut self.store, slot);
-        Ok(State { seq: self.kv.new_seq(), slot, pos: 0 })
-    }
-
-    /// A free state slot, evicting the least recently used snapshot if there is none.
-    fn take_slot(&mut self) -> Result<u32> {
-        if let Some(s) = self.free_slots.pop() {
-            return Ok(s);
-        }
-        ensure!(self.evict_snapshot(), "every state slot is in use");
-        Ok(self.free_slots.pop().expect("an evicted snapshot frees its slot"))
-    }
-
-    /// Drops the least recently used snapshot; `false` when there is none.
-    fn evict_snapshot(&mut self) -> bool {
-        let Some(i) = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].used) else { return false };
-        let s = self.snapshots.swap_remove(i);
-        self.kv.free_seq(s.seq);
-        self.free_slots.push(s.slot);
-        true
+        self.pool.new_state(&mut self.backend, &mut self.store)
     }
 
     /// Drops every snapshot.
     pub fn drop_snapshots(&mut self) {
-        while self.evict_snapshot() {}
+        self.pool.drop_snapshots();
     }
 
     /// Keeps the state of `st` (its tokens so far) for a later prompt that starts with
     /// them ([`Model::resume`]). Returns `false` when no room could be made for it.
     pub fn snapshot(&mut self, st: &State) -> Result<bool> {
-        if self.max_snapshots == 0 || st.pos == 0 {
-            return Ok(false);
-        }
-        self.clock += 1;
-        let tokens = self.kv.seq_tokens(st.seq);
-        if let Some(s) = self.snapshots.iter_mut().find(|s| self.kv.seq_tokens(s.seq) == tokens) {
-            s.used = self.clock;
-            return Ok(true);
-        }
-        if self.snapshots.len() >= self.max_snapshots {
-            self.evict_snapshot();
-        }
-        let Ok(slot) = self.take_slot() else { return Ok(false) };
-        let mut copies = Vec::new();
-        let seq = loop {
-            match self.kv.fork(st.seq, st.pos, &mut copies) {
-                Ok(seq) => break seq,
-                // (the KV arena is full: older snapshots go first)
-                Err(_) if self.evict_snapshot() => continue,
-                Err(_) => {
-                    self.free_slots.push(slot);
-                    return Ok(false);
-                }
-            }
-        };
-        for c in copies {
-            self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
-        self.backend.copy_slot(&mut self.store, st.slot, slot);
-        self.snapshots.push(Snapshot { seq, slot, used: self.clock });
-        Ok(true)
+        self.pool.snapshot(&mut self.backend, &mut self.store, st)
     }
 
     /// A sequence for `prompt` that starts from the longest snapshot whose tokens begin it
     /// (leaving at least one token to feed), or an empty one. Feed it `prompt[st.pos..]`.
     pub fn resume(&mut self, prompt: &[u32]) -> Result<State> {
-        let best = (0..self.snapshots.len())
-            .filter(|&i| {
-                let t = self.kv.seq_tokens(self.snapshots[i].seq);
-                t.len() < prompt.len() && prompt.starts_with(t)
-            })
-            .max_by_key(|&i| self.kv.seq_len(self.snapshots[i].seq));
-        let Some(i) = best else { return self.new_state() };
-        self.clock += 1;
-        self.snapshots[i].used = self.clock;
-        let (src_seq, src_slot) = (self.snapshots[i].seq, self.snapshots[i].slot);
-        let len = self.kv.seq_len(src_seq);
-        // (a slot for the new sequence: a free one, or one of another snapshot)
-        let slot = match self.free_slots.pop() {
-            Some(s) => s,
-            None => {
-                let other = (0..self.snapshots.len()).filter(|&j| j != i).min_by_key(|&j| self.snapshots[j].used);
-                let Some(j) = other else {
-                    // The only snapshot becomes the sequence itself.
-                    let s = self.snapshots.swap_remove(i);
-                    return Ok(State { seq: s.seq, slot: s.slot, pos: len });
-                };
-                let s = self.snapshots.swap_remove(j);
-                self.kv.free_seq(s.seq);
-                s.slot
-            }
-        };
-        let mut copies = Vec::new();
-        let seq = match self.kv.fork(src_seq, len, &mut copies) {
-            Ok(seq) => seq,
-            Err(e) => {
-                self.free_slots.push(slot);
-                return Err(e);
-            }
-        };
-        for c in copies {
-            self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
-        self.backend.copy_slot(&mut self.store, src_slot, slot);
-        Ok(State { seq, slot, pos: len })
+        self.pool.resume(&mut self.backend, &mut self.store, prompt)
     }
 
     /// Ends a sequence, freeing its KV pages and state slot.
     pub fn free_state(&mut self, st: State) {
-        self.kv.free_seq(st.seq);
-        self.free_slots.push(st.slot);
+        self.pool.free_state(st);
     }
 
     /// Feeds `ids` (at positions `st.pos..`) through the model.
@@ -1331,7 +937,8 @@ impl<B: QwenOps> Model<B> {
         let rows: Vec<usize> = if all_logits { (0..t).collect() } else { vec![t - 1] };
         if trace {
             // (the traced activations are of one pass)
-            let (logits, hidden, _) = self.pass(&mut [(st, ids)], &rows, true, false)?;
+            let (logits, hidden, _) =
+                self.pass(&mut [(st, ids)], &rows, PassOpts { trace: true, ..PassOpts::default() })?;
             return Ok(Forward { rows: rows.len(), logits, hidden });
         }
         let logits = self.forward_rows(st, ids, &rows)?;
@@ -1346,7 +953,7 @@ impl<B: QwenOps> Model<B> {
         for start in (0..ids.len()).step_by(self.chunk.max(1)) {
             let end = (start + self.chunk).min(ids.len());
             let out: Vec<usize> = rows.iter().filter(|&&r| (start..end).contains(&r)).map(|&r| r - start).collect();
-            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, false, false)?.0);
+            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, PassOpts::default())?.0);
         }
         Ok(logits)
     }
@@ -1371,7 +978,7 @@ impl<B: QwenOps> Model<B> {
             end += ids.len();
             last.push(end - 1);
         }
-        let (logits, _, out) = self.pass_with(items, piece, last, false)?;
+        let (logits, _, out) = self.pass_with(items, piece, last, PassOpts::default())?;
         Ok((logits.chunks(self.cfg.vocab_size).map(<[f32]>::to_vec).collect(), out))
     }
 
@@ -1381,27 +988,16 @@ impl<B: QwenOps> Model<B> {
         &mut self,
         items: &mut [(&mut State, &[u32])],
         out: &[usize],
-        trace: bool,
-        keep_h: bool,
+        opts: PassOpts,
     ) -> Result<PassOut<B::Tensor>> {
+        let PassOpts { trace, keep_h, ckpt } = opts;
         let eps = self.cfg.rms_norm_eps;
         let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
-        let mut copies = Vec::new();
-        let rows = loop {
-            match self.kv.append(&seqs, &mut copies) {
-                Ok(rows) => break rows,
-                // (the KV arena is full: snapshots go first)
-                Err(_) if self.evict_snapshot() => copies.clear(),
-                Err(e) => return Err(e),
-            }
-        };
+        let rows = self.pool.append(&mut self.backend, &mut self.store, &seqs)?;
         let slot = items.iter().flat_map(|(st, ids)| std::iter::repeat_n(st.slot, ids.len())).collect();
         let t = rows.meta.ids.len();
         let b = &mut self.backend;
-        for c in copies {
-            b.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
-        let pass = Pass { meta: rows.meta, slot, ckpt: self.ckpt_next };
+        let pass = Pass { meta: rows.meta, slot, ckpt };
         b.begin_pass(&pass);
 
         let mut x = b.embed(&self.embed);
@@ -1411,7 +1007,7 @@ impl<B: QwenOps> Model<B> {
         let mut hidden = Vec::new();
         // (`x` holds the rows `out` alone, in that order)
         let mut pruned = false;
-        if self.cfg.gemma.is_some() {
+        if self.cfg.gemma().is_some() {
             let per_layer = self.per_layer.as_ref().map(|p| {
                 let all = per_layer_inputs(b, p, &x, self.layers.len(), eps * self.cfg.hidden_size as f32);
                 (all, p.dim)
@@ -1420,7 +1016,7 @@ impl<B: QwenOps> Model<B> {
             // The layers without K and V of their own (E2B, E4B's last ones) write nothing a later
             // pass reads: only the rows whose logits are asked go through them, and a pass with
             // none skips them (as llama.cpp prunes the rows before its first KV-shared layer).
-            let own = self.cfg.gemma.as_ref().map_or(self.layers.len(), |g| g.kv_layers);
+            let own = self.cfg.gemma().map_or(self.layers.len(), |g| g.kv_layers);
             // The last layer with K and V of its own passes on only its K and V to them: it writes
             // all rows' and goes on with the rows asked alone (HISTORY 8.99).
             if trace || keep_h || own == self.layers.len() || out.len() == t {
@@ -1512,16 +1108,14 @@ impl<B: QwenOps> Model<B> {
             if trace {
                 hidden.push(b.to_host(&xn));
             }
-            let coarse = self.coarse_head.as_ref().filter(|_| self.two_stage);
-            let mut logits = match out {
+            let logits = match out {
                 [] => Vec::new(),
-                o if o == all => head_logits(b, &xn, &self.lm_head, coarse, &self.head_t),
+                o if o == all => self.head.logits(b, &xn),
                 o => {
                     let sel = b.select_rows(&xn, o);
-                    head_logits(b, &sel, &self.lm_head, coarse, &self.head_t)
+                    self.head.logits(b, &sel)
                 }
             };
-            softcap(&self.cfg, &mut logits);
             return Ok((logits, hidden, keep_h.then_some(xn)));
         }
         let xn = if out == all {
@@ -1530,10 +1124,7 @@ impl<B: QwenOps> Model<B> {
             let sel = b.select_rows(&x, out);
             b.rmsnorm(&sel, &self.final_norm, eps)
         };
-        let coarse = self.coarse_head.as_ref().filter(|_| self.two_stage);
-        let mut logits = head_logits(b, &xn, &self.lm_head, coarse, &self.head_t);
-        softcap(&self.cfg, &mut logits);
-        Ok((logits, hidden, None))
+        Ok((self.head.logits(b, &xn), hidden, None))
     }
 
     /// Greedy continuation of `ids` by `n` tokens (the prompt in one call, then one token at a
@@ -1562,99 +1153,6 @@ impl<B: QwenOps> Model<B> {
 /// What one more row of a verification pass costs, of a step (9B: about 3 ms of 66, HISTORY 8.26).
 pub const ROW_COST: f64 = 0.045;
 
-/// Candidates per row of the two-stage head. With the Q2_K copy, 128 let one of the top 20 slip
-/// in 2 of 40 rows of a prompt of random tokens on the 0.8B and the 4B, 256 in 0 and 1, 512 in
-/// none (HISTORY 8.24).
-pub const CANDIDATES: usize = 512;
-
-/// The logits of the rows `x` (final-normed): all of them with `w`, or with a coarse copy the
-/// exact logits of its top [`CANDIDATES`] per row, from the file's rows `t`, and `-inf` elsewhere.
-fn head_logits<B: QwenOps>(
-    b: &mut B,
-    x: &B::Tensor,
-    w: &B::Weight,
-    coarse: Option<&B::Weight>,
-    t: &TensorRef,
-) -> Vec<f32> {
-    let Some(c) = coarse else {
-        let l = b.matmul(x, w);
-        return b.to_host(&l);
-    };
-    let l = b.matmul(x, c);
-    let (mut logits, xh) = b.to_host2(&l, x);
-    let (vocab, k) = (t.shape[0], t.shape[1]);
-    let cands: Vec<Vec<u32>> = logits.chunks(vocab).map(|row| top_ids_fast(row, CANDIDATES)).collect();
-    // (the backend's, from the output matrix it holds, or the host's from the file's rows)
-    let flat: Vec<u32> = cands.iter().flatten().copied().collect();
-    let same = cands.iter().all(|c| c.len() == cands[0].len());
-    let on_backend = if same { b.candidate_logits(x, w, &flat) } else { None };
-    let mut at = 0;
-    for ((row, h), cand) in logits.chunks_mut(vocab).zip(xh.chunks(k)).zip(&cands) {
-        let exact: Vec<f32> = match &on_backend {
-            Some(v) => v[at..at + cand.len()].to_vec(),
-            None => cand.par_iter().map(|&i| crate::ops::dot(&t.row_f32(i as usize), h)).collect(),
-        };
-        at += cand.len();
-        row.fill(f32::NEG_INFINITY);
-        for (&i, v) in cand.iter().zip(exact) {
-            row[i as usize] = v;
-        }
-    }
-    logits
-}
-
-/// [`top_ids`] for long `v`: a threshold from every 32nd value (the `c / 16`-th largest of
-/// them: about `2 c` values above it), then the heap over the values above it only; with fewer
-/// than `c` above, over all of them (the same ids either way).
-fn top_ids_fast(v: &[f32], c: usize) -> Vec<u32> {
-    const STRIDE: usize = 32;
-    let r = c / 16;
-    if r == 0 || v.len() < STRIDE * 4 * c {
-        return top_ids(v, c);
-    }
-    let mut sample: Vec<f32> = v.iter().step_by(STRIDE).copied().collect();
-    let (_, &mut t, _) = sample.select_nth_unstable_by(r, |a, b| b.total_cmp(a));
-    let ids: Vec<u32> = (0..v.len() as u32).filter(|&i| v[i as usize] >= t).collect();
-    if ids.len() < c {
-        return top_ids(v, c);
-    }
-    let vals: Vec<f32> = ids.iter().map(|&i| v[i as usize]).collect();
-    top_ids(&vals, c).into_iter().map(|j| ids[j as usize]).collect()
-}
-
-/// The ids of the `c` largest values of `v` (in no order).
-fn top_ids(v: &[f32], c: usize) -> Vec<u32> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    struct F(f32);
-    impl PartialEq for F {
-        fn eq(&self, o: &Self) -> bool {
-            self.0.total_cmp(&o.0).is_eq()
-        }
-    }
-    impl Eq for F {}
-    impl PartialOrd for F {
-        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(o))
-        }
-    }
-    impl Ord for F {
-        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-            self.0.total_cmp(&o.0)
-        }
-    }
-    let mut heap: BinaryHeap<Reverse<(F, u32)>> = BinaryHeap::with_capacity(c + 1);
-    for (i, &x) in v.iter().enumerate() {
-        if heap.len() < c {
-            heap.push(Reverse((F(x), i as u32)));
-        } else if x > heap.peek().unwrap().0.0.0 {
-            heap.pop();
-            heap.push(Reverse((F(x), i as u32)));
-        }
-    }
-    heap.into_iter().map(|Reverse((_, i))| i).collect()
-}
-
 pub fn argmax(v: &[f32]) -> u32 {
     let mut best = 0;
     for (i, &x) in v.iter().enumerate() {
@@ -1665,17 +1163,10 @@ pub fn argmax(v: &[f32]) -> u32 {
     best as u32
 }
 
-/// Gemma 4's final logit soft-capping, `c * tanh(logits / c)` (none for other models).
-fn softcap(cfg: &Config, logits: &mut [f32]) {
-    if let Some(c) = cfg.gemma.as_ref().map(|g| g.logit_softcap).filter(|&c| c > 0.0) {
-        logits.iter_mut().filter(|v| v.is_finite()).for_each(|v| *v = c * (*v / c).tanh());
-    }
-}
-
 /// Gemma 4's per-layer inputs of the pass's rows (`PerLayerInputs`): `[rows, layers * dim]`,
 /// every layer's side by side. `x`: the scaled embeddings; `eps`: the model's times the hidden
 /// size (the projection is normed as it is, not divided by `sqrt(hidden)` first).
-fn per_layer_inputs<B: QwenOps>(
+fn per_layer_inputs<B: Backend>(
     b: &mut B,
     p: &PerLayerInputs<B::Weight>,
     x: &B::Tensor,
@@ -1695,9 +1186,9 @@ fn per_layer_inputs<B: QwenOps>(
 /// Gemma 4's layers `layers` (the model's from its layer `first` on) on `x` (the scaled
 /// embeddings, or the output of the layer before), which becomes the last one's output.
 /// `per_layer`: the rows' per-layer inputs and their width (E2B, E4B). `stored`: the first
-/// layer's K and V of these rows are in its arena already ([`QwenOps::store_kv`]).
+/// layer's K and V of these rows are in its arena already ([`GemmaOps::store_kv`](crate::GemmaOps::store_kv)).
 #[allow(clippy::too_many_arguments)]
-fn gemma_layers<B: QwenOps>(
+fn gemma_layers<B: Backend>(
     b: &mut B,
     store: &mut B::Store,
     layers: &[Layer<B::Weight>],
@@ -1761,29 +1252,5 @@ fn gemma_layers<B: QwenOps>(
             }
             _ => unreachable!("a Gemma 4 layer's MLP"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{top_ids, top_ids_fast};
-
-    #[test]
-    fn top_ids_are_the_largest() {
-        let v: Vec<f32> = (0..1000).map(|i| ((i * 7919) % 1000) as f32).collect();
-        let mut got = top_ids(&v, 10);
-        got.sort_by_key(|&i| std::cmp::Reverse(v[i as usize] as i32));
-        let vals: Vec<f32> = got.iter().map(|&i| v[i as usize]).collect();
-        assert_eq!(vals, (990..1000).rev().map(|x| x as f32).collect::<Vec<_>>());
-        assert_eq!(top_ids(&v[..5], 10).len(), 5);
-    }
-
-    #[test]
-    fn top_ids_fast_picks_the_same() {
-        let v: Vec<f32> = (0..300_000u64).map(|i| ((i * 2654435761) % 1_000_003) as f32).collect();
-        let (mut a, mut b) = (top_ids(&v, 512), top_ids_fast(&v, 512));
-        a.sort();
-        b.sort();
-        assert_eq!(a, b);
     }
 }

@@ -122,12 +122,6 @@ pub trait QwenOps {
     }
     /// The embedding table `[vocab, hidden]`, whose rows [`QwenOps::embed`] looks up.
     fn load_embedding(&mut self, t: &TensorRef) -> Result<Self::Weight>;
-    /// A table `[n, k]` whose rows [`QwenOps::lookup`] reads, kept as it is in the file (Gemma
-    /// 4's per-layer inputs: 4 times the embedding table, which a backend that expands its
-    /// embeddings could not hold).
-    fn load_lookup(&mut self, t: &TensorRef) -> Result<Self::Weight> {
-        self.load_embedding(t)
-    }
     /// Bytes a loaded weight takes on the backend (in the format it keeps it in).
     fn stored_bytes(&self, w: &Self::Weight) -> usize;
     /// A vector (norm weights and the like), already as the layers use it.
@@ -158,16 +152,9 @@ pub trait QwenOps {
     fn begin_pass(&mut self, pass: &Pass);
     /// The embedding rows of the pass's tokens.
     fn embed(&mut self, table: &Self::Weight) -> Self::Tensor;
-    /// The rows of a [`QwenOps::load_lookup`] table of the pass's tokens.
-    fn lookup(&mut self, table: &Self::Weight) -> Self::Tensor {
-        self.embed(table)
-    }
     /// `x` as rows of `cols` values, its values in the same order (`cols` divides their
     /// count).
     fn reshape(&mut self, x: Self::Tensor, cols: usize) -> Self::Tensor;
-    /// `a = gelu(a) * p[.., off..off + a.cols]` row by row (`p` has `a`'s rows: Gemma 4's
-    /// per-layer inputs, every layer's side by side).
-    fn gelu_mul_cols(&mut self, a: &mut Self::Tensor, p: &Self::Tensor, off: usize);
     /// `x / sqrt(mean(x²) + eps) * (1 + w)` per row.
     fn rmsnorm(&mut self, x: &Self::Tensor, w: &Self::Weight, eps: f32) -> Self::Tensor;
     /// `x += d`, then returns `rmsnorm(x, w)`.
@@ -183,69 +170,10 @@ pub trait QwenOps {
     ) -> (Self::Tensor, Self::Tensor) {
         (self.rmsnorm(x, w1, eps), self.rmsnorm(x, w2, eps))
     }
-    /// `x += rmsnorm(d, wd)`, then returns `rmsnorm(x, w)` (Gemma 4's post-attention norm).
-    fn add_normed_rmsnorm(
-        &mut self,
-        x: &mut Self::Tensor,
-        d: &Self::Tensor,
-        wd: &Self::Weight,
-        w: &Self::Weight,
-        eps: f32,
-    ) -> Self::Tensor {
-        let dn = self.rmsnorm(d, wd, eps);
-        self.add_rmsnorm(x, &dn, w, eps)
-    }
-    /// `x = (x + rmsnorm(d, wd)) * scale`, and with `next` returns `rmsnorm(x, next)` (the
-    /// ends of a Gemma 4 layer's MLP and per-layer input; a GPU takes it in one kernel).
-    fn add_normed_scaled(
-        &mut self,
-        x: &mut Self::Tensor,
-        d: &Self::Tensor,
-        wd: &Self::Weight,
-        scale: f32,
-        next: Option<&Self::Weight>,
-        eps: f32,
-    ) -> Option<Self::Tensor> {
-        let dn = self.rmsnorm(d, wd, eps);
-        self.add_assign(x, &dn);
-        if scale != 1.0 {
-            self.scale(x, scale);
-        }
-        next.map(|w| self.rmsnorm(x, w, eps))
-    }
-    /// The end of a Gemma 4 layer: `x = (x + rmsnorm(rmsnorm(m, wm) + rmsnorm(e, we), wp)) *
-    /// scale`, and with `next` returns `rmsnorm(x, next)` (the next layer's input).
-    #[allow(clippy::too_many_arguments)]
-    fn gemma_tail(
-        &mut self,
-        x: &mut Self::Tensor,
-        m: &Self::Tensor,
-        e: &Self::Tensor,
-        (wm, we, wp): (&Self::Weight, &Self::Weight, &Self::Weight),
-        scale: f32,
-        next: Option<&Self::Weight>,
-        eps: f32,
-    ) -> Option<Self::Tensor> {
-        let mut mn = self.rmsnorm(m, wm, eps);
-        let en = self.rmsnorm(e, we, eps);
-        self.add_assign(&mut mn, &en);
-        let f = self.rmsnorm(&mn, wp, eps);
-        self.add_assign(x, &f);
-        if scale != 1.0 {
-            self.scale(x, scale);
-        }
-        next.map(|w| self.rmsnorm(x, w, eps))
-    }
     /// `x · wᵀ`.
     fn matmul(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// `silu(g) * u` where `[g | u] = x · wᵀ` for a matrix stacked as `[gate; up]`.
     fn matmul_glu(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
-    /// `down · (gelu(g) * u)` where `[g | u] = x · gate_upᵀ`: a dense MLP. A backend may fuse the
-    /// GLU into the first product's end (the rounding for the second).
-    fn mlp_gelu_glu(&mut self, x: &Self::Tensor, gate_up: &Self::Weight, down: &Self::Weight) -> Self::Tensor {
-        let m = self.matmul_glu_act(x, gate_up, Act::Gelu);
-        self.matmul(&m, down)
-    }
     /// [`QwenOps::matmul_glu`] with the activation `act`.
     fn matmul_glu_act(&mut self, x: &Self::Tensor, w: &Self::Weight, act: Act) -> Self::Tensor;
     /// `x += b` on every row (`b`: a vector of `x`'s width).
@@ -305,6 +233,98 @@ pub trait QwenOps {
         k_norm: Option<&Self::Weight>,
     ) -> Self::Tensor;
 
+    /// Row `r` of `x` times the rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() / rows`),
+    /// read back: the exact logits of a two-stage head's candidates. `None` (the default) when
+    /// the backend leaves them to the host's dot products over the file's rows.
+    fn candidate_logits(&mut self, _x: &Self::Tensor, _w: &Self::Weight, _ids: &[u32]) -> Option<Vec<f32>> {
+        None
+    }
+
+    /// Runs what is recorded and reads `x` back.
+    fn to_host(&mut self, x: &Self::Tensor) -> Vec<f32>;
+    /// [`QwenOps::to_host`] of two tensors (a GPU reads both after one wait).
+    fn to_host2(&mut self, a: &Self::Tensor, b: &Self::Tensor) -> (Vec<f32>, Vec<f32>) {
+        (self.to_host(a), self.to_host(b))
+    }
+}
+
+/// The operations only Gemma 4 uses: its per-layer inputs, the norms around each part of a
+/// layer (defaults composed of [`QwenOps`]'s, which a GPU fuses), its dense GELU MLP, and its
+/// attention (q, k and v normalised, sliding-window and global layers, layers that read
+/// another's K and V).
+pub trait GemmaOps: QwenOps {
+    /// A table `[n, k]` whose rows [`GemmaOps::lookup`] reads, kept as it is in the file (Gemma
+    /// 4's per-layer inputs: 4 times the embedding table, which a backend that expands its
+    /// embeddings could not hold).
+    fn load_lookup(&mut self, t: &TensorRef) -> Result<Self::Weight> {
+        self.load_embedding(t)
+    }
+    /// The rows of a [`GemmaOps::load_lookup`] table of the pass's tokens.
+    fn lookup(&mut self, table: &Self::Weight) -> Self::Tensor {
+        self.embed(table)
+    }
+    /// `a = gelu(a) * p[.., off..off + a.cols]` row by row (`p` has `a`'s rows: Gemma 4's
+    /// per-layer inputs, every layer's side by side).
+    fn gelu_mul_cols(&mut self, a: &mut Self::Tensor, p: &Self::Tensor, off: usize);
+    /// `x += rmsnorm(d, wd)`, then returns `rmsnorm(x, w)` (Gemma 4's post-attention norm).
+    fn add_normed_rmsnorm(
+        &mut self,
+        x: &mut Self::Tensor,
+        d: &Self::Tensor,
+        wd: &Self::Weight,
+        w: &Self::Weight,
+        eps: f32,
+    ) -> Self::Tensor {
+        let dn = self.rmsnorm(d, wd, eps);
+        self.add_rmsnorm(x, &dn, w, eps)
+    }
+    /// `x = (x + rmsnorm(d, wd)) * scale`, and with `next` returns `rmsnorm(x, next)` (the
+    /// ends of a Gemma 4 layer's MLP and per-layer input; a GPU takes it in one kernel).
+    fn add_normed_scaled(
+        &mut self,
+        x: &mut Self::Tensor,
+        d: &Self::Tensor,
+        wd: &Self::Weight,
+        scale: f32,
+        next: Option<&Self::Weight>,
+        eps: f32,
+    ) -> Option<Self::Tensor> {
+        let dn = self.rmsnorm(d, wd, eps);
+        self.add_assign(x, &dn);
+        if scale != 1.0 {
+            self.scale(x, scale);
+        }
+        next.map(|w| self.rmsnorm(x, w, eps))
+    }
+    /// The end of a Gemma 4 layer: `x = (x + rmsnorm(rmsnorm(m, wm) + rmsnorm(e, we), wp)) *
+    /// scale`, and with `next` returns `rmsnorm(x, next)` (the next layer's input).
+    #[allow(clippy::too_many_arguments)]
+    fn gemma_tail(
+        &mut self,
+        x: &mut Self::Tensor,
+        m: &Self::Tensor,
+        e: &Self::Tensor,
+        (wm, we, wp): (&Self::Weight, &Self::Weight, &Self::Weight),
+        scale: f32,
+        next: Option<&Self::Weight>,
+        eps: f32,
+    ) -> Option<Self::Tensor> {
+        let mut mn = self.rmsnorm(m, wm, eps);
+        let en = self.rmsnorm(e, we, eps);
+        self.add_assign(&mut mn, &en);
+        let f = self.rmsnorm(&mn, wp, eps);
+        self.add_assign(x, &f);
+        if scale != 1.0 {
+            self.scale(x, scale);
+        }
+        next.map(|w| self.rmsnorm(x, w, eps))
+    }
+    /// `down · (gelu(g) * u)` where `[g | u] = x · gate_upᵀ`: a dense MLP. A backend may fuse the
+    /// GLU into the first product's end (the rounding for the second).
+    fn mlp_gelu_glu(&mut self, x: &Self::Tensor, gate_up: &Self::Weight, down: &Self::Weight) -> Self::Tensor {
+        let m = self.matmul_glu_act(x, gate_up, Act::Gelu);
+        self.matmul(&m, down)
+    }
     /// Attention layer `layer` (counting attention layers) of `spec` from its projections: `q`
     /// `[rows, heads * head_dim]`, `k` `[rows, kv_heads * head_dim]` and `v` likewise (`None`:
     /// the keys' projection, before their norm and RoPE). Normalises q and k (with their
@@ -323,11 +343,10 @@ pub trait QwenOps {
         q_norm: &Self::Weight,
         k_norm: &Self::Weight,
     ) -> Self::Tensor;
-
-    /// The K and V writes of [`QwenOps::attention`] alone: the rows' K and V of layer `layer`
+    /// The K and V writes of [`GemmaOps::attention`] alone: the rows' K and V of layer `layer`
     /// go to the arena (as `attention` writes them, to the bit) and nothing attends. A Gemma 4
     /// layer whose outputs only some rows need (the last with K and V of its own, HISTORY 8.99)
-    /// writes all rows' with this and attends on those rows with [`QwenOps::attention_shared`].
+    /// writes all rows' with this and attends on those rows with [`GemmaOps::attention_shared`].
     fn store_kv(
         &mut self,
         store: &mut Self::Store,
@@ -337,8 +356,7 @@ pub trait QwenOps {
         v: Option<&Self::Tensor>,
         k_norm: &Self::Weight,
     );
-
-    /// [`QwenOps::attention`] for a layer without K and V of its own (Gemma 4 E2B, E4B): `q`
+    /// [`GemmaOps::attention`] for a layer without K and V of its own (Gemma 4 E2B, E4B): `q`
     /// attends to the K and V that `layer` wrote in this pass and before, and nothing is
     /// written.
     fn attention_shared(
@@ -349,18 +367,9 @@ pub trait QwenOps {
         q: &Self::Tensor,
         q_norm: &Self::Weight,
     ) -> Self::Tensor;
-
-    /// Row `r` of `x` times the rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() / rows`),
-    /// read back: the exact logits of a two-stage head's candidates. `None` (the default) when
-    /// the backend leaves them to the host's dot products over the file's rows.
-    fn candidate_logits(&mut self, _x: &Self::Tensor, _w: &Self::Weight, _ids: &[u32]) -> Option<Vec<f32>> {
-        None
-    }
-
-    /// Runs what is recorded and reads `x` back.
-    fn to_host(&mut self, x: &Self::Tensor) -> Vec<f32>;
-    /// [`QwenOps::to_host`] of two tensors (a GPU reads both after one wait).
-    fn to_host2(&mut self, a: &Self::Tensor, b: &Self::Tensor) -> (Vec<f32>, Vec<f32>) {
-        (self.to_host(a), self.to_host(b))
-    }
 }
+
+/// What [`crate::Model`] runs on: [`QwenOps`] and [`GemmaOps`] (every backend implements both).
+pub trait Backend: GemmaOps {}
+
+impl<T: GemmaOps> Backend for T {}

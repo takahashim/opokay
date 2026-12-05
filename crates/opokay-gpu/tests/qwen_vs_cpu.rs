@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use opokay_core::Quant;
 use opokay_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
-use opokay_model::{Cpu, Model, Options, QwenOps, argmax};
+use opokay_model::{Backend, Cpu, EmbeddingRows, Model, Options, QwenOps, argmax};
 
 fn model_path() -> Option<PathBuf> {
     match std::env::var("OPOKAY_QWEN35") {
@@ -61,9 +61,7 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
     backend.kv_f16 = kv_f16();
     let g = Model::load(&path, backend, opts).unwrap();
     // (the GPU keeps an embedding table that is not Q4_K as bf16: the CPU rounds its rows the same)
-    let mut cpu = Cpu::new();
-    cpu.gpu_embedding = true;
-    let c = Model::load(&path, cpu, opts).unwrap();
+    let c = Model::load(&path, Cpu::with_embedding(EmbeddingRows::LikeGpu), opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
     Some((g, c, gguf || tuned() || kv_f16()))
 }
@@ -218,7 +216,7 @@ fn pruned_pass_matches_all_rows() {
         eprintln!("no model; skipping");
         return;
     };
-    fn run<B: QwenOps>(m: &mut Model<B>, ids: &[u32], all: bool) -> Vec<Vec<f32>> {
+    fn run<B: Backend>(m: &mut Model<B>, ids: &[u32], all: bool) -> Vec<Vec<f32>> {
         let mut st = m.new_state().unwrap();
         let f = m.forward(&mut st, ids, all, false).unwrap();
         let mut out = vec![f.logits[f.logits.len() - f.logits.len() / f.rows..].to_vec()];
@@ -314,7 +312,7 @@ fn resumed_from_a_snapshot_matches_fresh() {
     // (130 tokens: the snapshot's last KV page is partly used, and copied)
     let (a, b) = (prompt(130), prompt(200));
     let ab: Vec<u32> = a.iter().chain(&b[130..]).copied().collect();
-    fn run<B: QwenOps>(m: &mut Model<B>, a: &[u32], ab: &[u32]) -> (Vec<f32>, Vec<f32>, usize) {
+    fn run<B: Backend>(m: &mut Model<B>, a: &[u32], ab: &[u32]) -> (Vec<f32>, Vec<f32>, usize) {
         let mut st = m.new_state().unwrap();
         m.forward(&mut st, a, false, false).unwrap();
         assert!(m.snapshot(&st).unwrap());
@@ -349,7 +347,7 @@ fn rollback_matches_feeding_the_kept_tokens() {
     let tol = if lossy { 5e-2 } else { 1e-4 };
     let ids = prompt(60);
     let (drafts, next) = ([11u32, 22, 33, 44], [55u32]);
-    fn run<B: QwenOps>(m: &mut Model<B>, ids: &[u32], drafts: &[u32], next: &[u32]) -> (Vec<f32>, Vec<f32>) {
+    fn run<B: Backend>(m: &mut Model<B>, ids: &[u32], drafts: &[u32], next: &[u32]) -> (Vec<f32>, Vec<f32>) {
         let mut st = m.new_state().unwrap();
         m.forward(&mut st, ids, false, false).unwrap();
         m.verify(&mut st, drafts).unwrap();
@@ -392,7 +390,7 @@ fn mtp_drafts_and_speculation_match() {
     c.load_mtp(&path).unwrap();
     let tol = if lossy { 5e-2 } else { 1e-4 };
     let ids = prompt(40);
-    fn draft<B: QwenOps>(m: &mut Model<B>, ids: &[u32]) -> Vec<f32> {
+    fn draft<B: Backend>(m: &mut Model<B>, ids: &[u32]) -> Vec<f32> {
         let mut st = m.new_state().unwrap();
         let (logits, pend) = m.prefill_mtp(&mut st, ids).unwrap();
         let pend = pend.then(argmax(&logits));
@@ -404,9 +402,9 @@ fn mtp_drafts_and_speculation_match() {
     eprintln!("MTP draft logits, GPU vs CPU: {e:.2e}");
     assert!(e < tol, "{e:.2e}");
 
-    fn speculative<B: QwenOps>(m: Model<B>, ids: &[u32], n: usize) -> (Vec<u32>, Model<B>) {
+    fn speculative<B: Backend>(m: Model<B>, ids: &[u32], n: usize) -> (Vec<u32>, Model<B>) {
         let mut e = Engine::new(m, 1);
-        e.drafts = 2;
+        e.policy.drafts = 2;
         let (tx, rx) = std::sync::mpsc::channel();
         let req =
             Request { prompt: ids.to_vec(), sampler: SamplerConfig::greedy(), max_new: n, stop: vec![], keep: None };
@@ -417,7 +415,7 @@ fn mtp_drafts_and_speculation_match() {
         let toks = rx.try_iter().filter_map(|ev| if let Event::Token(t) = ev { Some(t) } else { None }).collect();
         (toks, e.model)
     }
-    fn check<B: QwenOps>(name: &str, m: Model<B>, ids: &[u32]) {
+    fn check<B: Backend>(name: &str, m: Model<B>, ids: &[u32]) {
         let (spec, mut m) = speculative(m, ids, 24);
         let plain = m.generate(ids, 24).unwrap();
         eprintln!("{name}: speculative greedy {} tokens, same as plain: {}", spec.len(), spec == plain);
@@ -448,12 +446,12 @@ fn speculation_of_many_sequences_matches() {
     let prompts: Vec<Vec<u32>> = [30, 45, 38].iter().map(|&n| prompt(n)).collect();
     // (`chunk`: the third prompt is fed in pieces while the others generate, each piece in
     // their verification's pass)
-    fn check<B: QwenOps>(name: &str, mut m: Model<B>, prompts: &[Vec<u32>], chunk: usize) -> Model<B> {
+    fn check<B: Backend>(name: &str, mut m: Model<B>, prompts: &[Vec<u32>], chunk: usize) -> Model<B> {
         assert!(m.spec_seqs() >= 2, "two sequences per round");
         let chunk0 = m.chunk;
         m.chunk = chunk;
         let mut e = Engine::new(m, 2);
-        e.drafts = 3;
+        e.policy.drafts = 3;
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, p) in prompts.iter().enumerate() {
             let req =
@@ -466,10 +464,10 @@ fn speculation_of_many_sequences_matches() {
         }
         eprintln!(
             "{name}, chunk {chunk}: speculative rounds by sequences {:?}, passes with a prompt's piece {}",
-            e.rounds_of, e.mixed_passes
+            e.stats.rounds_of, e.stats.mixed_passes
         );
-        assert!(e.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
-        assert!(e.mixed_passes > 0, "a prompt's piece in a round's pass");
+        assert!(e.stats.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
+        assert!(e.stats.mixed_passes > 0, "a prompt's piece in a round's pass");
         let mut m = e.model;
         m.chunk = chunk0;
         let mut toks = vec![Vec::new(); prompts.len()];
@@ -496,7 +494,7 @@ fn speculation_of_many_sequences_matches() {
 /// prompts. The conventions of reading the head (the halves of `fc`, the norms' `1 + w`, the
 /// positions of its rows) leave the output right when they are wrong, through verification,
 /// and only lower this: so a floor on it pins them down.
-fn draft_accuracy<B: QwenOps>(m: &mut Model<B>, tok: &opokay_model::Tokenizer, n: usize) -> (usize, usize) {
+fn draft_accuracy<B: Backend>(m: &mut Model<B>, tok: &opokay_model::Tokenizer, n: usize) -> (usize, usize) {
     use opokay_model::chat::{ChatOptions, Message, render};
     let prompts = [
         "東京の特徴を三つ、簡潔に挙げてください。",

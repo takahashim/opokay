@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use opokay_model::chat::{ChatOptions, Effort, Format, Message, render};
 use opokay_model::engine::{Engine, Event, Finish, Request};
-use opokay_model::{QwenOps, SamplerConfig, StreamDecoder, Tokenizer, repl};
+use opokay_model::{Backend, SamplerConfig, StreamDecoder, Tokenizer, repl};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -58,7 +58,7 @@ struct EngineLoop {
 
 impl OnModel for EngineLoop {
     type Out = ();
-    fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<()> {
+    fn run<B: Backend>(self, mut engine: Engine<B>) -> Result<()> {
         let _ = self.ready.send(Ok((engine.model.context(), Format::of(&engine.model.cfg))));
         let submit = |engine: &mut Engine<B>, (req, tx): Job| {
             engine.submit(req, Box::new(move |ev| tx.send(ev).is_ok()));

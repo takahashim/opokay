@@ -6,9 +6,9 @@
 
 use opokay_core::Quant;
 use opokay_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
-use opokay_model::{Cpu, Model, Options, QwenOps};
+use opokay_model::{Backend, Cpu, Model, Options};
 
-fn top<B: QwenOps>(mut m: Model<B>, ids: &[u32]) -> Vec<(u32, f32)> {
+fn top<B: Backend>(mut m: Model<B>, ids: &[u32]) -> Vec<(u32, f32)> {
     let mut st = m.new_state().unwrap();
     let l = m.forward(&mut st, ids, false, false).unwrap().logits;
     let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);

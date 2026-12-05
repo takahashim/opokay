@@ -12,7 +12,7 @@ use anyhow::{Result, ensure};
 use clap::Args;
 use opokay_model::chat::{ChatOptions, Message, render};
 use opokay_model::engine::{Engine, Request};
-use opokay_model::{QwenOps, SamplerConfig, Tokenizer};
+use opokay_model::{Backend, SamplerConfig, Tokenizer};
 
 use crate::LoadArgs;
 use crate::batch::EngineClient;
@@ -142,7 +142,7 @@ pub fn run(load: &LoadArgs, args: &SummarizeArgs) -> Result<()> {
     struct Job<'a>(&'a SummarizeArgs, &'a LoadArgs, Tokenizer, Vec<Doc>, bool);
     impl OnModel for Job<'_> {
         type Out = Vec<Result<()>>;
-        fn run<B: QwenOps>(self, mut engine: Engine<B>) -> Result<Vec<Result<()>>> {
+        fn run<B: Backend>(self, mut engine: Engine<B>) -> Result<Vec<Result<()>>> {
             let Job(args, load, tok, docs, many) = self;
             let parallel = engine.max_active;
             let workers = if many { parallel } else { 1 };

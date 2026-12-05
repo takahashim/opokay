@@ -284,23 +284,8 @@ impl Tokenizer {
             "" if arch == Some("qwen2") => QWEN2_PATTERN,
             _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35 or qwen2)"),
         };
-        let arr = |k: &str| match g.meta.get(k) {
-            Some(Meta::Array(v)) => Ok(v),
-            _ => bail!("GGUF metadata {k} missing"),
-        };
-        let (tokens, types) = (arr("tokenizer.ggml.tokens")?, arr("tokenizer.ggml.token_type")?);
-        ensure!(tokens.len() == types.len(), "GGUF token and type arrays differ in length");
-        let (mut vocab, mut added) = (Vec::new(), Vec::new());
-        for (id, (t, ty)) in tokens.iter().zip(types).enumerate() {
-            let s = t.as_str().unwrap_or_default().to_string();
-            match ty.as_f64().unwrap_or(1.0) as i32 {
-                1 => vocab.push((s, id as u32)),
-                3 => added.push(AddedToken { content: s, id: id as u32, special: true }),
-                4 => added.push(AddedToken { content: s, id: id as u32, special: false }),
-                _ => {}
-            }
-        }
-        let merges = arr("tokenizer.ggml.merges")?
+        let GgufVocab { vocab, added, .. } = GgufVocab::read(g)?;
+        let merges = gguf_array(g, "tokenizer.ggml.merges")?
             .iter()
             .map(|m| {
                 m.as_str()
@@ -316,24 +301,8 @@ impl Tokenizer {
     /// user-defined (added tokens), 6 bytes; a merge is `left right`, cut at the first space
     /// after its first character (as llama.cpp does).
     fn from_gguf_gemma4(g: &Gguf) -> Result<Self> {
-        let arr = |k: &str| match g.meta.get(k) {
-            Some(Meta::Array(v)) => Ok(v),
-            _ => bail!("GGUF metadata {k} missing"),
-        };
-        let (tokens, types) = (arr("tokenizer.ggml.tokens")?, arr("tokenizer.ggml.token_type")?);
-        ensure!(tokens.len() == types.len(), "GGUF token and type arrays differ in length");
-        let (mut vocab, mut byte_tokens, mut added) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, (t, ty)) in tokens.iter().zip(types).enumerate() {
-            let s = t.as_str().unwrap_or_default().to_string();
-            match ty.as_f64().unwrap_or(1.0) as i32 {
-                1 => vocab.push((s, id as u32)),
-                3 => added.push(AddedToken { content: s, id: id as u32, special: true }),
-                4 => added.push(AddedToken { content: s, id: id as u32, special: false }),
-                6 => byte_tokens.push((s, id as u32)),
-                _ => {}
-            }
-        }
-        let merges = arr("tokenizer.ggml.merges")?
+        let GgufVocab { vocab, added, bytes: byte_tokens } = GgufVocab::read(g)?;
+        let merges = gguf_array(g, "tokenizer.ggml.merges")?
             .iter()
             .map(|m| {
                 let s = m.as_str().context("GGUF merge entry")?;
@@ -581,6 +550,42 @@ fn split_pattern(pre: &Value) -> Result<Option<&str>> {
             Ok(None)
         }
         _ => Ok(None),
+    }
+}
+
+/// An array of a GGUF file's metadata.
+fn gguf_array<'a>(g: &'a Gguf, k: &str) -> Result<&'a [Meta]> {
+    match g.meta.get(k) {
+        Some(Meta::Array(v)) => Ok(v),
+        _ => bail!("GGUF metadata {k} missing"),
+    }
+}
+
+/// A GGUF file's tokens by type (`tokenizer.ggml.token_type`): 1 normal, 3 control and 4
+/// user-defined (added tokens, special or not), 6 bytes; the others (2 unknown, 5 unused) are
+/// left out.
+struct GgufVocab {
+    vocab: Vec<(String, u32)>,
+    added: Vec<AddedToken>,
+    bytes: Vec<(String, u32)>,
+}
+
+impl GgufVocab {
+    fn read(g: &Gguf) -> Result<Self> {
+        let (tokens, types) = (gguf_array(g, "tokenizer.ggml.tokens")?, gguf_array(g, "tokenizer.ggml.token_type")?);
+        ensure!(tokens.len() == types.len(), "GGUF token and type arrays differ in length");
+        let mut v = GgufVocab { vocab: Vec::new(), added: Vec::new(), bytes: Vec::new() };
+        for (id, (t, ty)) in tokens.iter().zip(types).enumerate() {
+            let (s, id) = (t.as_str().unwrap_or_default().to_string(), id as u32);
+            match ty.as_f64().unwrap_or(1.0) as i32 {
+                1 => v.vocab.push((s, id)),
+                3 => v.added.push(AddedToken { content: s, id, special: true }),
+                4 => v.added.push(AddedToken { content: s, id, special: false }),
+                6 => v.bytes.push((s, id)),
+                _ => {}
+            }
+        }
+        Ok(v)
     }
 }
 

@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
     let mut first: Option<Vec<u32>> = None;
     for r in 0..2 * rounds {
         e.mix = r % 2 == 0;
-        e.mixed_passes = 0;
+        e.stats.mixed_passes = 0;
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (txa, sa) = (tx.clone(), stop.clone());
@@ -106,7 +106,7 @@ fn main() -> anyhow::Result<()> {
              piece; then A alone {alone:.2} tok/s; A's first {same} tokens as in the first run",
             e.mix,
             b.len() as f64 / secs,
-            e.mixed_passes,
+            e.stats.mixed_passes,
         );
     }
     Ok(())
