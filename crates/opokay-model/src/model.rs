@@ -335,7 +335,7 @@ impl<B: QwenOps> Model<B> {
                 w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
             if let Some(dir) = lora {
                 ensure!(
-                    cfg.qwen2,
+                    cfg.is_qwen2(),
                     "an adapter is applied to Qwen2 and Qwen2.5 models: the weights' names are the ones PEFT writes for them"
                 );
                 let applied = opokay_core::lora::apply(&mut map, dir)?;
@@ -351,7 +351,7 @@ impl<B: QwenOps> Model<B> {
                     }
                 );
             }
-            let plain_norm = cfg.qwen2;
+            let plain_norm = cfg.is_qwen2();
             Self::build(cfg, Source { map, gguf: false, plain_norm }, backend, opts)
         } else {
             let g = Gguf::open(path)?;
@@ -375,7 +375,10 @@ impl<B: QwenOps> Model<B> {
     /// checks the order a file has). Every sequence is dropped.
     #[doc(hidden)]
     pub fn set_v_order(&mut self, order: crate::VOrder) -> Result<()> {
-        self.cfg.v_order = order;
+        match &mut self.cfg.family {
+            crate::Family::Qwen35(d) => d.v_order = order,
+            _ => anyhow::bail!("no DeltaNet layers"),
+        }
         self.drop_snapshots();
         ensure!(self.pool.idle(), "free every state first");
         self.rebuild_store()
@@ -1004,7 +1007,7 @@ impl<B: QwenOps> Model<B> {
         let mut hidden = Vec::new();
         // (`x` holds the rows `out` alone, in that order)
         let mut pruned = false;
-        if self.cfg.gemma.is_some() {
+        if self.cfg.gemma().is_some() {
             let per_layer = self.per_layer.as_ref().map(|p| {
                 let all = per_layer_inputs(b, p, &x, self.layers.len(), eps * self.cfg.hidden_size as f32);
                 (all, p.dim)
@@ -1013,7 +1016,7 @@ impl<B: QwenOps> Model<B> {
             // The layers without K and V of their own (E2B, E4B's last ones) write nothing a later
             // pass reads: only the rows whose logits are asked go through them, and a pass with
             // none skips them (as llama.cpp prunes the rows before its first KV-shared layer).
-            let own = self.cfg.gemma.as_ref().map_or(self.layers.len(), |g| g.kv_layers);
+            let own = self.cfg.gemma().map_or(self.layers.len(), |g| g.kv_layers);
             // The last layer with K and V of its own passes on only its K and V to them: it writes
             // all rows' and goes on with the rows asked alone (HISTORY 8.99).
             if trace || keep_h || own == self.layers.len() || out.len() == t {

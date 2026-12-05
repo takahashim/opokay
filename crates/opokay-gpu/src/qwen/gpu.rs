@@ -145,10 +145,10 @@ impl QwenGpu {
                 ids.push(id);
             }
         };
-        if cfg.gemma.is_some() {
+        if cfg.gemma().is_some() {
             add(KernelId::Scale);
             add(KernelId::GeluGlu);
-            if cfg.gemma.as_ref().is_some_and(|g| g.per_layer_dim > 0) {
+            if cfg.gemma().is_some_and(|g| g.per_layer_dim > 0) {
                 add(KernelId::GeluMulCols);
             }
             for i in 0..cfg.num_layers() {
@@ -231,7 +231,7 @@ impl QwenGpu {
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
         let (t, kvd) = (q.rows, c.kv_dim());
         let (rope, half) = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma.as_ref().map_or(0, |g| g.global_head_dim / 2)),
+            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
             _ => (&store.rope, c.rotary_dim / 2),
         };
         let mut g = self.gpu.g();
@@ -451,17 +451,19 @@ impl QwenOps for QwenGpu {
             "head_dim {} (at most 256, a multiple of 32: the f16 subgroup kernel reads 32 dimensions a step)",
             cfg.head_dim
         );
-        ensure!(cfg.lin_k_dim == 128 && cfg.lin_v_dim == 128, "the recurrence is written for 128x128 states");
+        if let Some(d) = cfg.deltanet() {
+            ensure!(d.k_dim == 128 && d.v_dim == 128, "the recurrence is written for 128x128 states");
+        }
         let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
         let ids = self.layer_kernels(cfg);
         self.gpu.compile_ahead(&ids, "attention and DeltaNet kernels");
         let kv = self.gpu.new_kv(cfg.kv_arenas(), cfg.kv_dim(), kv_pages, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
-        let conv_bytes = (slots * cfg.conv_dim() * (cfg.conv_kernel - 1) * 4) as u64;
-        let rec_bytes = (slots * cfg.lin_v_heads * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
+        let (conv, rec) = cfg.state_sizes();
+        let (conv_bytes, rec_bytes) = ((slots * conv * 4) as u64, (slots * rec * 4) as u64);
         let tab = rope_table(cfg, max_pos);
-        let tab_global = cfg.gemma.as_ref().map(|gm| {
+        let tab_global = cfg.gemma().map(|gm| {
             let d = gm.global_head_dim as f32;
             let inv: Vec<f32> = (0..gm.global_head_dim / 2)
                 .map(|i| 1.0 / ((gm.global_rope_theta as f32).powf(2.0 * i as f32 / d) * gm.rope_factors[i]))
@@ -473,7 +475,8 @@ impl QwenOps for QwenGpu {
             let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
             let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
             let rope_global = tab_global.as_ref().map(|t| g.rec.dev.upload("rope-global", bytemuck::cast_slice(t)));
-            let scratch = g.rec.dev.storage("slot-scratch", rec_bytes / slots as u64);
+            // (a buffer of a few bytes without DeltaNet layers)
+            let scratch = g.rec.dev.storage("slot-scratch", (rec_bytes / slots as u64).max(16));
             let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
             let ck_conv =
                 (0..lin).map(|_| g.rec.dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
@@ -497,9 +500,8 @@ impl QwenOps for QwenGpu {
     }
 
     fn clear_slot(&mut self, store: &mut QwenStore, slot: u32) {
-        let c = &store.cfg;
-        let conv = c.conv_dim() * (c.conv_kernel - 1) * 4;
-        let rec = c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4;
+        let (conv, rec) = store.cfg.state_sizes();
+        let (conv, rec) = (conv * 4, rec * 4);
         let mut g = self.gpu.g();
         for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
             let zeros = vec![0u8; n];
@@ -510,9 +512,8 @@ impl QwenOps for QwenGpu {
     }
 
     fn copy_slot(&mut self, store: &mut QwenStore, src: u32, dst: u32) {
-        let c = &store.cfg;
-        let conv = (c.conv_dim() * (c.conv_kernel - 1) * 4) as u64;
-        let rec = (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4) as u64;
+        let (conv, rec) = store.cfg.state_sizes();
+        let (conv, rec) = ((conv * 4) as u64, (rec * 4) as u64);
         let mut g = self.gpu.g();
         for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
             for b in bufs {
@@ -525,9 +526,8 @@ impl QwenOps for QwenGpu {
     fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, run: usize, row: usize) {
         assert!(run < store.ck_runs && row < MAX_CHECKPOINTS, "a checkpoint the store keeps");
         let row = run * MAX_CHECKPOINTS + row;
-        let c = &store.cfg;
-        let conv = (c.conv_dim() * (c.conv_kernel - 1) * 4) as u64;
-        let rec = (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim * 4) as u64;
+        let (conv, rec) = store.cfg.state_sizes();
+        let (conv, rec) = ((conv * 4) as u64, (rec * 4) as u64);
         let mut g = self.gpu.g();
         for (cks, bufs, n) in [(&store.ck_conv, &store.conv, conv), (&store.ck_rec, &store.rec, rec)] {
             for (ck, b) in cks.iter().zip(bufs) {
@@ -703,7 +703,7 @@ impl QwenOps for QwenGpu {
         let c = &store.cfg;
         let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
         let rope = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma.as_ref().map_or(0, |g| g.global_head_dim / 2)),
+            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
             _ => (&store.rope, c.rotary_dim / 2),
         };
         let mut g = self.gpu.g();
@@ -759,9 +759,9 @@ impl QwenOps for QwenGpu {
         ba: &Tensor,
         w: &DeltaNetWeights<Weight>,
     ) -> Tensor {
-        let c = &store.cfg;
+        let c = store.cfg.deltanet().expect("a model with DeltaNet layers");
         let (t, cd, kern) = (qkv.rows, c.conv_dim(), c.conv_kernel);
-        let (nk, nv, dk, dv) = (c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim);
+        let (nk, nv, dk, dv) = (c.k_heads, c.v_heads, c.k_dim, c.v_dim);
         let runs = self.runs as u32;
         assert!(self.ckrows == 0 || self.runs <= store.ck_runs, "more runs than the store keeps checkpoints of");
         let mut g = self.gpu.g();
@@ -810,7 +810,7 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             KernelId::QwGatedNorm,
             &[core.buf(), o.buf(), z.buf(), vector(&w.norm)],
-            &[nv as u32, dv as u32, c.rms_norm_eps.to_bits()],
+            &[nv as u32, dv as u32, store.cfg.rms_norm_eps.to_bits()],
             (nv as u32, t as u32),
         );
         core

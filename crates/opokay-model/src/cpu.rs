@@ -6,7 +6,7 @@ use opokay_core::{PAGE, TensorRef, kv};
 use rayon::prelude::*;
 
 use crate::backend::{Act, AttnSpec, DeltaNetWeights, MoeWeights, Pass, QwenOps};
-use crate::config::Config;
+use crate::config::{Config, DeltaNet};
 use crate::ops::{Mat, dot, gelu, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
 
 /// A `[rows, cols]` activation.
@@ -150,18 +150,12 @@ impl QwenOps for Cpu {
         let full = cfg.layers.iter().filter(|k| **k == crate::LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
         let full = cfg.kv_arenas();
-        let slot = || {
-            (0..lin)
-                .map(|_| LinState {
-                    conv: vec![0.0; cfg.conv_dim() * (cfg.conv_kernel - 1)],
-                    rec: vec![0.0; cfg.lin_v_heads * cfg.lin_k_dim * cfg.lin_v_dim],
-                })
-                .collect()
-        };
+        let (conv, rec) = cfg.state_sizes();
+        let slot = || (0..lin).map(|_| LinState { conv: vec![0.0; conv], rec: vec![0.0; rec] }).collect();
         Ok(Store {
             cfg: cfg.clone(),
             inv_freq,
-            inv_freq_global: cfg.gemma.as_ref().map_or(Vec::new(), |g| {
+            inv_freq_global: cfg.gemma().map_or(Vec::new(), |g| {
                 let d = g.global_head_dim as f32;
                 (0..g.global_head_dim / 2)
                     .map(|i| 1.0 / ((g.global_rope_theta as f32).powf(2.0 * i as f32 / d) * g.rope_factors[i]))
@@ -338,8 +332,8 @@ impl QwenOps for Cpu {
         ba: &Tensor,
         w: &DeltaNetWeights<Weight>,
     ) -> Tensor {
-        let c = &store.cfg;
-        let (nv, dv) = (c.lin_v_heads, c.lin_v_dim);
+        let (c, eps) = (store.cfg.deltanet().expect("a model with DeltaNet layers"), store.cfg.rms_norm_eps);
+        let (nv, dv) = (c.v_heads, c.v_dim);
         let mut core = vec![0f32; qkv.rows * nv * dv];
         let runs = self.pass.runs();
         assert!(
@@ -353,7 +347,7 @@ impl QwenOps for Cpu {
             }
             let out = &mut core[r0 * nv * dv..(r0 + n) * nv * dv];
             let keep = if self.pass.ckpt { n.min(crate::backend::MAX_CHECKPOINTS) } else { 0 };
-            let saved = linear_run(c, st, rows(qkv, r0, n), rows(z, r0, n), rows(ba, r0, n), n, w, out, keep);
+            let saved = linear_run(c, eps, st, rows(qkv, r0, n), rows(z, r0, n), rows(ba, r0, n), n, w, out, keep);
             for (row, s) in saved.into_iter().enumerate() {
                 store.ckpt[ri * crate::backend::MAX_CHECKPOINTS + row][lin] = s;
             }
@@ -633,7 +627,8 @@ fn ensure_len(buf: &mut Vec<f32>, need: usize, cap: usize) {
 /// `keep` rows.
 #[allow(clippy::too_many_arguments)]
 fn linear_run(
-    c: &Config,
+    c: &DeltaNet,
+    eps: f32,
     st: &mut LinState,
     qkv: &[f32],
     z: &[f32],
@@ -643,8 +638,8 @@ fn linear_run(
     core: &mut [f32],
     keep: usize,
 ) -> Vec<LinState> {
-    let (nv, dk, dv, kern, cd) = (c.lin_v_heads, c.lin_k_dim, c.lin_v_dim, c.conv_kernel, c.conv_dim());
-    let key_dim = c.lin_k_heads * dk;
+    let (nv, dk, dv, kern, cd) = (c.v_heads, c.k_dim, c.v_dim, c.conv_kernel, c.conv_dim());
+    let key_dim = c.k_heads * dk;
     let (conv_w, a_neg, dt_bias, norm) = (w.conv.vec(), w.a_neg.vec(), w.dt_bias.vec(), w.norm.vec());
     let conv_state = &mut st.conv;
 
@@ -732,7 +727,6 @@ fn linear_run(
     }
 
     // Gated RMSNorm per value head: norm(o) * w * silu(z).
-    let eps = c.rms_norm_eps;
     let val_dim = nv * dv;
     for ti in 0..t {
         for (h, (out, _)) in per_head.iter().enumerate() {

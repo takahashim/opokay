@@ -18,7 +18,7 @@ pub mod tokenizer;
 
 pub use backend::{Act, AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
 pub use chat::{ChatOptions, Effort, Format, Message, Role};
-pub use config::{Config, Gemma4, LayerKind, Moe, VOrder};
+pub use config::{Config, DeltaNet, Family, Gemma4, LayerKind, Moe, VOrder};
 pub use cpu::{Cpu, EmbeddingRows};
 pub use model::{Forward, Model, Options, Pending, SPEC_SEQS, SpecRound, Speculate, State, argmax};
 pub use sampler::{Draft, Sampler, SamplerConfig};

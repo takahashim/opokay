@@ -79,12 +79,10 @@ pub enum Format {
 impl Format {
     /// The format of the model `cfg` describes.
     pub fn of(cfg: &crate::Config) -> Self {
-        if let Some(g) = &cfg.gemma {
-            Format::Gemma4 { empty_thought: g.empty_thought }
-        } else if cfg.qwen2 {
-            Format::Qwen2 { system: cfg.qwen2_system }
-        } else {
-            Format::Qwen
+        match &cfg.family {
+            crate::Family::Gemma4(g) => Format::Gemma4 { empty_thought: g.empty_thought },
+            crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
+            crate::Family::Qwen35(_) => Format::Qwen,
         }
     }
 

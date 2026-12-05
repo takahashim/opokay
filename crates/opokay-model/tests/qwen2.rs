@@ -31,7 +31,7 @@ fn oracle() -> Value {
 fn config_of_qwen2_5_0_5b() {
     let Some(dir) = snapshot("Qwen/Qwen2.5-0.5B", "config.json") else { return };
     let cfg = Config::from_hf_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
-    assert!(cfg.qwen2 && cfg.tie_embeddings && cfg.gemma.is_none() && cfg.moe.is_none());
+    assert!(cfg.is_qwen2() && cfg.tie_embeddings && cfg.moe.is_none());
     assert_eq!((cfg.hidden_size, cfg.num_layers(), cfg.num_heads, cfg.num_kv_heads), (896, 24, 14, 2));
     assert_eq!((cfg.head_dim, cfg.rotary_dim, cfg.intermediate_size, cfg.vocab_size), (64, 64, 4864, 151936));
     assert_eq!((cfg.rope_theta, cfg.rms_norm_eps), (1e6, 1e-6));

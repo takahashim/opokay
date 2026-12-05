@@ -2,7 +2,7 @@
 //! of either checkpoint format ([`Source`]), counting the bytes of the matrices as the file
 //! stores them.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use opokay_core::{KvCache, PAGE, TensorRef};
 
 use super::{Ffn, Layer, Mixer, Model, Options, OutputHead, PerLayer, PerLayerInputs, SeqPool, Source};
@@ -160,7 +160,8 @@ impl<B: QwenOps> Loader<'_, B> {
                     a_neg.iter_mut().for_each(|v| *v = -v.exp());
                 }
                 let conv = vec("linear_attn.conv1d.weight", "ssm_conv1d.weight")?;
-                ensure!(conv.len() == cfg.conv_dim() * cfg.conv_kernel, "layer {i}: conv1d has the wrong size");
+                let d = cfg.deltanet().context("DeltaNet layers without their shape")?;
+                ensure!(conv.len() == d.conv_dim() * d.conv_kernel, "layer {i}: conv1d has the wrong size");
                 let ba = self.stacked(&[
                     get("linear_attn.in_proj_b.weight", "ssm_beta.weight")?,
                     get("linear_attn.in_proj_a.weight", "ssm_alpha.weight")?,
@@ -185,7 +186,7 @@ impl<B: QwenOps> Loader<'_, B> {
                     self.mat(get("self_attn.v_proj.weight", "attn_v.weight")?)?,
                     self.mat(get("self_attn.o_proj.weight", "attn_output.weight")?)?,
                 );
-                if cfg.qwen2 {
+                if cfg.is_qwen2() {
                     let bias = [
                         self.vector(&vec("self_attn.q_proj.bias", "attn_q.bias")?)?,
                         self.vector(&vec("self_attn.k_proj.bias", "attn_k.bias")?)?,
@@ -232,7 +233,7 @@ impl<B: QwenOps> Loader<'_, B> {
             }
         };
         // (llama.cpp names Qwen2's norm before the MLP for the MLP, Qwen3.5's for the attention)
-        let post = if cfg.qwen2 { "ffn_norm.weight" } else { "post_attention_norm.weight" };
+        let post = if cfg.is_qwen2() { "ffn_norm.weight" } else { "post_attention_norm.weight" };
         Ok(Layer {
             in_norm: self.vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
             post_norm: self.vector(&norm("post_attention_layernorm.weight", post)?)?,
@@ -247,7 +248,7 @@ impl<B: QwenOps> Loader<'_, B> {
     /// Gemma 4's per-layer inputs (E2B, E4B), if the model has them.
     fn per_layer_inputs(&mut self, cfg: &Config) -> Result<Option<PerLayerInputs<B::Weight>>> {
         let s = self.s;
-        let dim = cfg.gemma.as_ref().map_or(0, |g| g.per_layer_dim);
+        let dim = cfg.gemma().map_or(0, |g| g.per_layer_dim);
         if dim == 0 {
             return Ok(None);
         }
@@ -266,7 +267,7 @@ impl<B: QwenOps> Loader<'_, B> {
 impl<B: QwenOps> Model<B> {
     pub(super) fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
         let mut ld = Loader { s: &s, b: &mut b, bytes: 0 };
-        let hf = if cfg.qwen2 { "model." } else { "model.language_model." };
+        let hf = if cfg.is_qwen2() { "model." } else { "model.language_model." };
         let embed_t = s.get(&format!("{hf}embed_tokens.weight"), "token_embd.weight")?;
         ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
         let embed = ld.b.load_embedding(embed_t)?;
@@ -274,10 +275,10 @@ impl<B: QwenOps> Model<B> {
         ld.count(head_t);
         let lm_head = ld.b.load_output(head_t)?;
         let head_t = head_t.clone();
-        let softcap = cfg.gemma.as_ref().map_or(0.0, |g| g.logit_softcap);
+        let softcap = cfg.gemma().map_or(0.0, |g| g.logit_softcap);
         let final_norm = ld.vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
         let mut layers = Vec::new();
-        match &cfg.gemma {
+        match cfg.gemma() {
             Some(gm) => {
                 for (i, &sliding) in gm.sliding.iter().enumerate().take(cfg.num_layers()) {
                     layers.push(ld.gemma_layer(&cfg, gm, i, sliding)?);
@@ -289,7 +290,7 @@ impl<B: QwenOps> Model<B> {
                 }
             }
         }
-        let embed_scale = if cfg.gemma.is_some() { (cfg.hidden_size as f32).sqrt() } else { 1.0 };
+        let embed_scale = if cfg.gemma().is_some() { (cfg.hidden_size as f32).sqrt() } else { 1.0 };
         let per_layer = ld.per_layer_inputs(&cfg)?;
         let weight_bytes = ld.bytes;
         let kv_pages = opts.kv_tokens.div_ceil(PAGE);
