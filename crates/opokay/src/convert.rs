@@ -63,7 +63,7 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
     let mut w = GgufWriter::new();
     let total: usize = plan.iter().map(|t| t.shape.iter().product::<usize>()).sum();
     let model_name = name.map(str::to_string).unwrap_or_else(|| dir_name(dir));
-    w.add("general.architecture", Meta::Str(hp.arch.into()));
+    w.add("general.architecture", Meta::Str(hp.arch.name().into()));
     w.add("general.type", Meta::Str("model".into()));
     w.add("general.name", Meta::Str(model_name));
     w.add("general.size_label", Meta::Str(size_label(total)));
@@ -75,7 +75,7 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
         let (name, shape, dtype) = (t.gguf_name.clone(), t.shape.clone(), t.ty(ty));
         let tensor = weights.get(&t.hf_name)?;
         // (llama.cpp permutes a Llama's q and k rows for its rope; Qwen2's it leaves alone)
-        let heads = (hp.arch == "llama").then(|| permuted_heads(&name, &hp)).flatten();
+        let heads = hp.arch.permutes_qk().then(|| permuted_heads(&name, &hp)).flatten();
         // (the values are made when the file is written, one tensor at a time: all of them as f32
         // at once would take twice a bf16 checkpoint's size)
         let (rows, cols) = (shape[0], shape.last().copied().unwrap_or(1));
@@ -149,11 +149,54 @@ fn size_label(params: usize) -> String {
     format!("{:.*}{suffix}", 2usize.saturating_sub(digits), scaled)
 }
 
+/// The architectures this converts, and what differs between them in the file written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arch {
+    Qwen2,
+    Llama,
+}
+
+impl Arch {
+    /// The GGUF architecture, which is also its metadata prefix.
+    fn name(self) -> &'static str {
+        match self {
+            Arch::Qwen2 => "qwen2",
+            Arch::Llama => "llama",
+        }
+    }
+
+    /// The class `config.json` names under `architectures`.
+    fn class(self) -> &'static str {
+        match self {
+            Arch::Qwen2 => "Qwen2ForCausalLM",
+            Arch::Llama => "LlamaForCausalLM",
+        }
+    }
+
+    /// The projections of q, k and v have a bias.
+    fn has_qkv_bias(self) -> bool {
+        self == Arch::Qwen2
+    }
+
+    /// llama.cpp permutes q and k's rows for its rope (its `LlamaModel.permute`); Qwen2's it
+    /// leaves as they are.
+    fn permutes_qk(self) -> bool {
+        self == Arch::Llama
+    }
+
+    /// The pre-tokenizer's regex and the name llama.cpp knows its splitting by.
+    fn pre_tokenizer(self) -> (&'static str, &'static str) {
+        match self {
+            Arch::Qwen2 => (QWEN2_SPLIT, "qwen2"),
+            Arch::Llama => (LLAMA_SPLIT, "llama-bpe"),
+        }
+    }
+}
+
 /// The hyperparameters of a Qwen2 or Llama `config.json`.
 #[derive(Debug)]
 struct Hyper {
-    /// The GGUF architecture (`qwen2` or `llama`), which is also its metadata prefix.
-    arch: &'static str,
+    arch: Arch,
     layers: usize,
     context: u64,
     hidden: usize,
@@ -175,21 +218,21 @@ impl Hyper {
     fn read(c: &Value) -> Result<Self> {
         let model_type = c["model_type"].as_str().unwrap_or("");
         let arch = match model_type {
-            "qwen2" => "qwen2",
-            "llama" => "llama",
+            "qwen2" => Arch::Qwen2,
+            "llama" => Arch::Llama,
             _ => bail!(
                 "this converts Qwen2 / Qwen2.5 and Llama checkpoints (model_type qwen2 or llama); this one is {model_type:?} {}",
                 c["architectures"]
             ),
         };
-        let class = if arch == "qwen2" { "Qwen2ForCausalLM" } else { "LlamaForCausalLM" };
+        let class = arch.class();
         ensure!(
             c["architectures"].as_array().is_none_or(|a| a.iter().any(|x| x.as_str() == Some(class))),
             "this converts {class} checkpoints; this one is {}",
             c["architectures"]
         );
         ensure!(c["use_sliding_window"].as_bool() != Some(true), "use_sliding_window is true: a window is not written");
-        if arch == "llama" {
+        if arch == Arch::Llama {
             ensure!(c["attention_bias"].as_bool() != Some(true), "attention_bias is true: a bias is not written");
             ensure!(c["mlp_bias"].as_bool() != Some(true), "mlp_bias is true: a bias is not written");
         }
@@ -209,7 +252,7 @@ impl Hyper {
         let mut rope_linear = None;
         let rope_factors = match (arch, kind) {
             (_, None) | (_, Some("default")) => None,
-            ("llama", Some("llama3")) => {
+            (Arch::Llama, Some("llama3")) => {
                 let s = scaling.expect("a scaling with a kind");
                 let num = |k: &str| -> Result<f64> {
                     s.get(k).and_then(Value::as_f64).with_context(|| format!("rope_scaling has no {k}"))
@@ -225,7 +268,7 @@ impl Hyper {
                     num("original_max_position_embeddings")?,
                 ))
             }
-            ("llama", Some("linear")) => {
+            (Arch::Llama, Some("linear")) => {
                 rope_linear = Some(
                     scaling
                         .and_then(|s| s.get("factor"))
@@ -261,7 +304,7 @@ impl Hyper {
     }
 
     fn add_to(&self, w: &mut GgufWriter, ty: OutType) {
-        let a = self.arch;
+        let a = self.arch.name();
         w.add(&format!("{a}.block_count"), Meta::U32(self.layers as u32));
         w.add(&format!("{a}.context_length"), Meta::U32(self.context as u32));
         w.add(&format!("{a}.embedding_length"), Meta::U32(self.hidden as u32));
@@ -272,7 +315,7 @@ impl Hyper {
             w.add(&format!("{a}.rope.freq_base"), Meta::F32(theta as f32));
         }
         w.add(&format!("{a}.attention.layer_norm_rms_epsilon"), Meta::F32(self.rms_eps as f32));
-        if a == "llama" {
+        if self.arch == Arch::Llama {
             w.add(&format!("{a}.rope.dimension_count"), Meta::U32(self.head_dim() as u32));
         }
         if let Some(factor) = self.rope_linear {
@@ -348,7 +391,7 @@ fn gguf_name(hf: &str) -> Result<Option<String>> {
 /// output), checked against what the config says the model is.
 fn plan_tensors(weights: &Weights, hp: &Hyper) -> Result<Vec<Planned>> {
     let (hd, h) = (hp.head_dim(), hp.hidden);
-    let biases = hp.arch == "qwen2";
+    let biases = hp.arch.has_qkv_bias();
     let mut expected: Vec<(String, Vec<usize>)> = vec![("model.embed_tokens.weight".into(), vec![hp.vocab_size, h])];
     for i in 0..hp.layers {
         let l = |n: &str| format!("model.layers.{i}.{n}");
@@ -421,18 +464,16 @@ const QWEN2_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}
 const LLAMA_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*";
 
 impl Tokenizer {
-    fn read(dir: &Path, config: &Value, vocab_size: usize, chat_template: bool, arch: &str) -> Result<Self> {
+    fn read(dir: &Path, config: &Value, vocab_size: usize, chat_template: bool, arch: Arch) -> Result<Self> {
         let tj = read_json(&dir.join("tokenizer.json"))?;
         ensure!(tj["model"]["type"].as_str() == Some("BPE"), "tokenizer.json is not a BPE tokenizer");
-        let (split_re, pre_name) = match arch {
-            "llama" => (LLAMA_SPLIT, "llama-bpe"),
-            _ => (QWEN2_SPLIT, "qwen2"),
-        };
+        let (split_re, pre_name) = arch.pre_tokenizer();
         let pre = serde_json::to_string(&tj["pre_tokenizer"])?;
         let split = split_re.replace('\\', "\\\\");
         ensure!(
             pre.contains(&split) && pre.contains("ByteLevel"),
-            "the pre-tokenizer is not {arch}'s, so `tokenizer.ggml.pre = {pre_name}` would make llama.cpp split text differently"
+            "the pre-tokenizer is not {}'s, so `tokenizer.ggml.pre = {pre_name}` would make llama.cpp split text differently",
+            arch.name()
         );
         let tc = if dir.join("tokenizer_config.json").is_file() {
             read_json(&dir.join("tokenizer_config.json"))?
@@ -512,25 +553,8 @@ impl Tokenizer {
 
         let mut add_special: BTreeMap<&'static str, bool> = BTreeMap::new();
         if let Some(pp) = tj.get("post_processor").filter(|v| !v.is_null()) {
-            match pp["type"].as_str() {
-                // (adds no special tokens)
-                Some("ByteLevel") => {
-                    add_special.insert("bos", false);
-                    add_special.insert("eos", false);
-                }
-                // (Llama 3's: the beginning-of-text token before the sequence, nothing after)
-                Some("TemplateProcessing") => {
-                    let bos = tc["bos_token"].as_str().unwrap_or("<|begin_of_text|>");
-                    let held = pp["special_tokens"][bos]["id"].as_u64();
-                    ensure!(
-                        held == special_ids.get("bos").map(|&i| i as u64),
-                        "the post-processor's beginning-of-text token is not the bos token"
-                    );
-                    add_special.insert("bos", true);
-                    add_special.insert("eos", false);
-                }
-                other => bail!("post_processor {other:?} is not read"),
-            }
+            add_special.insert("bos", post_processor_adds_bos(pp, special_ids.get("bos").copied())?);
+            add_special.insert("eos", false);
         }
         for typ in ["bos", "eos", "sep"] {
             if let Some(v) = tc[format!("add_{typ}_token")].as_bool() {
@@ -595,6 +619,46 @@ impl Tokenizer {
             w.add("tokenizer.ggml.clean_spaces", Meta::Bool(v));
         }
     }
+}
+
+/// Whether a tokenizer.json's `post_processor` puts the bos token before a sequence. It is read
+/// only in the forms that are known: `ByteLevel` (adds nothing) and `TemplateProcessing` whose
+/// template for one sequence is `[bos] A` or `A` (Llama 3's is the first, after a `ByteLevel`, in
+/// a `Sequence`); anything else could add tokens that `tokenizer.ggml.add_*_token` cannot say.
+fn post_processor_adds_bos(pp: &Value, bos: Option<u32>) -> Result<bool> {
+    let processors = if pp["type"].as_str() == Some("Sequence") {
+        pp["processors"].as_array().context("the post-processor is a Sequence with no processors")?.iter().collect()
+    } else {
+        vec![pp]
+    };
+    let mut adds_bos = false;
+    for p in processors {
+        match p["type"].as_str() {
+            Some("ByteLevel") => {}
+            Some("TemplateProcessing") => {
+                ensure!(!adds_bos, "two post-processors add the beginning-of-text token");
+                let single = p["single"].as_array().context("a TemplateProcessing has no template for one sequence")?;
+                let is_a = |t: &Value| t["Sequence"]["id"].as_str() == Some("A");
+                match single.as_slice() {
+                    [a] if is_a(a) => {}
+                    [token, a] if is_a(a) => {
+                        let name = token["SpecialToken"]["id"]
+                            .as_str()
+                            .context("the template's first part is not a special token")?;
+                        let ids = p["special_tokens"][name]["ids"].as_array();
+                        ensure!(
+                            ids.is_some_and(|ids| ids.len() == 1 && ids[0].as_u64().map(|i| i as u32) == bos),
+                            "the post-processor's {name:?} is not the bos token"
+                        );
+                        adds_bos = true;
+                    }
+                    _ => bail!("the post-processor's template for one sequence is not `[bos] A` or `A`: {single:?}"),
+                }
+            }
+            other => bail!("post_processor {other:?} is not read"),
+        }
+    }
+    Ok(adds_bos)
 }
 
 /// The converter's `does_token_look_special`, for an added token not marked special.
@@ -825,13 +889,18 @@ mod tests {
                 "pre_tokenizer": { "type": "Sequence", "pretokenizers": [
                     { "type": "Split", "pattern": { "Regex": LLAMA_SPLIT.to_string() + r"|\s*[\r\n]+|\s+(?!\S)|\s+" } },
                     { "type": "ByteLevel", "add_prefix_space": false } ] },
-                "post_processor": { "type": "TemplateProcessing",
-                    "single": [{ "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 0 } },
-                               { "Sequence": { "sequence": { "type": "A" } } }],
-                    "pair": [{ "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 0 } },
-                             { "Sequence": { "sequence": { "type": "A" } } }],
-                    "special_tokens": { "<|begin_of_text|>": { "id": 6, "ids": [6],
-                        "tokens": ["<|begin_of_text|>"] } } },
+                // (as Llama 3's tokenizer.json has it: a ByteLevel, then the template)
+                "post_processor": { "type": "Sequence", "processors": [
+                    { "type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true },
+                    { "type": "TemplateProcessing",
+                      "single": [{ "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 0 } },
+                                 { "Sequence": { "id": "A", "type_id": 0 } }],
+                      "pair": [{ "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 0 } },
+                               { "Sequence": { "id": "A", "type_id": 0 } },
+                               { "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 1 } },
+                               { "Sequence": { "id": "B", "type_id": 1 } }],
+                      "special_tokens": { "<|begin_of_text|>": { "id": "<|begin_of_text|>", "ids": [6],
+                          "tokens": ["<|begin_of_text|>"] } } } ] },
                 "added_tokens": [
                     { "id": 6, "content": "<|begin_of_text|>", "special": true },
                     { "id": 7, "content": "<|end_of_text|>", "special": true },
@@ -880,6 +949,29 @@ mod tests {
         file.extend_from_slice(header.as_bytes());
         file.extend_from_slice(&data);
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+
+    #[test]
+    fn a_post_processor_is_read_only_in_the_forms_that_are_known() {
+        let template = |single: Value| {
+            serde_json::json!({ "type": "TemplateProcessing", "single": single,
+                "special_tokens": { "<|bos|>": { "id": "<|bos|>", "ids": [6], "tokens": ["<|bos|>"] } } })
+        };
+        let bos = serde_json::json!({ "SpecialToken": { "id": "<|bos|>", "type_id": 0 } });
+        let eos = serde_json::json!({ "SpecialToken": { "id": "<|eos|>", "type_id": 0 } });
+        let a = serde_json::json!({ "Sequence": { "id": "A", "type_id": 0 } });
+        let byte_level = serde_json::json!({ "type": "ByteLevel" });
+        // (bos then the sequence, bare or after a ByteLevel in a Sequence; the sequence alone; nothing added)
+        assert!(post_processor_adds_bos(&template(serde_json::json!([bos, a])), Some(6)).unwrap());
+        let nested = serde_json::json!({ "type": "Sequence", "processors": [byte_level, template(serde_json::json!([bos, a]))] });
+        assert!(post_processor_adds_bos(&nested, Some(6)).unwrap());
+        assert!(!post_processor_adds_bos(&template(serde_json::json!([a])), Some(6)).unwrap());
+        assert!(!post_processor_adds_bos(&byte_level, None).unwrap());
+        // (an eos after the sequence, another token before it, or a bos that is not the file's)
+        assert!(post_processor_adds_bos(&template(serde_json::json!([bos, a, eos])), Some(6)).is_err());
+        assert!(post_processor_adds_bos(&template(serde_json::json!([eos, a])), Some(6)).is_err());
+        assert!(post_processor_adds_bos(&template(serde_json::json!([bos, a])), Some(7)).is_err());
+        assert!(post_processor_adds_bos(&serde_json::json!({ "type": "BertProcessing" }), None).is_err());
     }
 
     #[test]
