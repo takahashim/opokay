@@ -61,7 +61,9 @@ jobs:
   kernels:
     # The GPU kernels against host references, on lavapipe (Mesa's software Vulkan).
     # Its subgroups are narrower than 32 lanes, so this covers the prefill GEMMs (f32 and
-    # integer) and the f32 decode kernels, not the integer decode ones.
+    # integer) and the f32 decode kernels, not the integer decode ones. The `*_timing` tests
+    # check nothing and took most of the job on lavapipe (19-26 min in all, gemm_int_timing's
+    # 27B shapes alone about 14), so they are skipped.
     name: GPU kernels (lavapipe)
     runs-on: ubuntu-latest
     steps:
@@ -74,7 +76,7 @@ jobs:
         env:
           OPOKAY_SOFTWARE_GPU: "1"
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
-        run: cargo test --release -p opokay-gpu --test kernels -- --ignored
+        run: cargo test --release -p opokay-gpu --test kernels -- --ignored --skip _timing
 
   metal:
     # Kernel tests on Metal, and clippy over the macOS-only paths. The macOS runners' GPU is
