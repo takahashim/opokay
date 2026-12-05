@@ -12,6 +12,7 @@ pub mod lora;
 pub mod pass;
 pub mod quant;
 pub mod quantize;
+#[doc(hidden)]
 pub mod testing;
 pub mod weights;
 

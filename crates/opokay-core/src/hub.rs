@@ -42,9 +42,3 @@ fn newest(dir: &std::path::Path) -> Option<PathBuf> {
         .filter(|p| p.is_dir())
         .max_by(|a, b| (mtime(a), a).cmp(&(mtime(b), b)))
 }
-
-/// Whether tests that need models in the cache must fail instead of skipping without
-/// them: `OPOKAY_REQUIRE_GOLDEN` set to anything but empty or `0` (as in CI).
-pub fn models_required() -> bool {
-    std::env::var_os("OPOKAY_REQUIRE_GOLDEN").is_some_and(|v| !v.is_empty() && v != "0")
-}

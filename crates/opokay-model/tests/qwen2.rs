@@ -14,7 +14,7 @@ use serde_json::Value;
 fn snapshot(repo: &str, file: &str) -> Option<PathBuf> {
     match hub::snapshot(repo) {
         Ok(p) if p.join(file).exists() => Some(p),
-        _ if std::env::var("OPOKAY_REQUIRE_GOLDEN").is_ok_and(|v| v == "1") => panic!("{repo} is required"),
+        _ if opokay_core::testing::models_required() => panic!("{repo} is required"),
         _ => {
             eprintln!("skipped: {repo} ({file}) is not in the Hugging Face cache");
             None

@@ -13,7 +13,7 @@ use serde_json::Value;
 fn snapshot(repo: &str) -> Option<PathBuf> {
     match opokay_core::hub::snapshot(repo) {
         Ok(p) if p.join("tokenizer.json").exists() => Some(p),
-        _ if std::env::var("OPOKAY_REQUIRE_GOLDEN").is_ok_and(|v| v == "1") => panic!("{repo} tokenizer is required"),
+        _ if opokay_core::testing::models_required() => panic!("{repo} tokenizer is required"),
         _ => {
             eprintln!("skipped: {repo} tokenizer.json is not in the Hugging Face cache");
             None
