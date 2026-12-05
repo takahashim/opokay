@@ -74,21 +74,18 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
     for t in plan {
         let (name, shape, dtype) = (t.gguf_name.clone(), t.shape.clone(), t.ty(ty));
         let tensor = weights.get(&t.hf_name)?;
-        let mut values = tensor.to_f32_vec();
         // (llama.cpp permutes a Llama's q and k rows for its rope; Qwen2's it leaves alone)
-        if hp.arch == "llama" {
-            let heads = if name.ends_with("attn_q.weight") {
-                Some(hp.heads)
-            } else if name.ends_with("attn_k.weight") {
-                Some(hp.kv_heads)
-            } else {
-                None
-            };
+        let heads = (hp.arch == "llama").then(|| permuted_heads(&name, &hp)).flatten();
+        // (the values are made when the file is written, one tensor at a time: all of them as f32
+        // at once would take twice a bf16 checkpoint's size)
+        let (rows, cols) = (shape[0], shape.last().copied().unwrap_or(1));
+        w.add_tensor(&name, &shape, dtype, move || {
+            let mut values = tensor.to_f32_vec();
             if let Some(heads) = heads {
-                permute_rows(&mut values, shape[0], shape[1], heads);
+                permute_rows(&mut values, rows, cols, heads);
             }
-        }
-        w.add_tensor(&name, &shape, dtype, move || encode(dtype, &values))?;
+            encode(dtype, &values)
+        })?;
     }
     if let Some(factors) = &hp.rope_factors {
         let factors = factors.clone();
@@ -96,6 +93,17 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
     }
     w.write(out)?;
     Ok(std::fs::metadata(out)?.len())
+}
+
+/// The head count of a q or k projection (the GGUF tensor `name`), whose rows llama.cpp permutes.
+fn permuted_heads(name: &str, hp: &Hyper) -> Option<usize> {
+    if name.ends_with("attn_q.weight") {
+        Some(hp.heads)
+    } else if name.ends_with("attn_k.weight") {
+        Some(hp.kv_heads)
+    } else {
+        None
+    }
 }
 
 /// llama.cpp's row order for a q or k projection (its `LlamaModel.permute`): within a head
