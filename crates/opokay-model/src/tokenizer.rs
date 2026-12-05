@@ -83,6 +83,10 @@ pub struct Tokenizer {
     added: Vec<AddedToken>,
     is_special: Vec<bool>,
     re: Regex,
+    /// With `ignore_merges` (Llama 3's `tokenizer.json`, llama.cpp's `llama-bpe`): the id of each
+    /// token by its bytes. A piece that is a token as it is, is that token whether or not the
+    /// merges would make it (588 of Llama 3.2's 128,000 tokens are not).
+    whole: Option<HashMap<Vec<u8>, u32>>,
 }
 
 /// GPT-2's byte -> printable character table.
@@ -108,7 +112,7 @@ impl Tokenizer {
     /// From the model's vocabulary (`token -> id`, in the byte-level alphabet), the merges
     /// (`left right`, best first) and the added tokens, splitting as Qwen3.5 does.
     pub fn new(vocab: &[(String, u32)], merges: &[(String, String)], added: Vec<AddedToken>) -> Result<Self> {
-        Self::byte_level(vocab, merges, added, PATTERN)
+        Self::byte_level(vocab, merges, added, PATTERN, false)
     }
 
     /// [`Tokenizer::new`] with the pre-tokenizer's regular expression `pattern`.
@@ -117,6 +121,7 @@ impl Tokenizer {
         merges: &[(String, String)],
         added: Vec<AddedToken>,
         pattern: &str,
+        ignore_merges: bool,
     ) -> Result<Self> {
         let chars = byte_chars();
         let char_byte: HashMap<char, u8> = chars.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
@@ -159,6 +164,7 @@ impl Tokenizer {
             map.entry(pair(li, ri)).or_insert((rank as u32, mi));
         }
         let re = Regex::new(pattern).with_context(|| format!("pre-tokenizer pattern {pattern:?}"))?;
+        let whole = ignore_merges.then(|| vocab.iter().map(|(_, id)| (bytes[*id as usize].clone(), *id)).collect());
         Ok(Tokenizer {
             kind: Kind::ByteLevel,
             byte_ids,
@@ -168,6 +174,7 @@ impl Tokenizer {
             added,
             is_special,
             re,
+            whole,
         })
     }
 
@@ -218,7 +225,17 @@ impl Tokenizer {
         }
         let char_ids = by_str.into_iter().filter(|(t, _)| t.chars().count() == 1 || t.starts_with('\n')).collect();
         let re = Regex::new(PATTERN).context("pre-tokenizer pattern")?;
-        Ok(Tokenizer { kind: Kind::SentencePiece, byte_ids, char_ids, merges: map, bytes, added, is_special, re })
+        Ok(Tokenizer {
+            kind: Kind::SentencePiece,
+            byte_ids,
+            char_ids,
+            merges: map,
+            bytes,
+            added,
+            is_special,
+            re,
+            whole: None,
+        })
     }
 
     /// From the text of an HF `tokenizer.json` (a BPE model with the byte-level pre-tokenizer),
@@ -266,7 +283,8 @@ impl Tokenizer {
             .transpose()?
             .unwrap_or_default();
         let pattern = split_pattern(&root["pre_tokenizer"])?.unwrap_or(PATTERN);
-        Self::byte_level(&vocab, &merges, added, pattern)
+        let ignore_merges = model.get("ignore_merges").and_then(Value::as_bool).unwrap_or(false);
+        Self::byte_level(&vocab, &merges, added, pattern, ignore_merges)
     }
 
     /// From the `tokenizer.ggml.*` metadata of a GGUF file (llama.cpp's `gpt2` model with the
@@ -299,7 +317,8 @@ impl Tokenizer {
                     .context("GGUF merge entry")
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::byte_level(&vocab, &merges, added, pattern)
+        // (llama.cpp's `ignore_merges` is on for Llama 3's pre-tokenizer)
+        Self::byte_level(&vocab, &merges, added, pattern, pre == "llama-bpe")
     }
 
     /// Gemma 4's (`tokenizer.ggml.model` `gemma4`): token types 1 normal, 3 control and 4
@@ -423,6 +442,10 @@ impl Tokenizer {
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
+        if let Some(&id) = self.whole.as_ref().and_then(|w| w.get(piece.as_bytes())) {
+            out.push(id);
+            return;
+        }
         let mut ids: Vec<u32> = piece.bytes().map(|b| self.byte_ids[b as usize]).collect();
         self.merge(&mut ids);
         out.extend(ids);
@@ -679,8 +702,11 @@ mod tests {
             let mut meta = HashMap::from([
                 ("general.architecture".to_string(), Meta::Str(arch.into())),
                 ("tokenizer.ggml.model".to_string(), Meta::Str("gpt2".into())),
-                ("tokenizer.ggml.tokens".to_string(), strs(byte_chars().iter().map(char::to_string).collect())),
-                ("tokenizer.ggml.token_type".to_string(), Meta::Array(vec![Meta::Int(1); 256])),
+                (
+                    "tokenizer.ggml.tokens".to_string(),
+                    strs(byte_chars().iter().map(char::to_string).chain(["xyz".to_string()]).collect()),
+                ),
+                ("tokenizer.ggml.token_type".to_string(), Meta::Array(vec![Meta::Int(1); 257])),
                 ("tokenizer.ggml.merges".to_string(), strs(vec![])),
             ]);
             if let Some(p) = pre {
@@ -698,6 +724,25 @@ mod tests {
         // (llama-bpe: a number is one to three digits, where qwen2's is one)
         assert_eq!(pieces(&gguf("llama", Some("llama-bpe")).unwrap(), "1234"), ["123", "4"]);
         assert_eq!(pieces(&gguf("qwen2", Some("qwen2")).unwrap(), "1234"), ["1", "2", "3", "4"]);
+        // (llama-bpe takes a piece that is a token as it is, though no merge makes it; qwen2 merges)
+        assert_eq!(gguf("llama", Some("llama-bpe")).unwrap().encode("xyz"), [256]);
+        assert_eq!(gguf("qwen2", Some("qwen2")).unwrap().encode("xyz").len(), 3);
+    }
+
+    /// `ignore_merges` of a `tokenizer.json`: a piece that is a token is that token.
+    #[test]
+    fn ignore_merges_takes_a_piece_that_is_a_token() {
+        let mut vocab: serde_json::Map<String, Value> =
+            byte_chars().iter().enumerate().map(|(b, c)| (c.to_string(), Value::from(b))).collect();
+        vocab.insert("xyz".into(), 256.into());
+        let json = |ignore: bool| {
+            serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": [], "ignore_merges": ignore}})
+                .to_string()
+        };
+        assert_eq!(Tokenizer::from_hf_json(&json(true)).unwrap().encode("xyz"), [256]);
+        assert_eq!(Tokenizer::from_hf_json(&json(false)).unwrap().encode("xyz").len(), 3);
+        // (a token among others in the text is still found by the pieces' split)
+        assert_eq!(Tokenizer::from_hf_json(&json(true)).unwrap().encode("xyz xyz").len(), 1 + 4);
     }
 
     #[test]
