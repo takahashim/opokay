@@ -33,28 +33,39 @@ pub enum GgmlType {
     Iq2S,
 }
 
+/// Every type with its `ggml_type` number in a file's tensor info: [`GgmlType::id`] and
+/// [`GgmlType::from_id`] are the two directions of this one table.
+const IDS: [(GgmlType, u32); 17] = [
+    (GgmlType::F32, 0),
+    (GgmlType::F16, 1),
+    (GgmlType::Q4_0, 2),
+    (GgmlType::Q4_1, 3),
+    (GgmlType::Q5_0, 6),
+    (GgmlType::Q5_1, 7),
+    (GgmlType::Q8_0, 8),
+    (GgmlType::Q2K, 10),
+    (GgmlType::Q3K, 11),
+    (GgmlType::Q4K, 12),
+    (GgmlType::Q5K, 13),
+    (GgmlType::Q6K, 14),
+    (GgmlType::Iq3Xxs, 18),
+    (GgmlType::Iq3S, 21),
+    (GgmlType::Iq2S, 22),
+    (GgmlType::Iq4Xs, 23),
+    (GgmlType::Bf16, 30),
+];
+
 impl GgmlType {
     pub fn from_id(id: u32) -> Result<Self> {
-        Ok(match id {
-            0 => GgmlType::F32,
-            1 => GgmlType::F16,
-            2 => GgmlType::Q4_0,
-            3 => GgmlType::Q4_1,
-            6 => GgmlType::Q5_0,
-            7 => GgmlType::Q5_1,
-            8 => GgmlType::Q8_0,
-            10 => GgmlType::Q2K,
-            11 => GgmlType::Q3K,
-            12 => GgmlType::Q4K,
-            13 => GgmlType::Q5K,
-            14 => GgmlType::Q6K,
-            18 => GgmlType::Iq3Xxs,
-            21 => GgmlType::Iq3S,
-            22 => GgmlType::Iq2S,
-            23 => GgmlType::Iq4Xs,
-            30 => GgmlType::Bf16,
-            other => bail!("GGML tensor type {other} is not supported"),
-        })
+        match IDS.iter().find(|&&(_, i)| i == id) {
+            Some(&(t, _)) => Ok(t),
+            None => bail!("GGML tensor type {id} is not supported"),
+        }
+    }
+
+    /// The number a file's tensor info gives this type.
+    pub fn id(self) -> u32 {
+        IDS.iter().find(|&&(t, _)| t == self).map(|&(_, i)| i).expect("every type is in IDS")
     }
 
     /// The ggml name (`Q4_K`, `BF16`, ...).
@@ -589,6 +600,18 @@ pub fn q3_from_q3_k(bytes: &[u8], n: usize, k: usize) -> Q3Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_type_and_its_number_go_both_ways() {
+        for &(t, id) in &IDS {
+            assert_eq!((t.id(), GgmlType::from_id(id).unwrap()), (id, t));
+        }
+        let mut ids: Vec<u32> = IDS.iter().map(|&(_, i)| i).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), IDS.len(), "a number is given to two types");
+        assert!(GgmlType::from_id(4).is_err());
+    }
 
     fn q4k_block(seed: u32) -> Vec<u8> {
         let mut b: Vec<u8> = (0..144u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed) >> 13) as u8).collect();

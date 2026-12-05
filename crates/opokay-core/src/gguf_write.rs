@@ -16,6 +16,9 @@ use anyhow::{Context, Result, bail, ensure};
 use half::f16;
 use rayon::prelude::*;
 
+use crate::ggml::GgmlType;
+use crate::weights::f32_to_bf16;
+
 pub const GGUF_VERSION: u32 = 3;
 /// `general.alignment` when a file does not say.
 pub const ALIGNMENT: u64 = 32;
@@ -42,13 +45,13 @@ impl OutType {
         })
     }
 
-    /// `ggml_type` of the file's tensor info.
-    pub fn ggml_id(self) -> u32 {
+    /// The type as the reader knows it (its number in the tensor info, its block).
+    pub fn ggml_type(self) -> GgmlType {
         match self {
-            OutType::F32 => 0,
-            OutType::F16 => 1,
-            OutType::Q8_0 => 8,
-            OutType::Bf16 => 30,
+            OutType::F32 => GgmlType::F32,
+            OutType::F16 => GgmlType::F16,
+            OutType::Bf16 => GgmlType::Bf16,
+            OutType::Q8_0 => GgmlType::Q8_0,
         }
     }
 
@@ -62,50 +65,31 @@ impl OutType {
         }
     }
 
-    /// (values per block, bytes per block).
-    fn block(self) -> (usize, usize) {
-        match self {
-            OutType::F32 => (1, 4),
-            OutType::F16 | OutType::Bf16 => (1, 2),
-            OutType::Q8_0 => (32, 34),
-        }
-    }
-
     /// Bytes of `n` values stored this way (`n` a multiple of the block).
     pub fn nbytes(self, n: usize) -> usize {
-        let (values, bytes) = self.block();
-        n / values * bytes
+        self.ggml_type().bytes_for(n)
     }
 
     /// Whether a row of `cols` values can be stored this way: Q8_0 takes whole blocks.
     pub fn fits(self, cols: usize) -> bool {
-        cols.is_multiple_of(self.block().0)
+        cols.is_multiple_of(self.ggml_type().block().0)
     }
 }
 
 /// `x` stored as `ty`, as llama.cpp's converter (`gguf-py`) stores it. `x` is the tensor in
 /// row-major order; Q8_0 blocks run along it, so its last dimension has to be a multiple of 32.
 pub fn encode(ty: OutType, x: &[f32]) -> Result<Vec<u8>> {
-    ensure!(x.len().is_multiple_of(ty.block().0), "{} values are not whole blocks of {ty:?}", x.len());
+    ensure!(x.len().is_multiple_of(ty.ggml_type().block().0), "{} values are not whole blocks of {ty:?}", x.len());
     Ok(match ty {
         OutType::F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
         OutType::F16 => x.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect(),
-        OutType::Bf16 => x.iter().flat_map(|&v| bf16_bits(v).to_le_bytes()).collect(),
+        OutType::Bf16 => x.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect(),
         OutType::Q8_0 => {
             let mut out = vec![0u8; ty.nbytes(x.len())];
             out.par_chunks_mut(34).zip(x.par_chunks(32)).for_each(|(o, block)| q8_0_block(block, o));
             out
         }
     })
-}
-
-/// ggml_compute_fp32_to_bf16: a NaN is made quiet, the rest rounds to nearest even.
-fn bf16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    if b & 0x7fff_ffff > 0x7f80_0000 {
-        return (((b & 0xffff_0000) | (64 << 16)) >> 16) as u16;
-    }
-    ((b as u64 + 0x7fff + ((b >> 16) & 1) as u64) >> 16) as u16
 }
 
 /// One Q8_0 block, as gguf-py (and so ggml-quants.c's reference) makes it: the scale `d` is the
@@ -274,7 +258,7 @@ impl<'a> GgufWriter<'a> {
             for d in &t.ne {
                 info.extend_from_slice(&d.to_le_bytes());
             }
-            info.extend_from_slice(&t.ty.ggml_id().to_le_bytes());
+            info.extend_from_slice(&t.ty.ggml_type().id().to_le_bytes());
             info.extend_from_slice(&offset.to_le_bytes());
             counted(&mut w, &info)?;
             offset += t.nbytes.next_multiple_of(ALIGNMENT);
@@ -324,15 +308,6 @@ mod tests {
         for (i, (g, w)) in got.chunks(34).zip(want.chunks(34)).enumerate() {
             assert_eq!(g, w, "q8_0 block {i}");
         }
-    }
-
-    #[test]
-    fn bf16_rounds_to_nearest_even_and_quiets_nans() {
-        assert_eq!(bf16_bits(1.0), 0x3f80);
-        // halfway between two bf16 values goes to the even one
-        assert_eq!(bf16_bits(f32::from_bits(0x3f80_8000)), 0x3f80);
-        assert_eq!(bf16_bits(f32::from_bits(0x3f81_8000)), 0x3f82);
-        assert_eq!(bf16_bits(f32::from_bits(0x7f80_0001)), 0x7fc0);
     }
 
     #[test]
