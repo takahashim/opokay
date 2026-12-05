@@ -119,3 +119,36 @@ fn a_kept_beginning_is_reused() {
     assert_eq!(tokens(&la), e.model.generate(&a, 6).unwrap());
     assert_eq!(tokens(&lb), e.model.generate(&b, 6).unwrap());
 }
+
+#[test]
+#[ignore]
+fn drafts_from_the_context_keep_the_output() {
+    let Some(m) = model() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    // (a prompt that repeats: the reply follows it, and the context has drafts for it)
+    let line: Vec<u32> = (0..12).map(|i| 1000 + i * 97 % 5000).collect();
+    let prompt: Vec<u32> = line.iter().cycle().take(12 * 6).copied().collect();
+    let mut e = Engine::new(m, 1);
+    let want = e.model.generate(&prompt, 40).unwrap();
+    let log = submit(&mut e, prompt.clone(), 40);
+    while e.busy() {
+        e.step().unwrap();
+    }
+    eprintln!("{} rounds verified drafts, {} kept", e.lookup_rounds, e.lookup_kept);
+    assert!(e.lookup_rounds > 0 && e.lookup_kept > 0);
+    assert_eq!(tokens(&log), want);
+    assert_eq!(done(&log), (Finish::Length, 0, 40));
+
+    // A follow-up from the prompt's snapshot after the rounds' rollbacks
+    let mut c = prompt.clone();
+    c.extend(&want[..10]);
+    let lc = submit(&mut e, c.clone(), 8);
+    while e.busy() {
+        e.step().unwrap();
+    }
+    assert_eq!(done(&lc).1, prompt.len());
+    e.model.drop_snapshots();
+    assert_eq!(tokens(&lc), e.model.generate(&c, 8).unwrap());
+}

@@ -1176,6 +1176,38 @@ impl<B: QwenOps> Model<B> {
         Ok((news, piece_out))
     }
 
+    /// A round of speculative decoding without the MTP head: verifies the drafts `given` (from
+    /// the context, at most `MAX_CHECKPOINTS`) after `last`, the token chosen last, in one pass
+    /// of one sequence, and keeps those `sp` accepts ([`Speculate::choose`]). Returns the new
+    /// tokens (the accepted drafts and one more); the last of them is not fed.
+    pub fn lookup_round(
+        &mut self,
+        st: &mut State,
+        last: u32,
+        given: &[u32],
+        sp: &mut dyn Speculate,
+    ) -> Result<Vec<u32>> {
+        ensure!(given.len() <= MAX_CHECKPOINTS, "at most {MAX_CHECKPOINTS} drafts");
+        let vocab = self.cfg.vocab_size;
+        let ids: Vec<u32> = std::iter::once(last).chain(given.iter().copied()).collect();
+        let n = ids.len();
+        self.ckpt_next = true;
+        let r = self.pass(&mut [(&mut *st, &ids[..])], &(0..n).collect::<Vec<_>>(), false, false);
+        self.ckpt_next = false;
+        let (logits, _, _) = r?;
+        let mut out = Vec::with_capacity(n);
+        for j in 0..n {
+            let d = given.get(j).map(|&t| Draft::one_hot(t));
+            let (tok, kept) = sp.choose(&logits[j * vocab..(j + 1) * vocab], d.as_ref());
+            out.push(tok);
+            if j + 1 == n || !kept {
+                break;
+            }
+        }
+        self.rollback_run(st, 0, n, out.len());
+        Ok(out)
+    }
+
     /// A new, empty sequence.
     pub fn new_state(&mut self) -> Result<State> {
         let slot = self.take_slot()?;
