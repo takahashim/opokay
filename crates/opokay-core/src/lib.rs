@@ -13,7 +13,7 @@ pub mod weights;
 
 use anyhow::Result;
 
-pub use kv::{KvCache, MAX_CACHED, MIN_REUSE, PAGE, PageCopy, PassRows, SeqId};
+pub use kv::{KvCache, KvFull, MAX_CACHED, MIN_REUSE, PAGE, PageCopy, PassRows, SeqId};
 pub use weights::{TensorRef, Weights, bf16_to_f32};
 
 /// How matrix weights are stored on the backend.

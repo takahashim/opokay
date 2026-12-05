@@ -106,6 +106,19 @@ impl PrefixCache {
     }
 }
 
+/// The error of a [`KvCache::fork`] or [`KvCache::append`] that found no free page (other errors,
+/// as a context past `max_pos`, are not this one): a caller may free pages and try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvFull;
+
+impl std::fmt::Display for KvFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KV cache is full")
+    }
+}
+
+impl std::error::Error for KvFull {}
+
 /// The sequences of one model's KV arena.
 pub struct KvCache {
     pool: PagePool,
@@ -291,7 +304,7 @@ impl KvCache {
         let full = len / PAGE;
         let partial = match len.is_multiple_of(PAGE) {
             true => None,
-            false => Some(self.pool.alloc().context("KV cache is full")?),
+            false => Some(self.pool.alloc().ok_or(KvFull)?),
         };
         let mut pages = src.pages[..full].to_vec();
         for &p in &pages {
@@ -324,13 +337,13 @@ impl KvCache {
             if pi < s.pages.len() {
                 let p = s.pages[pi];
                 if self.pool.is_shared(p) {
-                    let q = self.pool.alloc().context("KV cache is full")?;
+                    let q = self.pool.alloc().ok_or(KvFull)?;
                     copies.push(PageCopy { src: p, dst: q });
                     self.pool.release(p);
                     s.pages[pi] = q;
                 }
             } else {
-                s.pages.push(self.pool.alloc().context("KV cache is full")?);
+                s.pages.push(self.pool.alloc().ok_or(KvFull)?);
             }
         }
         Ok(())
@@ -391,6 +404,17 @@ mod tests {
         assert_eq!(copies.len(), 1);
         assert_ne!(copies[0].src, copies[0].dst);
         assert_eq!(kv.seq_tokens(c).len(), 101);
+    }
+
+    #[test]
+    fn a_full_arena_is_told_from_a_context_too_long() {
+        let mut kv = KvCache::new(2, 3 * PAGE);
+        let (a, b) = (kv.new_seq(), kv.new_seq());
+        run(&mut kv, a, &vec![1; 2 * PAGE]);
+        let full = kv.append(&[(b, &[2][..])], &mut Vec::new()).err().expect("no free page");
+        assert!(full.is::<KvFull>());
+        let long = kv.append(&[(a, &vec![1; PAGE + 1][..])], &mut Vec::new()).err().expect("past max_pos");
+        assert!(!long.is::<KvFull>());
     }
 
     #[test]

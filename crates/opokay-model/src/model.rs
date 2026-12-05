@@ -1259,7 +1259,7 @@ impl<B: QwenOps> Model<B> {
             match self.kv.fork(st.seq, st.pos, &mut copies) {
                 Ok(seq) => break seq,
                 // (the KV arena is full: older snapshots go first)
-                Err(_) if self.evict_snapshot() => continue,
+                Err(e) if e.is::<opokay_core::KvFull>() && self.evict_snapshot() => continue,
                 Err(_) => {
                     self.free_slots.push(slot);
                     return Ok(false);
@@ -1391,7 +1391,7 @@ impl<B: QwenOps> Model<B> {
             match self.kv.append(&seqs, &mut copies) {
                 Ok(rows) => break rows,
                 // (the KV arena is full: snapshots go first)
-                Err(_) if self.evict_snapshot() => copies.clear(),
+                Err(e) if e.is::<opokay_core::KvFull>() && self.evict_snapshot() => copies.clear(),
                 Err(e) => return Err(e),
             }
         };
