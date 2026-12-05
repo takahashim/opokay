@@ -107,16 +107,17 @@ impl Format {
 
     /// A reply's thinking (if it has one) and answer, both trimmed.
     pub fn split_reasoning(self, text: &str) -> (Option<String>, String) {
-        let end = match self {
+        // (the markers the thinking may open with, in order, and the one it ends with)
+        let (open, end): (&[&str], _) = match self {
             // (no thinking: a `</think>` in the text is the text's)
             Format::Qwen2 { .. } => return (None, text.trim().to_string()),
-            Format::Qwen => "</think>",
-            Format::Gemma4 { .. } => "<channel|>",
+            // (the prompt ends with `<think>`)
+            Format::Qwen => (&[], "</think>"),
+            Format::Gemma4 { .. } => (&["<|channel>", "thought"], "<channel|>"),
         };
         match text.split_once(end) {
             Some((r, c)) => {
-                let r = r.trim_start().strip_prefix("<|channel>").unwrap_or(r.trim_start());
-                let r = r.strip_prefix("thought").unwrap_or(r);
+                let r = open.iter().fold(r.trim_start(), |r, m| r.strip_prefix(m).unwrap_or(r));
                 (Some(r.trim().to_string()), c.trim().to_string())
             }
             None => (None, text.trim().to_string()),
@@ -406,6 +407,14 @@ mod tests {
             "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
         );
         assert_eq!(opts.format.split_reasoning("a </think> b"), (None, "a </think> b".to_string()));
+    }
+
+    #[test]
+    fn qwen_thinking_keeps_its_first_word() {
+        assert_eq!(
+            Format::Qwen.split_reasoning("thoughtful steps\n</think>\n\nYes."),
+            (Some("thoughtful steps".to_string()), "Yes.".to_string())
+        );
     }
 
     #[test]
