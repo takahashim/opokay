@@ -12,16 +12,18 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
-use rayon::prelude::*;
 
 use crate::backend::{AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
 
+mod head;
 mod load;
 mod seqs;
 
+pub use head::CANDIDATES;
+use head::OutputHead;
 use seqs::SeqPool;
 
 enum Mixer<W> {
@@ -155,14 +157,8 @@ pub struct Model<B: QwenOps> {
     /// (which gives the same result, and keeps the activations within a buffer).
     pub chunk: usize,
     embed: B::Weight,
-    lm_head: B::Weight,
-    /// The output matrix as in the file (its rows are read on the host for the two-stage head).
-    head_t: TensorRef,
-    /// A coarse (Q2_K) copy of the output matrix: the MTP head drafts with it, and with
-    /// `two_stage_head` the logits' candidates are picked with it.
-    coarse_head: Option<B::Weight>,
-    /// Logits in two stages ([`Model::enable_two_stage_head`]).
-    two_stage: bool,
+    /// The output matrix, and its coarse copy for drafts and two-stage logits.
+    head: OutputHead<B::Weight>,
     final_norm: B::Weight,
     layers: Vec<Layer<B::Weight>>,
     store: B::Store,
@@ -498,7 +494,7 @@ impl<B: QwenOps> Model<B> {
     fn sizes(&self) -> (usize, usize, usize) {
         let b = &self.backend;
         let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
-        let mut main = size(&[&self.lm_head]);
+        let mut main = size(&[&self.head.lm_head]);
         for l in &self.layers {
             main += match &l.ffn {
                 Ffn::Dense { gate_up, down } | Ffn::GemmaDense { gate_up, down, .. } => size(&[gate_up, down]),
@@ -519,7 +515,7 @@ impl<B: QwenOps> Model<B> {
         main += self.per_layer.as_ref().map_or(0, |p| size(&[&p.proj]));
         let head =
             self.mtp.as_ref().map_or(0, |m| size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]));
-        (head, size(&[self.coarse_head.as_ref().unwrap_or(&self.lm_head)]), main)
+        (head, size(&[self.head.for_drafts()]), main)
     }
 
     /// Whether the layers' feed-forward is a mixture of experts (Qwen3.5-35B-A3B, Gemma 4).
@@ -615,7 +611,7 @@ impl<B: QwenOps> Model<B> {
             return Ok((None, last));
         }
         // (a draft needs only the most likely token: the coarse copy, if there is one)
-        let logits = b.matmul(&last, self.coarse_head.as_ref().unwrap_or(&self.lm_head));
+        let logits = b.matmul(&last, self.head.for_drafts());
         Ok((Some(b.to_host(&logits)), last))
     }
 
@@ -628,22 +624,18 @@ impl<B: QwenOps> Model<B> {
     /// 64; see [`CANDIDATES`]). Every row's full logits (perplexity, comparisons) need
     /// [`Model::set_two_stage_head`]`(false)`.
     pub fn enable_two_stage_head(&mut self) -> Result<()> {
-        ensure!(self.two_stage_head_fits(), "the two-stage head needs a hidden size that is a multiple of 256");
-        let t = self.head_t.requantize(opokay_core::ggml::GgmlType::Q2K)?;
-        self.coarse_head = Some(self.backend.load_matrix(&t)?);
-        self.two_stage = true;
-        Ok(())
+        self.head.enable_two_stage(&mut self.backend)
     }
 
     /// Whether the output matrix can have a coarse (Q2_K) copy: its rows must be whole blocks of 256
     /// (Qwen2.5-0.5B's hidden size, 896, is not).
     pub fn two_stage_head_fits(&self) -> bool {
-        self.head_t.shape[1].is_multiple_of(256)
+        self.head.two_stage_fits()
     }
 
     /// Whether the logits are computed in two stages (the coarse copy stays for the drafts).
     pub fn set_two_stage_head(&mut self, on: bool) {
-        self.two_stage = on && self.coarse_head.is_some();
+        self.head.set_two_stage(on);
     }
 
     /// Feeds `ids` (one pass of at most `MAX_CHECKPOINTS + 1` tokens), keeping the DeltaNet
@@ -1113,16 +1105,14 @@ impl<B: QwenOps> Model<B> {
             if trace {
                 hidden.push(b.to_host(&xn));
             }
-            let coarse = self.coarse_head.as_ref().filter(|_| self.two_stage);
-            let mut logits = match out {
+            let logits = match out {
                 [] => Vec::new(),
-                o if o == all => head_logits(b, &xn, &self.lm_head, coarse, &self.head_t),
+                o if o == all => self.head.logits(b, &xn),
                 o => {
                     let sel = b.select_rows(&xn, o);
-                    head_logits(b, &sel, &self.lm_head, coarse, &self.head_t)
+                    self.head.logits(b, &sel)
                 }
             };
-            softcap(&self.cfg, &mut logits);
             return Ok((logits, hidden, keep_h.then_some(xn)));
         }
         let xn = if out == all {
@@ -1131,10 +1121,7 @@ impl<B: QwenOps> Model<B> {
             let sel = b.select_rows(&x, out);
             b.rmsnorm(&sel, &self.final_norm, eps)
         };
-        let coarse = self.coarse_head.as_ref().filter(|_| self.two_stage);
-        let mut logits = head_logits(b, &xn, &self.lm_head, coarse, &self.head_t);
-        softcap(&self.cfg, &mut logits);
-        Ok((logits, hidden, None))
+        Ok((self.head.logits(b, &xn), hidden, None))
     }
 
     /// Greedy continuation of `ids` by `n` tokens (the prompt in one call, then one token at a
@@ -1163,99 +1150,6 @@ impl<B: QwenOps> Model<B> {
 /// What one more row of a verification pass costs, of a step (9B: about 3 ms of 66, HISTORY 8.26).
 pub const ROW_COST: f64 = 0.045;
 
-/// Candidates per row of the two-stage head. With the Q2_K copy, 128 let one of the top 20 slip
-/// in 2 of 40 rows of a prompt of random tokens on the 0.8B and the 4B, 256 in 0 and 1, 512 in
-/// none (HISTORY 8.24).
-pub const CANDIDATES: usize = 512;
-
-/// The logits of the rows `x` (final-normed): all of them with `w`, or with a coarse copy the
-/// exact logits of its top [`CANDIDATES`] per row, from the file's rows `t`, and `-inf` elsewhere.
-fn head_logits<B: QwenOps>(
-    b: &mut B,
-    x: &B::Tensor,
-    w: &B::Weight,
-    coarse: Option<&B::Weight>,
-    t: &TensorRef,
-) -> Vec<f32> {
-    let Some(c) = coarse else {
-        let l = b.matmul(x, w);
-        return b.to_host(&l);
-    };
-    let l = b.matmul(x, c);
-    let (mut logits, xh) = b.to_host2(&l, x);
-    let (vocab, k) = (t.shape[0], t.shape[1]);
-    let cands: Vec<Vec<u32>> = logits.chunks(vocab).map(|row| top_ids_fast(row, CANDIDATES)).collect();
-    // (the backend's, from the output matrix it holds, or the host's from the file's rows)
-    let flat: Vec<u32> = cands.iter().flatten().copied().collect();
-    let same = cands.iter().all(|c| c.len() == cands[0].len());
-    let on_backend = if same { b.candidate_logits(x, w, &flat) } else { None };
-    let mut at = 0;
-    for ((row, h), cand) in logits.chunks_mut(vocab).zip(xh.chunks(k)).zip(&cands) {
-        let exact: Vec<f32> = match &on_backend {
-            Some(v) => v[at..at + cand.len()].to_vec(),
-            None => cand.par_iter().map(|&i| crate::ops::dot(&t.row_f32(i as usize), h)).collect(),
-        };
-        at += cand.len();
-        row.fill(f32::NEG_INFINITY);
-        for (&i, v) in cand.iter().zip(exact) {
-            row[i as usize] = v;
-        }
-    }
-    logits
-}
-
-/// [`top_ids`] for long `v`: a threshold from every 32nd value (the `c / 16`-th largest of
-/// them: about `2 c` values above it), then the heap over the values above it only; with fewer
-/// than `c` above, over all of them (the same ids either way).
-fn top_ids_fast(v: &[f32], c: usize) -> Vec<u32> {
-    const STRIDE: usize = 32;
-    let r = c / 16;
-    if r == 0 || v.len() < STRIDE * 4 * c {
-        return top_ids(v, c);
-    }
-    let mut sample: Vec<f32> = v.iter().step_by(STRIDE).copied().collect();
-    let (_, &mut t, _) = sample.select_nth_unstable_by(r, |a, b| b.total_cmp(a));
-    let ids: Vec<u32> = (0..v.len() as u32).filter(|&i| v[i as usize] >= t).collect();
-    if ids.len() < c {
-        return top_ids(v, c);
-    }
-    let vals: Vec<f32> = ids.iter().map(|&i| v[i as usize]).collect();
-    top_ids(&vals, c).into_iter().map(|j| ids[j as usize]).collect()
-}
-
-/// The ids of the `c` largest values of `v` (in no order).
-fn top_ids(v: &[f32], c: usize) -> Vec<u32> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    struct F(f32);
-    impl PartialEq for F {
-        fn eq(&self, o: &Self) -> bool {
-            self.0.total_cmp(&o.0).is_eq()
-        }
-    }
-    impl Eq for F {}
-    impl PartialOrd for F {
-        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(o))
-        }
-    }
-    impl Ord for F {
-        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-            self.0.total_cmp(&o.0)
-        }
-    }
-    let mut heap: BinaryHeap<Reverse<(F, u32)>> = BinaryHeap::with_capacity(c + 1);
-    for (i, &x) in v.iter().enumerate() {
-        if heap.len() < c {
-            heap.push(Reverse((F(x), i as u32)));
-        } else if x > heap.peek().unwrap().0.0.0 {
-            heap.pop();
-            heap.push(Reverse((F(x), i as u32)));
-        }
-    }
-    heap.into_iter().map(|Reverse((_, i))| i).collect()
-}
-
 pub fn argmax(v: &[f32]) -> u32 {
     let mut best = 0;
     for (i, &x) in v.iter().enumerate() {
@@ -1264,13 +1158,6 @@ pub fn argmax(v: &[f32]) -> u32 {
         }
     }
     best as u32
-}
-
-/// Gemma 4's final logit soft-capping, `c * tanh(logits / c)` (none for other models).
-fn softcap(cfg: &Config, logits: &mut [f32]) {
-    if let Some(c) = cfg.gemma.as_ref().map(|g| g.logit_softcap).filter(|&c| c > 0.0) {
-        logits.iter_mut().filter(|v| v.is_finite()).for_each(|v| *v = c * (*v / c).tanh());
-    }
 }
 
 /// Gemma 4's per-layer inputs of the pass's rows (`PerLayerInputs`): `[rows, layers * dim]`,
@@ -1362,29 +1249,5 @@ fn gemma_layers<B: QwenOps>(
             }
             _ => unreachable!("a Gemma 4 layer's MLP"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{top_ids, top_ids_fast};
-
-    #[test]
-    fn top_ids_are_the_largest() {
-        let v: Vec<f32> = (0..1000).map(|i| ((i * 7919) % 1000) as f32).collect();
-        let mut got = top_ids(&v, 10);
-        got.sort_by_key(|&i| std::cmp::Reverse(v[i as usize] as i32));
-        let vals: Vec<f32> = got.iter().map(|&i| v[i as usize]).collect();
-        assert_eq!(vals, (990..1000).rev().map(|x| x as f32).collect::<Vec<_>>());
-        assert_eq!(top_ids(&v[..5], 10).len(), 5);
-    }
-
-    #[test]
-    fn top_ids_fast_picks_the_same() {
-        let v: Vec<f32> = (0..300_000u64).map(|i| ((i * 2654435761) % 1_000_003) as f32).collect();
-        let (mut a, mut b) = (top_ids(&v, 512), top_ids_fast(&v, 512));
-        a.sort();
-        b.sort();
-        assert_eq!(a, b);
     }
 }

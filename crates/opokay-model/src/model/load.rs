@@ -5,7 +5,7 @@
 use anyhow::{Result, ensure};
 use opokay_core::{KvCache, PAGE, TensorRef};
 
-use super::{Ffn, Layer, Mixer, Model, Options, PerLayer, PerLayerInputs, SeqPool, Source};
+use super::{Ffn, Layer, Mixer, Model, Options, OutputHead, PerLayer, PerLayerInputs, SeqPool, Source};
 use crate::backend::{Act, AttnSpec, DeltaNetWeights, MoeWeights, QwenOps};
 use crate::config::{Config, Gemma4, LayerKind, Moe};
 
@@ -274,6 +274,7 @@ impl<B: QwenOps> Model<B> {
         ld.count(head_t);
         let lm_head = ld.b.load_output(head_t)?;
         let head_t = head_t.clone();
+        let softcap = cfg.gemma.as_ref().map_or(0.0, |g| g.logit_softcap);
         let final_norm = ld.vector(&s.norm(&format!("{hf}norm.weight"), "output_norm.weight")?)?;
         let mut layers = Vec::new();
         match &cfg.gemma {
@@ -305,10 +306,7 @@ impl<B: QwenOps> Model<B> {
             backend: b,
             chunk,
             embed,
-            lm_head,
-            head_t,
-            coarse_head: None,
-            two_stage: false,
+            head: OutputHead::new(lm_head, head_t, softcap),
             final_norm,
             layers,
             store,
