@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::backend::QwenOps;
+use crate::backend::Backend;
 use crate::drafts::{Acceptance, DraftPlan, DraftPolicy, Linear};
 use crate::model::{Model, Pending, Piece, ROW_COST, SpecRound, State};
 use crate::sampler::{Draft, Sampler, SamplerConfig};
@@ -93,7 +93,7 @@ struct Active<T> {
     acc: Acceptance,
 }
 
-pub struct Engine<B: QwenOps> {
+pub struct Engine<B: Backend> {
     pub model: Model<B>,
     /// Requests not yet started (no state slot yet).
     queue: VecDeque<(Request, Sink)>,
@@ -146,7 +146,7 @@ impl crate::model::Speculate for Spec<'_> {
     }
 }
 
-impl<B: QwenOps> Engine<B> {
+impl<B: Backend> Engine<B> {
     pub fn new(model: Model<B>, max_active: usize) -> Self {
         Engine {
             model,

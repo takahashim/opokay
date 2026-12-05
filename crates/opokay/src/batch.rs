@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
-use opokay_model::QwenOps;
+use opokay_model::Backend;
 use opokay_model::engine::{Engine, Event, Request};
 
 /// What a request gave: its tokens, and the seconds from its submission to its first token
@@ -75,7 +75,7 @@ struct Call {
 /// engine stepping on this thread for all of them. Returns the items' results in order.
 pub fn run<B, T, R, F>(engine: &mut Engine<B>, items: Vec<T>, workers: usize, work: F) -> Result<Vec<R>>
 where
-    B: QwenOps,
+    B: Backend,
     T: Send,
     R: Send,
     F: Fn(&EngineClient, T) -> R + Sync,
@@ -107,7 +107,7 @@ where
 
 /// The engine's loop: takes the calls as they come, steps while any is in flight, and
 /// answers each when its requests are done; ends when no client is left.
-fn drive<B: QwenOps>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
+fn drive<B: Backend>(engine: &mut Engine<B>, rx: Receiver<Asks>) -> Result<()> {
     let (etx, erx) = channel::<(usize, usize, Event)>();
     let mut calls: HashMap<usize, Call> = HashMap::new();
     let mut next = 0usize;

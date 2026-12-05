@@ -6,17 +6,17 @@ use anyhow::{Context, Result, ensure};
 use opokay_core::{KvCache, PAGE, TensorRef};
 
 use super::{Ffn, Layer, Mixer, Model, Options, OutputHead, PerLayer, PerLayerInputs, SeqPool, Source};
-use crate::backend::{Act, AttnSpec, DeltaNetWeights, MoeWeights, QwenOps};
+use crate::backend::{Act, AttnSpec, Backend, DeltaNetWeights, MoeWeights};
 use crate::config::{Config, Gemma4, LayerKind, Moe};
 
 /// Puts tensors into a backend and counts the bytes of the matrices among them.
-struct Loader<'a, B: QwenOps> {
+struct Loader<'a, B: Backend> {
     s: &'a Source,
     b: &'a mut B,
     bytes: usize,
 }
 
-impl<B: QwenOps> Loader<'_, B> {
+impl<B: Backend> Loader<'_, B> {
     fn count(&mut self, t: &TensorRef) {
         self.bytes += t.bytes().len();
     }
@@ -264,7 +264,7 @@ impl<B: QwenOps> Loader<'_, B> {
     }
 }
 
-impl<B: QwenOps> Model<B> {
+impl<B: Backend> Model<B> {
     pub(super) fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
         let mut ld = Loader { s: &s, b: &mut b, bytes: 0 };
         let hf = if cfg.is_qwen2() { "model." } else { "model.language_model." };

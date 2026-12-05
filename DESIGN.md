@@ -54,7 +54,7 @@ gemv2 のスカラーのカーネルで重みの行を id で引いて GPU で�
 行ごとのカーネルの約 2 倍、HISTORY 8.92、8.93。Gemma 4 の窓つきの層とヘッド 512 の全文の層も、HISTORY 8.97)。
 gemv2 の GLU も `act(gate) * up` を書く (SiLU と GELU。E4B のデコードの GELU は別の `gelu_glu` をやめた、HISTORY 8.110)。
 Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d, w)) * scale`、続けて次の層の入力の norm) は
-`QwenOps::add_normed_scaled` で、Apple の GPU では 1 つの MSL のカーネル (`add_norm_scale_msl`。rmsnorm、add、scale、rmsnorm の
+`GemmaOps::add_normed_scaled` で、Apple の GPU では 1 つの MSL のカーネル (`add_norm_scale_msl`。rmsnorm、add、scale、rmsnorm の
 4 つと同じ演算を同じ順で行い、ビット単位で同じ。1 層 6 回のディスパッチが 2 回、HISTORY 8.110)。
 
 ### 1.2 モデル
@@ -86,11 +86,11 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   (`Mixer::Attn` の `AttnSpec`、`Ffn::Gemma`)。GGUF からだけ読む。
 - **Gemma 4 E4B** (google の QAT Q4_0 GGUF、5.15 GB、HISTORY 8.94): 42 層、hidden 2560、q 8、KV 2、窓 512 の局所の層 5 つごとに
   全文の層 (V は K と別)。FFN は密な GELU の MLP だけ (`Ffn::GemmaDense`)。層 24〜41 は K と V を持たず、局所の層は層 22 の、
-  全文の層は層 23 の KV を読む (`Gemma4::kv_source`、`QwenOps::attention_shared`。KV の領域は 24 層分)。層ごとの入力
+  全文の層は層 23 の KV を読む (`Gemma4::kv_source`、`GemmaOps::attention_shared`。KV の領域は 24 層分)。層ごとの入力
   (トークンの表 `per_layer_token_embd` の行と、埋め込みの射影を足した 42 x 256 の値) を、各層が MLP の後で
   `x += rmsnorm(proj · (gelu(inp_gate · x) * 入力), post_norm)` と使う (`PerLayerInputs`、`PerLayer`)。表 (Q6_K、2.3 GB) は GPU に
   載せず、パスの行をホストで展開して送る (`Weight::Lookup`。読み込み時に別のスレッドで表のページを読んでおく、HISTORY 8.97)。KV を書かない層 24 以降は logits の要る行だけを通し、プリフィルの
-  途中のパスでは飛ばす (HISTORY 8.95)。KV を持つ最後の層 (層 23) も、全行では K と V を書くだけ (`QwenOps::store_kv`) で、
+  途中のパスでは飛ばす (HISTORY 8.95)。KV を持つ最後の層 (層 23) も、全行では K と V を書くだけ (`GemmaOps::store_kv`) で、
   attention と MLP は logits の要る行だけ (自分の KV を `attention_shared` で読む。プリフィル 4,096 で 5〜7%、HISTORY 8.99)。チャットは 26B-A4B と同じ形式で、思考なしのときの空の思考チャンネルだけ GGUF の
   テンプレートに従う (E4B は付けない、`Gemma4::empty_thought`)。greedy の出力は llama.cpp と一字一句同じ (6 つのプロンプト)。
   M2 でプリフィル 512 / 4,096 が 542〜552 / 532〜538 tok/s (llama.cpp 531〜537 / 447〜466、HISTORY 8.99)、デコードは 1 トークン 42.1 ms
@@ -140,6 +140,9 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   `load_embedding`、`load_vector`)、状態の置き場 (`new_store`、`clear_slot`、`copy_slot`、`restore_checkpoint`、`copy_kv_page`)、
   パス (`begin_pass`、`embed`、`rmsnorm`、`add_rmsnorm`、`matmul`、`matmul_glu`、`select_rows`、`deltanet`、
   `gated_attention` (q の幅でゲートの有無、q / k の norm は `Option`)、`add_bias`、`moe`、`to_host`)。テンソルは行優先の f32。
+  Gemma 4 だけが使う演算は `GemmaOps: QwenOps` に分ける (層ごとの入力の `load_lookup` と `lookup`、norm の組み合わせ
+  `add_normed_rmsnorm`、`add_normed_scaled`、`gemma_tail`、GELU の MLP の `mlp_gelu_glu`、`attention`、`store_kv`、
+  `attention_shared`)。`Model<B>` が求めるのは両方 (`Backend`、両方を実装した型に自動で付く)。
 - `Model<B>` (`model.rs`) が重みを持ち層を回す。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
   連結して 1 本の行列にする (ファイルの型のまま)。MoE の層 (`Ffn::Moe`、`MoeWeights`) は、ルーターと共有エキスパートのゲートを
   `[experts + 1, hidden]` に、エキスパートの gate と up をエキスパートごとに `[gate_e; up_e]` と並べた 1 本の行列

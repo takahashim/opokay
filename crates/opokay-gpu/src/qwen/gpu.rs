@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 use opokay_core::{PAGE, Quant, TensorRef};
 use opokay_model::{
-    Act, AttnSpec, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
+    Act, AttnSpec, Config, DeltaNetWeights, GemmaOps, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
 };
 
 use super::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES, recurrence_cols};
@@ -216,8 +216,8 @@ fn attn_dec(
 }
 
 impl QwenGpu {
-    /// [`QwenOps::attention`], or without `kv` (the layer's K projection, V projection and K
-    /// norm) [`QwenOps::attention_shared`]: the queries attend to what is in `layer`'s arena.
+    /// [`GemmaOps::attention`], or without `kv` (the layer's K projection, V projection and K
+    /// norm) [`GemmaOps::attention_shared`]: the queries attend to what is in `layer`'s arena.
     fn attend(
         &mut self,
         store: &mut QwenStore,
@@ -426,10 +426,6 @@ impl QwenOps for QwenGpu {
         self.gpu.load_embedding(t)
     }
 
-    fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
-        self.gpu.load_lookup(t)
-    }
-
     fn stored_bytes(&self, w: &Weight) -> usize {
         match w {
             Weight::Matrix(m) => m.stored_bytes(),
@@ -564,16 +560,8 @@ impl QwenOps for QwenGpu {
         self.gpu.embed(table)
     }
 
-    fn lookup(&mut self, table: &Weight) -> Tensor {
-        self.gpu.lookup(table)
-    }
-
     fn reshape(&mut self, x: Tensor, cols: usize) -> Tensor {
         self.gpu.reshape(x, cols)
-    }
-
-    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
-        self.gpu.gelu_mul_cols(a, p, off)
     }
 
     fn rmsnorm(&mut self, x: &Tensor, w: &Weight, eps: f32) -> Tensor {
@@ -588,37 +576,8 @@ impl QwenOps for QwenGpu {
         self.gpu.norm2(x, w1, w2, eps)
     }
 
-    fn add_normed_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, wd: &Weight, w: &Weight, eps: f32) -> Tensor {
-        self.gpu.add_norm(x, d, wd, 1.0, w, 1.0, eps)
-    }
-
-    fn gemma_tail(
-        &mut self,
-        x: &mut Tensor,
-        m: &Tensor,
-        e: &Tensor,
-        ws: (&Weight, &Weight, &Weight),
-        scale: f32,
-        next: Option<&Weight>,
-        eps: f32,
-    ) -> Option<Tensor> {
-        self.gpu.gemma_tail(x, m, e, ws, scale, next, eps)
-    }
-
     fn add_assign(&mut self, x: &mut Tensor, d: &Tensor) {
         self.gpu.add_assign(x, d)
-    }
-
-    fn add_normed_scaled(
-        &mut self,
-        x: &mut Tensor,
-        d: &Tensor,
-        wd: &Weight,
-        scale: f32,
-        next: Option<&Weight>,
-        eps: f32,
-    ) -> Option<Tensor> {
-        self.gpu.add_norm_scale(x, d, wd, scale, next, eps)
     }
 
     fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
@@ -627,10 +586,6 @@ impl QwenOps for QwenGpu {
 
     fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         self.gpu.matmul_glu(x, w)
-    }
-
-    fn mlp_gelu_glu(&mut self, x: &Tensor, gate_up: &Weight, down: &Weight) -> Tensor {
-        self.gpu.mlp_gelu_glu(x, gate_up, down)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -673,81 +628,6 @@ impl QwenOps for QwenGpu {
 
     fn scale(&mut self, x: &mut Tensor, s: f32) {
         self.gpu.scale(x, s)
-    }
-
-    fn attention(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        q: &Tensor,
-        k: &Tensor,
-        v: Option<&Tensor>,
-        q_norm: &Weight,
-        k_norm: &Weight,
-    ) -> Tensor {
-        self.attend(store, layer, spec, q, q_norm, Some((k, v, k_norm)))
-    }
-
-    fn store_kv(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        k: &Tensor,
-        v: Option<&Tensor>,
-        k_norm: &Weight,
-    ) {
-        // (`attend`'s preparation without query heads: its K and V workgroups alone, the
-        // queries' bindings filled by what they do not read)
-        let c = &store.cfg;
-        let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
-        let rope = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
-            _ => (&store.rope, c.rotary_dim / 2),
-        };
-        let mut g = self.gpu.g();
-        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
-        let rows = g.meta_buf(MetaBuf::Rows);
-        let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
-        let none = g.tensor(1, 1);
-        g.dispatch(
-            KernelId::GmPrep { f16: store.kv.f16 },
-            &[
-                none.buf(),
-                &kc,
-                &vc,
-                k.buf(),
-                k.buf(),
-                v.unwrap_or(k).buf(),
-                vector(k_norm),
-                vector(k_norm),
-                rope.0,
-                &rows,
-            ],
-            &[
-                0,
-                nkv as u32,
-                hd as u32,
-                c.rms_norm_eps.to_bits(),
-                rope.1 as u32,
-                store.max_pos as u32,
-                c.kv_dim() as u32,
-                v.is_some() as u32,
-            ],
-            (nkv as u32, k.rows as u32),
-        );
-    }
-
-    fn attention_shared(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        q: &Tensor,
-        q_norm: &Weight,
-    ) -> Tensor {
-        self.attend(store, layer, spec, q, q_norm, None)
     }
 
     fn deltanet(
@@ -993,5 +873,118 @@ impl QwenOps for QwenGpu {
 
     fn to_host2(&mut self, a: &Tensor, b: &Tensor) -> (Vec<f32>, Vec<f32>) {
         self.gpu.to_host2(a, b)
+    }
+}
+
+impl GemmaOps for QwenGpu {
+    fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
+        self.gpu.load_lookup(t)
+    }
+    fn lookup(&mut self, table: &Weight) -> Tensor {
+        self.gpu.lookup(table)
+    }
+    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        self.gpu.gelu_mul_cols(a, p, off)
+    }
+    fn add_normed_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, wd: &Weight, w: &Weight, eps: f32) -> Tensor {
+        self.gpu.add_norm(x, d, wd, 1.0, w, 1.0, eps)
+    }
+    fn gemma_tail(
+        &mut self,
+        x: &mut Tensor,
+        m: &Tensor,
+        e: &Tensor,
+        ws: (&Weight, &Weight, &Weight),
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        self.gpu.gemma_tail(x, m, e, ws, scale, next, eps)
+    }
+    fn add_normed_scaled(
+        &mut self,
+        x: &mut Tensor,
+        d: &Tensor,
+        wd: &Weight,
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        self.gpu.add_norm_scale(x, d, wd, scale, next, eps)
+    }
+    fn mlp_gelu_glu(&mut self, x: &Tensor, gate_up: &Weight, down: &Weight) -> Tensor {
+        self.gpu.mlp_gelu_glu(x, gate_up, down)
+    }
+    fn attention(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Tensor,
+        k: &Tensor,
+        v: Option<&Tensor>,
+        q_norm: &Weight,
+        k_norm: &Weight,
+    ) -> Tensor {
+        self.attend(store, layer, spec, q, q_norm, Some((k, v, k_norm)))
+    }
+    fn store_kv(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        k: &Tensor,
+        v: Option<&Tensor>,
+        k_norm: &Weight,
+    ) {
+        // (`attend`'s preparation without query heads: its K and V workgroups alone, the
+        // queries' bindings filled by what they do not read)
+        let c = &store.cfg;
+        let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
+        let rope = match (&store.rope_global, global_rope) {
+            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
+            _ => (&store.rope, c.rotary_dim / 2),
+        };
+        let mut g = self.gpu.g();
+        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
+        let rows = g.meta_buf(MetaBuf::Rows);
+        let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
+        let none = g.tensor(1, 1);
+        g.dispatch(
+            KernelId::GmPrep { f16: store.kv.f16 },
+            &[
+                none.buf(),
+                &kc,
+                &vc,
+                k.buf(),
+                k.buf(),
+                v.unwrap_or(k).buf(),
+                vector(k_norm),
+                vector(k_norm),
+                rope.0,
+                &rows,
+            ],
+            &[
+                0,
+                nkv as u32,
+                hd as u32,
+                c.rms_norm_eps.to_bits(),
+                rope.1 as u32,
+                store.max_pos as u32,
+                c.kv_dim() as u32,
+                v.is_some() as u32,
+            ],
+            (nkv as u32, k.rows as u32),
+        );
+    }
+    fn attention_shared(
+        &mut self,
+        store: &mut QwenStore,
+        layer: usize,
+        spec: &AttnSpec,
+        q: &Tensor,
+        q_norm: &Weight,
+    ) -> Tensor {
+        self.attend(store, layer, spec, q, q_norm, None)
     }
 }

@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use opokay_core::{PAGE, TensorRef, kv};
 use rayon::prelude::*;
 
-use crate::backend::{Act, AttnSpec, DeltaNetWeights, MoeWeights, Pass, QwenOps};
+use crate::backend::{Act, AttnSpec, DeltaNetWeights, GemmaOps, MoeWeights, Pass, QwenOps};
 use crate::config::{Config, DeltaNet};
 use crate::ops::{Mat, dot, gelu, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
 
@@ -235,13 +235,6 @@ impl QwenOps for Cpu {
         tensor(x.data.len() / cols, cols, x.data)
     }
 
-    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
-        assert!(a.rows == p.rows && off + a.cols <= p.cols);
-        for (ar, pr) in a.data.chunks_mut(a.cols).zip(p.data.chunks(p.cols)) {
-            ar.iter_mut().zip(&pr[off..]).for_each(|(x, &y)| *x = gelu(*x) * y);
-        }
-    }
-
     fn add_assign(&mut self, x: &mut Tensor, d: &Tensor) {
         assert_eq!((x.rows, x.cols), (d.rows, d.cols));
         x.data.iter_mut().zip(&d.data).for_each(|(a, &b)| *a += b);
@@ -430,6 +423,18 @@ impl QwenOps for Cpu {
         tensor(t, nh * hd, heads.concat())
     }
 
+    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
+        x.data.clone()
+    }
+}
+
+impl GemmaOps for Cpu {
+    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
+        assert!(a.rows == p.rows && off + a.cols <= p.cols);
+        for (ar, pr) in a.data.chunks_mut(a.cols).zip(p.data.chunks(p.cols)) {
+            ar.iter_mut().zip(&pr[off..]).for_each(|(x, &y)| *x = gelu(*x) * y);
+        }
+    }
     fn attention(
         &mut self,
         store: &mut Store,
@@ -443,7 +448,6 @@ impl QwenOps for Cpu {
     ) -> Tensor {
         self.attend(store, layer, spec, q_all, q_norm, Some((k_all, v_all, k_norm)))
     }
-
     fn store_kv(
         &mut self,
         store: &mut Store,
@@ -455,7 +459,6 @@ impl QwenOps for Cpu {
     ) {
         self.write_kv(store, layer, spec, k, v, k_norm);
     }
-
     fn attention_shared(
         &mut self,
         store: &mut Store,
@@ -466,14 +469,10 @@ impl QwenOps for Cpu {
     ) -> Tensor {
         self.attend(store, layer, spec, q, q_norm, None)
     }
-
-    fn to_host(&mut self, x: &Tensor) -> Vec<f32> {
-        x.data.clone()
-    }
 }
 
 impl Cpu {
-    /// [`QwenOps::attention`], or without `kv` [`QwenOps::attention_shared`].
+    /// [`GemmaOps::attention`], or without `kv` [`GemmaOps::attention_shared`].
     fn attend(
         &mut self,
         store: &mut Store,

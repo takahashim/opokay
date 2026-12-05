@@ -493,7 +493,7 @@ impl GpuBackend {
     pub fn add_then_norm(&mut self, x: &mut Tensor, d: &Tensor, w: &Weight, eps: f32) -> Tensor {
         self.g().add_then_norm(x, d, w, eps)
     }
-    /// The end of a Gemma 4 layer (see `opokay_model::QwenOps::gemma_tail`).
+    /// The end of a Gemma 4 layer (see `opokay_model::GemmaOps::gemma_tail`).
     #[allow(clippy::too_many_arguments)]
     pub fn gemma_tail(
         &mut self,
@@ -508,7 +508,7 @@ impl GpuBackend {
         self.g().gemma_tail(x, m, e, ws, scale, next, eps)
     }
     /// `x = (x + rmsnorm(d, w)) * scale`, and with `next` returns `rmsnorm(x, next)` (see
-    /// `opokay_model::QwenOps::add_normed_scaled`).
+    /// `opokay_model::GemmaOps::add_normed_scaled`).
     pub fn add_norm_scale(
         &mut self,
         x: &mut Tensor,

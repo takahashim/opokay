@@ -1,4 +1,4 @@
-//! The qwen35 forward pass over any [`QwenOps`] backend, and loading its weights.
+//! The qwen35 forward pass over any [`Backend`], and loading its weights.
 //!
 //! One forward call takes consecutive tokens of one sequence, starting at `State::pos`, and
 //! returns the logits of the last token (or of all of them). What the sequence carries
@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
+use crate::backend::{AttnSpec, Backend, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
@@ -47,7 +47,7 @@ enum Mixer<W> {
         /// Qwen2's biases of q, k and v.
         bias: Option<[W; 3]>,
     },
-    /// Gemma 4's attention (`QwenOps::attention`): no output gate; `v` absent in 26B-A4B's
+    /// Gemma 4's attention (`GemmaOps::attention`): no output gate; `v` absent in 26B-A4B's
     /// global layers (the keys' projection serves). `kv`: the layer's own K projection and its
     /// norm, or (E2B, E4B's last layers) the layer whose K and V it reads.
     Attn { spec: AttnSpec, q: W, kv: Result<(W, W), usize>, v: Option<W>, o: W, q_norm: W },
@@ -150,7 +150,7 @@ impl Default for Options {
     }
 }
 
-pub struct Model<B: QwenOps> {
+pub struct Model<B: Backend> {
     pub cfg: Config,
     pub backend: B,
     /// The most rows of one pass: longer inputs are fed in pieces of this many tokens
@@ -309,7 +309,7 @@ impl Model<Cpu> {
     }
 }
 
-impl<B: QwenOps> Model<B> {
+impl<B: Backend> Model<B> {
     /// A model from an HF checkpoint directory (`config.json` and safetensors) or a GGUF file.
     pub fn load(path: &Path, backend: B, opts: Options) -> Result<Self> {
         Self::load_with(path, backend, opts, None)
@@ -1166,7 +1166,7 @@ pub fn argmax(v: &[f32]) -> u32 {
 /// Gemma 4's per-layer inputs of the pass's rows (`PerLayerInputs`): `[rows, layers * dim]`,
 /// every layer's side by side. `x`: the scaled embeddings; `eps`: the model's times the hidden
 /// size (the projection is normed as it is, not divided by `sqrt(hidden)` first).
-fn per_layer_inputs<B: QwenOps>(
+fn per_layer_inputs<B: Backend>(
     b: &mut B,
     p: &PerLayerInputs<B::Weight>,
     x: &B::Tensor,
@@ -1186,9 +1186,9 @@ fn per_layer_inputs<B: QwenOps>(
 /// Gemma 4's layers `layers` (the model's from its layer `first` on) on `x` (the scaled
 /// embeddings, or the output of the layer before), which becomes the last one's output.
 /// `per_layer`: the rows' per-layer inputs and their width (E2B, E4B). `stored`: the first
-/// layer's K and V of these rows are in its arena already ([`QwenOps::store_kv`]).
+/// layer's K and V of these rows are in its arena already ([`GemmaOps::store_kv`](crate::GemmaOps::store_kv)).
 #[allow(clippy::too_many_arguments)]
-fn gemma_layers<B: QwenOps>(
+fn gemma_layers<B: Backend>(
     b: &mut B,
     store: &mut B::Store,
     layers: &[Layer<B::Weight>],
