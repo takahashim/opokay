@@ -406,7 +406,7 @@ fn mtp_drafts_and_speculation_match() {
 
     fn speculative<B: QwenOps>(m: Model<B>, ids: &[u32], n: usize) -> (Vec<u32>, Model<B>) {
         let mut e = Engine::new(m, 1);
-        e.drafts = 2;
+        e.policy.drafts = 2;
         let (tx, rx) = std::sync::mpsc::channel();
         let req =
             Request { prompt: ids.to_vec(), sampler: SamplerConfig::greedy(), max_new: n, stop: vec![], keep: None };
@@ -453,7 +453,7 @@ fn speculation_of_many_sequences_matches() {
         let chunk0 = m.chunk;
         m.chunk = chunk;
         let mut e = Engine::new(m, 2);
-        e.drafts = 3;
+        e.policy.drafts = 3;
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, p) in prompts.iter().enumerate() {
             let req =
@@ -466,10 +466,10 @@ fn speculation_of_many_sequences_matches() {
         }
         eprintln!(
             "{name}, chunk {chunk}: speculative rounds by sequences {:?}, passes with a prompt's piece {}",
-            e.rounds_of, e.mixed_passes
+            e.stats.rounds_of, e.stats.mixed_passes
         );
-        assert!(e.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
-        assert!(e.mixed_passes > 0, "a prompt's piece in a round's pass");
+        assert!(e.stats.rounds_of.get(2).is_some_and(|&r| r > 0), "rounds of two sequences");
+        assert!(e.stats.mixed_passes > 0, "a prompt's piece in a round's pass");
         let mut m = e.model;
         m.chunk = chunk0;
         let mut toks = vec![Vec::new(); prompts.len()];

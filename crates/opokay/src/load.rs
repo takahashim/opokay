@@ -108,10 +108,10 @@ fn engine<B: QwenOps>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<E
         }
     );
     let mut e = Engine::new(model, a.slots);
-    e.drafts = a.drafts;
-    e.adaptive = !a.fixed_drafts;
-    e.sampled_drafts = !a.argmax_drafts;
-    e.context_drafts = a.context_drafts;
+    e.policy.drafts = a.drafts;
+    e.policy.adaptive = !a.fixed_drafts;
+    e.policy.sampled = !a.argmax_drafts;
+    e.policy.context_drafts = a.context_drafts;
     e.mix = match a.mix {
         crate::Mix::Auto => !e.model.is_moe(),
         crate::Mix::On => true,
