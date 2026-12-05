@@ -71,19 +71,34 @@ impl Store {
 #[derive(Default)]
 pub struct Cpu {
     pass: Pass,
-    /// Round the embedding rows to bf16 where the GPU backend does (it keeps a table that is
-    /// not Q4_K as bf16: `TensorRef::embedding_kept_as_q4k`), for a comparison with it. Gemma 4
-    /// amplifies a difference in its input layer by layer: without this the CPU and the GPU
-    /// differ by 1.6e-3 in the embeddings, and by 5.6e-2 in the logits after a few tokens
-    /// of E4B against 1.6e-2 with it. Set before loading.
-    pub gpu_embedding: bool,
-    /// (set by `load_embedding`)
+    /// How the rows of the embedding table are read.
+    embedding: EmbeddingRows,
+    /// The loaded table's rows are rounded to bf16 (by `embedding` and the table's format).
     round_embedding: bool,
+}
+
+/// How [`Cpu`] reads the rows of the embedding table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EmbeddingRows {
+    /// As the file has them.
+    #[default]
+    Exact,
+    /// Rounded to bf16 where the GPU backend rounds them (it keeps a table that is not Q4_K as
+    /// bf16: `TensorRef::embedding_kept_as_q4k`), for a comparison with it. Gemma 4 amplifies a
+    /// difference in its input layer by layer: without this the CPU and the GPU differ by
+    /// 1.6e-3 in the embeddings, and by 5.6e-2 in the logits after a few tokens of E4B against
+    /// 1.6e-2 with it (HISTORY 8.108).
+    LikeGpu,
 }
 
 impl Cpu {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A CPU backend that reads the embedding's rows as `embedding` says.
+    pub fn with_embedding(embedding: EmbeddingRows) -> Self {
+        Cpu { embedding, ..Self::default() }
     }
 }
 
@@ -111,7 +126,7 @@ impl QwenOps for Cpu {
     }
 
     fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
-        self.round_embedding = self.gpu_embedding && !t.embedding_kept_as_q4k();
+        self.round_embedding = self.embedding == EmbeddingRows::LikeGpu && !t.embedding_kept_as_q4k();
         self.load_matrix(t)
     }
 

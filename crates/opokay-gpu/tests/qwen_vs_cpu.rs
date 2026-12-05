@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use opokay_core::Quant;
 use opokay_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
-use opokay_model::{Cpu, Model, Options, QwenOps, argmax};
+use opokay_model::{Cpu, EmbeddingRows, Model, Options, QwenOps, argmax};
 
 fn model_path() -> Option<PathBuf> {
     match std::env::var("OPOKAY_QWEN35") {
@@ -61,9 +61,7 @@ fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
     backend.kv_f16 = kv_f16();
     let g = Model::load(&path, backend, opts).unwrap();
     // (the GPU keeps an embedding table that is not Q4_K as bf16: the CPU rounds its rows the same)
-    let mut cpu = Cpu::new();
-    cpu.gpu_embedding = true;
-    let c = Model::load(&path, cpu, opts).unwrap();
+    let c = Model::load(&path, Cpu::with_embedding(EmbeddingRows::LikeGpu), opts).unwrap();
     eprintln!("{} on {}", path.display(), g.backend.name());
     Some((g, c, gguf || tuned() || kv_f16()))
 }

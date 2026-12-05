@@ -491,6 +491,6 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、
   8.47)。KV ヘッドを共有する q ヘッドで K と V の読み込みを分け合う余地がある (プリフィルの話。デコードと検証は 8.79 で分け合う)。
   35B-A3B の MTP 層。
-  Gemma 4 の画像入力。Gemma 4 は入力の丸めの違いが層ごとに広がるので、`qwen_vs_cpu` の CPU は GPU と同じに埋め込みを bf16 に丸める (`Cpu::gpu_embedding`、E4B で通る、HISTORY 8.108。HISTORY 8.39、8.40)。
+  Gemma 4 の画像入力。Gemma 4 は入力の丸めの違いが層ごとに広がるので、`qwen_vs_cpu` の CPU は GPU と同じに埋め込みを bf16 に丸める (`Cpu::with_embedding(EmbeddingRows::LikeGpu)`、E4B で通る、HISTORY 8.108。HISTORY 8.39、8.40)。
 - IQ4_XS の MTP つきのチャット (検証は複数行の GEMV) が Q4_K_S より遅いという 8.27 の記録は、8.90 の後に測り直していない
   (プリフィルは 8.90 で Q4_K_S より速くなった)。
