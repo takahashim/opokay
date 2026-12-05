@@ -179,8 +179,6 @@ pub struct Model<B: QwenOps> {
     mtp: Option<Mtp<B::Weight>>,
     /// The KV layer of the MTP head (after those of the full-attention layers).
     mtp_full: usize,
-    /// The next pass keeps the DeltaNet state after each row (`Model::verify`).
-    ckpt_next: bool,
     /// Sequences generating at once (`Options::slots`): with the MTP head, up to
     /// [`SPEC_SEQS`] of them verify their drafts in one pass.
     seqs: usize,
@@ -215,6 +213,17 @@ pub struct Forward {
 /// What a pass returns: the logits of the rows asked for, with `trace` every layer's input
 /// (and the final norm's output), and with `keep_h` the final-normed hidden states.
 type PassOut<T> = (Vec<f32>, Vec<Vec<f32>>, Option<T>);
+
+/// What a forward pass keeps besides the logits of the rows asked for.
+#[derive(Clone, Copy, Default)]
+struct PassOpts {
+    /// Every layer's input and the final norm's output (and no layer is skipped).
+    trace: bool,
+    /// The final norm's output of every row (the MTP head and a piece's hidden rows read it).
+    keep_h: bool,
+    /// The DeltaNet state after each row, for a rollback ([`Model::verify`]).
+    ckpt: bool,
+}
 
 /// What a speculative round ([`Model::spec_round`]) asks of the sampler.
 pub trait Speculate {
@@ -653,7 +662,6 @@ impl<B: QwenOps> Model<B> {
             max_snapshots: opts.snapshots,
             mtp: None,
             mtp_full: 0,
-            ckpt_next: false,
             seqs: opts.slots.max(1),
             clock: 0,
             weight_bytes: weight_bytes.get(),
@@ -836,7 +844,7 @@ impl<B: QwenOps> Model<B> {
     /// final-normed hidden states of every row (the MTP head's input).
     pub fn forward_hidden(&mut self, st: &mut State, ids: &[u32], rows: &[usize]) -> Result<(Vec<f32>, B::Tensor)> {
         ensure!(!ids.is_empty() && ids.len() <= self.chunk, "a pass of 1..=chunk tokens");
-        let (logits, _, h) = self.pass(&mut [(st, ids)], rows, false, true)?;
+        let (logits, _, h) = self.pass(&mut [(st, ids)], rows, PassOpts { keep_h: true, ..PassOpts::default() })?;
         Ok((logits, h.expect("kept")))
     }
 
@@ -970,10 +978,8 @@ impl<B: QwenOps> Model<B> {
         let runs = items.len() + usize::from(piece.is_some());
         ensure!(runs <= self.spec_seqs(), "verify at most {} sequences at once", self.spec_seqs());
         let vrows: usize = items.iter().map(|(_, ids)| ids.len()).sum();
-        self.ckpt_next = true;
-        let r = self.pass_with(items, piece, (0..vrows).collect(), true);
-        self.ckpt_next = false;
-        let (logits, h, out) = r?;
+        let opts = PassOpts { keep_h: true, ckpt: true, ..PassOpts::default() };
+        let (logits, h, out) = self.pass_with(items, piece, (0..vrows).collect(), opts)?;
         Ok((logits, h.expect("kept"), out))
     }
 
@@ -987,11 +993,11 @@ impl<B: QwenOps> Model<B> {
         items: &mut [(&mut State, &[u32])],
         piece: Option<Piece<'_>>,
         mut out: Vec<usize>,
-        keep_h: bool,
+        opts: PassOpts,
     ) -> Result<(Vec<f32>, Option<B::Tensor>, Option<PieceOut<B::Tensor>>)> {
         let base: usize = items.iter().map(|(_, ids)| ids.len()).sum();
         let Some(piece) = piece else {
-            let (logits, _, h) = self.pass(items, &out, false, keep_h)?;
+            let (logits, _, h) = self.pass(items, &out, opts)?;
             return Ok((logits, h, None));
         };
         let n = piece.ids.len();
@@ -1003,13 +1009,13 @@ impl<B: QwenOps> Model<B> {
         let hidden = piece.hidden;
         let mut all: Vec<(&mut State, &[u32])> = items.iter_mut().map(|(s, ids)| (&mut **s, *ids)).collect();
         all.push((piece.st, piece.ids));
-        let (mut logits, _, h) = self.pass(&mut all, &out, false, keep_h || hidden)?;
+        let (mut logits, _, h) = self.pass(&mut all, &out, PassOpts { keep_h: opts.keep_h || hidden, ..opts })?;
         let pl = if piece.logits { logits.split_off(n_out * self.cfg.vocab_size) } else { Vec::new() };
         let ph = match (&h, hidden) {
             (Some(h), true) => Some(self.backend.select_rows(h, &(base..base + n).collect::<Vec<_>>())),
             _ => None,
         };
-        Ok((logits, if keep_h { h } else { None }, Some(PieceOut { logits: pl, h: ph })))
+        Ok((logits, if opts.keep_h { h } else { None }, Some(PieceOut { logits: pl, h: ph })))
     }
 
     /// Keeps the first `keep` of the `n` tokens of the last [`Model::verify`] of `st`: the
@@ -1191,10 +1197,8 @@ impl<B: QwenOps> Model<B> {
         let vocab = self.cfg.vocab_size;
         let ids: Vec<u32> = std::iter::once(last).chain(given.iter().copied()).collect();
         let n = ids.len();
-        self.ckpt_next = true;
-        let r = self.pass(&mut [(&mut *st, &ids[..])], &(0..n).collect::<Vec<_>>(), false, false);
-        self.ckpt_next = false;
-        let (logits, _, _) = r?;
+        let opts = PassOpts { ckpt: true, ..PassOpts::default() };
+        let (logits, _, _) = self.pass(&mut [(&mut *st, &ids[..])], &(0..n).collect::<Vec<_>>(), opts)?;
         let mut out = Vec::with_capacity(n);
         for j in 0..n {
             let d = given.get(j).map(|&t| Draft::one_hot(t));
@@ -1331,7 +1335,8 @@ impl<B: QwenOps> Model<B> {
         let rows: Vec<usize> = if all_logits { (0..t).collect() } else { vec![t - 1] };
         if trace {
             // (the traced activations are of one pass)
-            let (logits, hidden, _) = self.pass(&mut [(st, ids)], &rows, true, false)?;
+            let (logits, hidden, _) =
+                self.pass(&mut [(st, ids)], &rows, PassOpts { trace: true, ..PassOpts::default() })?;
             return Ok(Forward { rows: rows.len(), logits, hidden });
         }
         let logits = self.forward_rows(st, ids, &rows)?;
@@ -1346,7 +1351,7 @@ impl<B: QwenOps> Model<B> {
         for start in (0..ids.len()).step_by(self.chunk.max(1)) {
             let end = (start + self.chunk).min(ids.len());
             let out: Vec<usize> = rows.iter().filter(|&&r| (start..end).contains(&r)).map(|&r| r - start).collect();
-            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, false, false)?.0);
+            logits.extend(self.pass(&mut [(&mut *st, &ids[start..end])], &out, PassOpts::default())?.0);
         }
         Ok(logits)
     }
@@ -1371,7 +1376,7 @@ impl<B: QwenOps> Model<B> {
             end += ids.len();
             last.push(end - 1);
         }
-        let (logits, _, out) = self.pass_with(items, piece, last, false)?;
+        let (logits, _, out) = self.pass_with(items, piece, last, PassOpts::default())?;
         Ok((logits.chunks(self.cfg.vocab_size).map(<[f32]>::to_vec).collect(), out))
     }
 
@@ -1381,9 +1386,9 @@ impl<B: QwenOps> Model<B> {
         &mut self,
         items: &mut [(&mut State, &[u32])],
         out: &[usize],
-        trace: bool,
-        keep_h: bool,
+        opts: PassOpts,
     ) -> Result<PassOut<B::Tensor>> {
+        let PassOpts { trace, keep_h, ckpt } = opts;
         let eps = self.cfg.rms_norm_eps;
         let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
         let mut copies = Vec::new();
@@ -1401,7 +1406,7 @@ impl<B: QwenOps> Model<B> {
         for c in copies {
             b.copy_kv_page(&mut self.store, c.src, c.dst);
         }
-        let pass = Pass { meta: rows.meta, slot, ckpt: self.ckpt_next };
+        let pass = Pass { meta: rows.meta, slot, ckpt };
         b.begin_pass(&pass);
 
         let mut x = b.embed(&self.embed);
