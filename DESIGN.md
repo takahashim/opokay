@@ -52,6 +52,10 @@ gemv2 のスカラーのカーネルで重みの行を id で引いて GPU で�
 4 行から同じ順の行列) で、1 行の読み出しが Q8_0 と同じ 85〜90 GB/s (HISTORY 8.97)。16x16 の行列コアが無いので、17 行以上の
 パスの attention は Metal の 8x8 の simdgroup 行列で MSL のカーネル (`qw_attn_msl_*`、0.8B の 16,384 トークンのプリフィルが
 行ごとのカーネルの約 2 倍、HISTORY 8.92、8.93。Gemma 4 の窓つきの層とヘッド 512 の全文の層も、HISTORY 8.97)。
+gemv2 の GLU も `act(gate) * up` を書く (SiLU と GELU。E4B のデコードの GELU は別の `gelu_glu` をやめた、HISTORY 8.110)。
+Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d, w)) * scale`、続けて次の層の入力の norm) は
+`QwenOps::add_normed_scaled` で、Apple の GPU では 1 つの MSL のカーネル (`add_norm_scale_msl`。rmsnorm、add、scale、rmsnorm の
+4 つと同じ演算を同じ順で行い、ビット単位で同じ。1 層 6 回のディスパッチが 2 回、HISTORY 8.110)。
 
 ### 1.2 モデル
 
@@ -481,7 +485,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - Mac (HISTORY 8.77): 9B Q4_K_S での確認と計測、llama.cpp の Metal との比較、Apple 向けの `Tuning` の値 (780M のまま)。
   E4B のデコードは llama.cpp の 89% (HISTORY 8.97)。差は行列以外 (2〜4 ms) と、モデルの中での行列の読み出し (約 80 GB/s、
   単体では 88〜90) にある (HISTORY 8.98、並行ディスパッチは効いていない)。デコードの attention は MSL に
-  した (HISTORY 8.103)。MTP なしの投機 (文脈からの下書き) を足した (HISTORY 8.109)。残りの案: 小さな演算の融合、GELU を 1 行の積に。f16 のタイルでの perplexity は未確認。
+  した (HISTORY 8.103)。MTP なしの投機 (文脈からの下書き) を足した (HISTORY 8.109)。小さな演算の融合と GELU の 1 行の積への融合も足した (HISTORY 8.110)。f16 のタイルでの perplexity は未確認。
   MLX の attention だけとの差 (0.8B の 16,384 トークンで 6 層 3.7 秒対 2.9 秒、HISTORY 8.93)。
   `scripts/docs.sh` は macOS の bash 3.2 と `flock`、`bwrap` が無いので動かない。
 - 行列コアの attention は 9B の 4k で 1 層 5.4 ms ほど (約 3.1 TFLOPS、行列コアの上限の 2 割強。読み込みが律速、HISTORY 8.33、

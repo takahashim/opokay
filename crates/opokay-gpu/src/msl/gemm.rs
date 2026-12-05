@@ -28,6 +28,18 @@ pub(crate) struct Gemm {
     pub(crate) glu: Option<GluAct>,
 }
 
+impl GluAct {
+    /// `act(g) * u` in MSL, of the expressions `g` and `u` (`g` is read more than once).
+    pub(crate) fn expr(self, g: &str, u: &str) -> String {
+        match self {
+            GluAct::Silu => format!("{g} / (1.0f + exp(-{g})) * {u}"),
+            GluAct::Gelu => format!(
+                "0.5f * {g} * (1.0f + tanh(clamp(0.7978845608f * ({g} + 0.044715f * {g} * {g} * {g}), -10.0f, 10.0f))) * {u}"
+            ),
+        }
+    }
+}
+
 impl Gemm {
     /// Rows of the pass a tile takes.
     pub(crate) fn rows(self) -> usize {
@@ -137,12 +149,7 @@ kernel void k0(constant P& p [[buffer(0)]],
                 .to_string(),
         ),
         Some(act) => {
-            let f = match act {
-                GluAct::Silu => "g / (1.0f + exp(-g)) * u",
-                GluAct::Gelu => {
-                    "0.5f * g * (1.0f + tanh(clamp(0.7978845608f * (g + 0.044715f * g * g * g), -10.0f, 10.0f))) * u"
-                }
-            };
+            let f = act.expr("g", "u");
             (
                 // (the tile's 64 weight rows: simdgroup column h takes gate rows r0 + 16 h ..
                 // + 16, then their up rows, so that its blocks 0, 1 are gate and 2, 3 up)

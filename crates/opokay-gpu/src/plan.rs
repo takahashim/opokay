@@ -209,7 +209,13 @@ pub(crate) enum Piece {
 }
 
 /// The gemv2 dispatches of rows `r0 .. r0 + rows`: up to `gemv2_max_rows` each.
-pub(crate) fn gemv2_pieces(r0: usize, rows: usize, glu: bool, apple: &AppleTuning, fmt: Format) -> Vec<Piece> {
+pub(crate) fn gemv2_pieces(
+    r0: usize,
+    rows: usize,
+    glu: Option<msl::GluAct>,
+    apple: &AppleTuning,
+    fmt: Format,
+) -> Vec<Piece> {
     let max = apple.gemv2_max_rows.max(1);
     (r0..r0 + rows)
         .step_by(max)
@@ -223,7 +229,7 @@ pub(crate) fn gemv2_pieces(r0: usize, rows: usize, glu: bool, apple: &AppleTunin
 /// The `msl::gemm` dispatches of a `t`-row pass: 64-row tiles, then the rest past the last
 /// whole one by what costs least (M2, 2B Q4_K_M, ms: a 64-row tile 136, a 32-row one
 /// about 78, gemv2 16 rows 56): up to 16 rows by gemv2 (where `gemv2`), up to 32 by a
-/// 32-row tile, more by another 64-row one. `glu`: of a GLU (its gemv2 rest SiLU's).
+/// 32-row tile, more by another 64-row one. `glu`: of a GLU.
 pub(crate) fn gemm_msl_pieces(
     t: usize,
     f16: bool,
@@ -241,7 +247,7 @@ pub(crate) fn gemm_msl_pieces(
         pieces.push(tile(0, wide, 2));
     }
     match rest {
-        1..=16 if gemv2 => pieces.extend(gemv2_pieces(whole, rest, glu.is_some(), apple, fmt)),
+        1..=16 if gemv2 => pieces.extend(gemv2_pieces(whole, rest, glu, apple, fmt)),
         1..=32 => pieces.push(tile(whole, rest, 1)),
         _ => {}
     }
@@ -360,10 +366,10 @@ mod tests {
     fn msl_pieces_cover_the_pass() {
         let apple = AppleTuning { gemv2_max_rows: 16, ..AppleTuning::default() };
         let q8 = Format::Q8;
-        let gemv = |r0, t| Piece::Gemv2 { r0, kernel: msl::Gemv2::for_rows(t, false, &apple, q8) };
+        let gemv = |r0, t| Piece::Gemv2 { r0, kernel: msl::Gemv2::for_rows(t, None, &apple, q8) };
         let gemm = |r0, rows, rb| Piece::Gemm { r0, rows, kernel: msl::Gemm { f16: false, rb, glu: None } };
-        assert_eq!(gemv2_pieces(0, 16, false, &apple, q8), vec![gemv(0, 16)]);
-        assert_eq!(gemv2_pieces(64, 22, false, &apple, q8), vec![gemv(64, 16), gemv(80, 6)]);
+        assert_eq!(gemv2_pieces(0, 16, None, &apple, q8), vec![gemv(0, 16)]);
+        assert_eq!(gemv2_pieces(64, 22, None, &apple, q8), vec![gemv(64, 16), gemv(80, 6)]);
         // A rest of up to 16 rows by gemv2, up to 32 by a 32-row tile, more by a 64-row one.
         assert_eq!(gemm_msl_pieces(140, false, true, &apple, q8, None), vec![gemm(0, 128, 2), gemv(128, 12)]);
         assert_eq!(gemm_msl_pieces(150, false, true, &apple, q8, None), vec![gemm(0, 128, 2), gemm(128, 22, 1)]);
@@ -372,7 +378,7 @@ mod tests {
         assert_eq!(gemm_msl_pieces(40, false, true, &apple, q8, None), vec![gemm(0, 40, 2)]);
         assert_eq!(gemm_msl_pieces(256, false, true, &apple, q8, None), vec![gemm(0, 256, 2)]);
         // The scalar kernel for up to `gemv2_scalar_max` rows, then 4 tiles to 8 rows, 2 to 16.
-        let tiles = |t, f| msl::Gemv2::for_rows(t, false, &apple, f).tiles;
+        let tiles = |t, f| msl::Gemv2::for_rows(t, None, &apple, f).tiles;
         assert_eq!((tiles(2, q8), tiles(3, q8), tiles(9, q8)), (None, Some(4), Some(2)));
         // (Q4_0's scalar kernel takes 3 rows)
         assert_eq!((tiles(3, Format::Q4), tiles(4, Format::Q4), tiles(16, Format::Q4)), (None, Some(4), Some(2)));

@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use super::access::access;
-use super::{PRELUDE, header};
+use super::{GluAct, PRELUDE, header};
 use crate::Format;
 use crate::device::AppleTuning;
 
@@ -26,7 +26,8 @@ const Q4_SCALAR_MAX: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Gemv2 {
     pub(crate) t: usize,
-    pub(crate) glu: bool,
+    /// Of a matrix of rows `[gate | up]`, storing `act(gate) * up`.
+    pub(crate) glu: Option<GluAct>,
     /// `None`: the scalar kernel.
     pub(crate) tiles: Option<usize>,
 }
@@ -34,7 +35,7 @@ pub(crate) struct Gemv2 {
 impl Gemv2 {
     /// The kernel for `t` rows of a matrix of `f` with `apple`'s sizes: the scalar kernel for
     /// up to `gemv2_scalar_max` rows (Q4_0: [`Q4_SCALAR_MAX`]), then simdgroup matrices.
-    pub(crate) fn for_rows(t: usize, glu: bool, apple: &AppleTuning, f: Format) -> Self {
+    pub(crate) fn for_rows(t: usize, glu: Option<GluAct>, apple: &AppleTuning, f: Format) -> Self {
         let scalar_max = if f == Format::Q4 { Q4_SCALAR_MAX } else { apple.gemv2_scalar_max };
         let tiles = (t > scalar_max).then(|| apple.gemv2_tiles[usize::from(t > 8)]);
         debug_assert!(tiles.is_none_or(|nt| nt >= 2 && nt % 2 == 0), "gemv2 weight tiles must be even");
@@ -47,7 +48,7 @@ impl Gemv2 {
             None => 4 * GEMV2_SGS,
             Some(nt) => 8 * nt,
         };
-        if self.glu { per / 2 } else { per }
+        if self.glu.is_some() { per / 2 } else { per }
     }
 
     pub(crate) fn source(self, f: Format) -> Option<String> {
@@ -55,7 +56,7 @@ impl Gemv2 {
     }
 }
 
-/// `y = x W^T` for `t` <= 16 rows (or `silu(gate) * up` with `glu`), in one of two kernels
+/// `y = x W^T` for `t` <= 16 rows (or `act(gate) * up` with `glu`), in one of two kernels
 /// that compute every output with the same arithmetic, so a row's bits do not depend on
 /// the pass:
 ///
@@ -91,7 +92,7 @@ pub(crate) fn gather_source(f: Format) -> Option<String> {
     let mut s = header(32 * GEMV2_SGS as u32);
     s.push_str(PRELUDE);
     s.push_str(&super::fill_pads(acc));
-    gemv2_scalar(&mut s, 1, false, true);
+    gemv2_scalar(&mut s, 1, None, true);
     Some(s)
 }
 
@@ -100,6 +101,9 @@ fn gemv2(f: Format, k: Gemv2) -> Option<String> {
     let mut s = header(if k.tiles.is_some() { 256 } else { 32 * GEMV2_SGS as u32 });
     s.push_str(PRELUDE);
     s.push_str(&super::fill_pads(acc));
+    if let Some(act) = k.glu {
+        writeln!(s, "#define GLU_ACT(g, u) ({})", act.expr("(g)", "(u)")).unwrap();
+    }
     match k.tiles {
         None if f == Format::Q4 => gemv2_q4(&mut s, k.t, k.glu),
         None => gemv2_scalar(&mut s, k.t, k.glu, false),
@@ -108,7 +112,7 @@ fn gemv2(f: Format, k: Gemv2) -> Option<String> {
     Some(s)
 }
 
-fn gemv2_scalar(s: &mut String, t: usize, glu: bool, gather: bool) {
+fn gemv2_scalar(s: &mut String, t: usize, glu: Option<GluAct>, gather: bool) {
     write!(
         s,
         "
@@ -137,7 +141,7 @@ kernel void k0(constant P& p [[buffer(0)]],
 "
         )
         .unwrap();
-    } else if glu {
+    } else if glu.is_some() {
         write!(
             s,
             "    const uint out = (group * {GEMV2_SGS}u + sg) * 2u + rg % 2u;  // the intermediate output
@@ -179,14 +183,14 @@ kernel void k0(constant P& p [[buffer(0)]],
     }
 ",
     );
-    if glu {
+    if glu.is_some() {
         s.push_str(
             "    // (lanes of rows 0 and 1 get the up row's sums from 16 lanes on)
     for (uint j = 0; j < T; j++) {
         const float up = simd_shuffle_down(sum[j], 16u);
         if (rg < 2u && l8 == 0u && out < p.n) {
             const float g = sum[j];
-            y[(p.r0 + j) * p.n + out] = g / (1.0f + exp(-g)) * up;
+            y[(p.r0 + j) * p.n + out] = GLU_ACT(g, up);
         }
     }
 }
@@ -220,7 +224,7 @@ kernel void k0(constant P& p [[buffer(0)]],
 /// values scaled by their nibble's place once for the 4 weight rows, gave 342 to 384 / 167 /
 /// 29 and 3 rows 681 against 524; the nibbles read as bytes, and 8 or 16 weight rows a
 /// simdgroup, the same. HISTORY 8.97)
-fn gemv2_q4(s: &mut String, t: usize, glu: bool) {
+fn gemv2_q4(s: &mut String, t: usize, glu: Option<GluAct>) {
     write!(
         s,
         "
@@ -241,7 +245,7 @@ kernel void k0(constant P& p [[buffer(0)]],
 ",
     )
     .unwrap();
-    if glu {
+    if glu.is_some() {
         s.push_str(
             "    FOR_UNROLL (uint r = 0; r < 4; r++) {
         out[r] = group * 2u + r % 2u;  // the intermediate output
@@ -307,13 +311,13 @@ kernel void k0(constant P& p [[buffer(0)]],
     if (lane != 0u) { return; }
 ",
     );
-    if glu {
+    if glu.is_some() {
         s.push_str(
             "    FOR_UNROLL (uint r = 0; r < 2; r++) {
         if (out[r] < p.n) {
             FOR_UNROLL (uint j = 0; j < T; j++) {
                 const float g = tot[r][j];
-                y[(p.r0 + j) * p.n + out[r]] = g / (1.0f + exp(-g)) * tot[r + 2u][j];
+                y[(p.r0 + j) * p.n + out[r]] = GLU_ACT(g, tot[r + 2u][j]);
             }
         }
     }
@@ -344,7 +348,7 @@ kernel void k0(constant P& p [[buffer(0)]],
 /// fma(-8, u, c), sum)` on their elements. That is `nt + 1` multiplies where the other
 /// formats take `nt`, and still less than decoding the weights (M2, 20480x2560, 8 / 16 rows:
 /// 860 / 1660 µs, `gemv_f32` 1144 / 1933).
-fn gemv2_matrix(s: &mut String, rt: usize, nt: usize, glu: bool, q4: bool) {
+fn gemv2_matrix(s: &mut String, rt: usize, nt: usize, glu: Option<GluAct>, q4: bool) {
     write!(
         s,
         "
@@ -370,7 +374,7 @@ kernel void k0(constant P& p [[buffer(0)]],
 "
     )
     .unwrap();
-    if glu {
+    if glu.is_some() {
         s.push_str(
             "    const uint u0 = group * 4u * NT;
     FOR_UNROLL (uint t = 0; t < NT / 2u; t++) {
@@ -525,7 +529,7 @@ kernel void k0(constant P& p [[buffer(0)]],
 #define SUM(i) (((SL(0, i) + SL(4, i)) + (SL(2, i) + SL(6, i))) + ((SL(1, i) + SL(5, i)) + (SL(3, i) + SL(7, i))))
 ",
     );
-    if glu {
+    if glu.is_some() {
         s.push_str(
             "    for (uint i = li; i < (NT / 2u) * RT * 64u; i += 256u) {
         const uint t = i / (RT * 64u);
@@ -534,7 +538,7 @@ kernel void k0(constant P& p [[buffer(0)]],
         const uint u = u0 + 8u * t + e / 8u;
         const float g = SUM(i);
         const float up = SUM(i + (NT / 2u) * RT * 64u);
-        if (row < p.t && u < p.n) { y[(p.r0 + row) * p.n + u] = g / (1.0f + exp(-g)) * up; }
+        if (row < p.t && u < p.n) { y[(p.r0 + row) * p.n + u] = GLU_ACT(g, up); }
     }
 }
 ",

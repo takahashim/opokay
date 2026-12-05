@@ -609,6 +609,18 @@ impl QwenOps for QwenGpu {
         self.gpu.add_assign(x, d)
     }
 
+    fn add_normed_scaled(
+        &mut self,
+        x: &mut Tensor,
+        d: &Tensor,
+        wd: &Weight,
+        scale: f32,
+        next: Option<&Weight>,
+        eps: f32,
+    ) -> Option<Tensor> {
+        self.gpu.add_norm_scale(x, d, wd, scale, next, eps)
+    }
+
     fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         self.gpu.matmul(x, w)
     }

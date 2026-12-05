@@ -167,6 +167,39 @@ impl GpuBackend {
         (g.to_host(&xt), g.to_host(&h))
     }
 
+    /// Test hook: `x = (x + rmsnorm(d, w)) * scale` and with `next` `rmsnorm(x, next)` (weights
+    /// `1 + w`), by `add_norm_scale` and by its steps one by one (rmsnorm, add, scale, rmsnorm).
+    /// Returns `(x, h)` of each.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn debug_add_norm_scale(
+        &mut self,
+        x: &[f32],
+        d: &[f32],
+        rows: usize,
+        w: &[f32],
+        scale: f32,
+        next: Option<&[f32]>,
+        eps: f32,
+    ) -> ((Vec<f32>, Option<Vec<f32>>), (Vec<f32>, Option<Vec<f32>>)) {
+        let mut g = self.g();
+        let dt = g.tensor_of(rows, d);
+        let w = Weight::Vector(g.rec.dev.upload("vector", bytemuck::cast_slice(w)));
+        let nw = next.map(|n| Weight::Vector(g.rec.dev.upload("vector", bytemuck::cast_slice(n))));
+        let mut xf = g.tensor_of(rows, x);
+        let hf = g.add_norm_scale(&mut xf, &dt, &w, scale, nw.as_ref(), eps);
+        let fused = (g.to_host(&xf), hf.map(|h| g.to_host(&h)));
+        let mut xs = g.tensor_of(rows, x);
+        let dn = g.rmsnorm(&dt, &w, 1.0, eps);
+        g.add_assign(&mut xs, &dn);
+        if scale != 1.0 {
+            g.scale(&mut xs, scale);
+        }
+        let hs = nw.as_ref().map(|nw| g.rmsnorm(&xs, nw, 1.0, eps));
+        let steps = (g.to_host(&xs), hs.map(|h| g.to_host(&h)));
+        (fused, steps)
+    }
+
     /// Test hook: `gelu(gate) * up` of `x · W^T` for `W` (rows `[gate | up]`) given as raw
     /// GGML blocks, as Gemma 4's MLP takes it.
     #[doc(hidden)]
