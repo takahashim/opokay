@@ -17,6 +17,7 @@ use half::f16;
 use rayon::prelude::*;
 
 use crate::ggml::GgmlType;
+use crate::gguf::ValueType;
 use crate::weights::f32_to_bf16;
 
 pub const GGUF_VERSION: u32 = 3;
@@ -118,15 +119,15 @@ pub enum Meta {
 }
 
 impl Meta {
-    fn type_id(&self) -> u32 {
+    fn value_type(&self) -> ValueType {
         match self {
-            Meta::U32(_) => 4,
-            Meta::I32(_) => 5,
-            Meta::F32(_) => 6,
-            Meta::Bool(_) => 7,
-            Meta::Str(_) => 8,
-            Meta::StrArray(_) | Meta::I32Array(_) => 9,
-            Meta::U64(_) => 10,
+            Meta::U32(_) => ValueType::U32,
+            Meta::I32(_) => ValueType::I32,
+            Meta::F32(_) => ValueType::F32,
+            Meta::Bool(_) => ValueType::Bool,
+            Meta::Str(_) => ValueType::Str,
+            Meta::StrArray(_) | Meta::I32Array(_) => ValueType::Array,
+            Meta::U64(_) => ValueType::U64,
         }
     }
 
@@ -139,14 +140,14 @@ impl Meta {
             Meta::Bool(v) => w.write_all(&[*v as u8])?,
             Meta::Str(s) => write_str(w, s)?,
             Meta::StrArray(items) => {
-                w.write_all(&8u32.to_le_bytes())?;
+                w.write_all(&ValueType::Str.id().to_le_bytes())?;
                 w.write_all(&(items.len() as u64).to_le_bytes())?;
                 for s in items {
                     write_str(w, s)?;
                 }
             }
             Meta::I32Array(items) => {
-                w.write_all(&5u32.to_le_bytes())?;
+                w.write_all(&ValueType::I32.id().to_le_bytes())?;
                 w.write_all(&(items.len() as u64).to_le_bytes())?;
                 for v in items {
                     w.write_all(&v.to_le_bytes())?;
@@ -246,7 +247,7 @@ impl<'a> GgufWriter<'a> {
         for (key, value) in &self.meta {
             let mut entry = Vec::new();
             write_str(&mut entry, key)?;
-            entry.extend_from_slice(&value.type_id().to_le_bytes());
+            entry.extend_from_slice(&value.value_type().id().to_le_bytes());
             value.write(&mut entry)?;
             counted(&mut w, &entry)?;
         }

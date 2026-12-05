@@ -10,6 +10,51 @@ use memmap2::Mmap;
 use crate::ggml::GgmlType;
 use crate::weights::{Backing, TensorRef};
 
+/// The type of a metadata value, by the number the file gives it (the reader and the
+/// writer, [`crate::gguf_write`], both go by this one table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueType {
+    U8 = 0,
+    I8 = 1,
+    U16 = 2,
+    I16 = 3,
+    U32 = 4,
+    I32 = 5,
+    F32 = 6,
+    Bool = 7,
+    Str = 8,
+    Array = 9,
+    U64 = 10,
+    I64 = 11,
+    F64 = 12,
+}
+
+impl ValueType {
+    pub fn from_id(id: u32) -> Result<Self> {
+        Ok(match id {
+            0 => ValueType::U8,
+            1 => ValueType::I8,
+            2 => ValueType::U16,
+            3 => ValueType::I16,
+            4 => ValueType::U32,
+            5 => ValueType::I32,
+            6 => ValueType::F32,
+            7 => ValueType::Bool,
+            8 => ValueType::Str,
+            9 => ValueType::Array,
+            10 => ValueType::U64,
+            11 => ValueType::I64,
+            12 => ValueType::F64,
+            other => bail!("unknown GGUF value type {other}"),
+        })
+    }
+
+    /// The number the file gives this type.
+    pub fn id(self) -> u32 {
+        self as u32
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     /// Any GGUF integer type, exactly (`i128` holds both `u64` and `i64`).
@@ -89,20 +134,23 @@ impl Reader<'_> {
         let n = to_usize(self.u64()?, || "GGUF string length".into())?;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
-    fn value(&mut self, t: u32, depth: usize) -> Result<Value> {
+    fn value_type(&mut self) -> Result<ValueType> {
+        ValueType::from_id(self.u32()?)
+    }
+    fn value(&mut self, t: ValueType, depth: usize) -> Result<Value> {
         Ok(match t {
-            0 => Value::Int(self.take(1)?[0] as i128),
-            1 => Value::Int(self.take(1)?[0] as i8 as i128),
-            2 => Value::Int(u16::from_le_bytes(self.take(2)?.try_into()?) as i128),
-            3 => Value::Int(i16::from_le_bytes(self.take(2)?.try_into()?) as i128),
-            4 => Value::Int(self.u32()? as i128),
-            5 => Value::Int(self.u32()? as i32 as i128),
-            6 => Value::Float(f32::from_le_bytes(self.take(4)?.try_into()?) as f64),
-            7 => Value::Bool(self.take(1)?[0] != 0),
-            8 => Value::Str(self.string()?),
-            9 => {
+            ValueType::U8 => Value::Int(self.take(1)?[0] as i128),
+            ValueType::I8 => Value::Int(self.take(1)?[0] as i8 as i128),
+            ValueType::U16 => Value::Int(u16::from_le_bytes(self.take(2)?.try_into()?) as i128),
+            ValueType::I16 => Value::Int(i16::from_le_bytes(self.take(2)?.try_into()?) as i128),
+            ValueType::U32 => Value::Int(self.u32()? as i128),
+            ValueType::I32 => Value::Int(self.u32()? as i32 as i128),
+            ValueType::F32 => Value::Float(f32::from_le_bytes(self.take(4)?.try_into()?) as f64),
+            ValueType::Bool => Value::Bool(self.take(1)?[0] != 0),
+            ValueType::Str => Value::Str(self.string()?),
+            ValueType::Array => {
                 ensure!(depth < MAX_ARRAY_DEPTH, "GGUF arrays nest deeper than {MAX_ARRAY_DEPTH} levels");
-                let it = self.u32()?;
+                let it = self.value_type()?;
                 let n = to_usize(self.u64()?, || "GGUF array length".into())?;
                 let mut v = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
@@ -110,10 +158,9 @@ impl Reader<'_> {
                 }
                 Value::Array(v)
             }
-            10 => Value::Int(self.u64()? as i128),
-            11 => Value::Int(self.u64()? as i64 as i128),
-            12 => Value::Float(f64::from_le_bytes(self.take(8)?.try_into()?)),
-            other => bail!("unknown GGUF value type {other}"),
+            ValueType::U64 => Value::Int(self.u64()? as i128),
+            ValueType::I64 => Value::Int(self.u64()? as i64 as i128),
+            ValueType::F64 => Value::Float(f64::from_le_bytes(self.take(8)?.try_into()?)),
         })
     }
 }
@@ -143,7 +190,7 @@ impl Gguf {
         let mut meta = HashMap::new();
         for _ in 0..n_kv {
             let k = r.string()?;
-            let t = r.u32()?;
+            let t = r.value_type()?;
             meta.insert(k, r.value(t, 0)?);
         }
         // Counts come from the file: reserve little up front and let a truncated file
@@ -314,6 +361,19 @@ mod tests {
         tensor(&mut b, &[1], 4);
         b.resize(b.len().div_ceil(32) * 32 + 8, 0);
         assert!(open_err("misaligned", &b).contains("not a multiple of the alignment"));
+    }
+
+    #[test]
+    fn value_types_have_the_numbers_of_the_format() {
+        for id in 0..=12 {
+            assert_eq!(ValueType::from_id(id).unwrap().id(), id);
+        }
+        assert!(ValueType::from_id(13).is_err());
+        // (the numbers of the GGUF spec, for the types the writer uses)
+        assert_eq!(
+            [ValueType::U32.id(), ValueType::Str.id(), ValueType::Array.id(), ValueType::U64.id()],
+            [4, 8, 9, 10]
+        );
     }
 
     #[test]
