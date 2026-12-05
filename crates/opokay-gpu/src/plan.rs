@@ -4,6 +4,7 @@
 
 use crate::device::{AppleTuning, DeviceCaps, Tuning};
 use crate::msl;
+use crate::qwen::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES};
 use crate::{Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv};
 
 /// The kernels of `x [t, k] · w [n, k]^T`.
@@ -275,6 +276,91 @@ pub(crate) enum GluPlan {
 /// Rows per attention tile (`attn_tile`'s `BM`).
 pub(crate) const ATTN_TILE_ROWS: usize = 32;
 
+/// Passes of more rows than this take a prefill attention kernel; fewer (decode,
+/// verification) the one that splits the keys over workgroups.
+pub(crate) const TILE_MIN_ROWS: usize = 16;
+
+/// Which model's attention: Qwen3.5's (a layer's gate may share the query projection; the
+/// kernels are written for heads of 256) or Gemma 4's (no gate, heads of 256 or 512).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttentionFamily {
+    Qwen35 { gated: bool },
+    Gemma,
+}
+
+/// What a layer's attention kernel depends on besides the device.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttentionCase {
+    pub family: AttentionFamily,
+    pub rows: usize,
+    pub hd: usize,
+    /// Query heads per KV head.
+    pub g: usize,
+    pub kv_f16: bool,
+    /// The caller allows the matrix units (`QwenGpu::coop_attention`).
+    pub matrices: bool,
+}
+
+/// The kernel a layer's attention runs in a pass (the keys are always split by the
+/// `Split` one's own rules).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AttentionPlan {
+    /// Tiles of 32 rows on cooperative matrices (16x16).
+    Coop,
+    /// The same on Apple's 8x8 simdgroup matrices.
+    Msl(msl::Attn),
+    /// Tiles of rows sharing the keys' loads, in f32 (Qwen3.5 only).
+    Tile,
+    /// A workgroup per row, the keys split over more when the rows alone give few.
+    Split,
+}
+
+impl AttentionCase {
+    pub(crate) fn plan(&self, caps: &DeviceCaps, tuning: &Tuning) -> AttentionPlan {
+        let &AttentionCase { family, rows, hd, g, kv_f16, matrices } = self;
+        if rows <= TILE_MIN_ROWS {
+            return AttentionPlan::Split;
+        }
+        let (gated, coop_hd) = match family {
+            AttentionFamily::Qwen35 { gated } => (gated, hd == 256),
+            AttentionFamily::Gemma => (true, hd == 256 || hd == 512),
+        };
+        let matrices = matrices && kv_f16 && tuning.matrix_attention;
+        let coop = caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES;
+        if gated && coop_hd && matrices && caps.subgroups && coop {
+            return AttentionPlan::Coop;
+        }
+        if gated && matrices && caps.msl && tuning.apple.attn_msl && msl::attn_takes(hd, g) {
+            let a = tuning.apple;
+            return AttentionPlan::Msl(msl::Attn::new(hd, g, a.attn_msl_heads, a.attn_msl_rows));
+        }
+        if family != AttentionFamily::Gemma
+            && gated
+            && hd == 256
+            && caps.subgroups
+            && caps.max_workgroup_storage >= ATTN_TILE_BYTES
+        {
+            return AttentionPlan::Tile;
+        }
+        AttentionPlan::Split
+    }
+}
+
+/// Gemma 4's `msl::decode` kernel for head size `hd`, `g` query heads per KV head, where the
+/// device takes it.
+pub(crate) fn decode_attention(
+    caps: &DeviceCaps,
+    a: &AppleTuning,
+    hd: usize,
+    g: usize,
+    f16: bool,
+) -> Option<msl::AttnDec> {
+    (caps.msl && a.attn_dec && msl::AttnDec::takes(hd, g, 1)).then(|| {
+        let gt = (1..=a.attn_dec_heads.min(g)).rev().find(|d| g.is_multiple_of(*d)).unwrap_or(1);
+        msl::AttnDec { hd, gt, sgs: a.attn_dec_sgs, f16 }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +465,47 @@ mod tests {
         assert_eq!(case(4).plan_glu(&c, &tu), GluPlan::GemvInt { planes: 2, inline: false });
         let bf16 = MatmulCase { fmt: Format::Bf16, ..case(4) };
         assert_eq!(bf16.plan_glu(&c, &tu), GluPlan::MatmulThenSwiglu);
+    }
+
+    #[test]
+    fn attention_takes_the_kernel_of_its_device_and_model() {
+        let (c, tu) = (caps(true, true), tuning());
+        let qwen = |rows, hd| AttentionCase {
+            family: AttentionFamily::Qwen35 { gated: true },
+            rows,
+            hd,
+            g: 6,
+            kv_f16: true,
+            matrices: true,
+        };
+        let gemma = |rows, hd| AttentionCase { family: AttentionFamily::Gemma, g: 4, ..qwen(rows, hd) };
+        // decode and verification passes split the keys; prompts take the matrix kernel
+        assert_eq!(qwen(1, 256).plan(&c, &tu), AttentionPlan::Split);
+        assert_eq!(qwen(16, 256).plan(&c, &tu), AttentionPlan::Split);
+        assert_eq!(qwen(512, 256).plan(&c, &tu), AttentionPlan::Coop);
+        // Gemma's global heads of 512 take it too; Qwen's kernels are for 256
+        assert_eq!(gemma(512, 512).plan(&c, &tu), AttentionPlan::Coop);
+        assert_eq!(qwen(512, 512).plan(&c, &tu), AttentionPlan::Split);
+        // without matrices (f32 KV, the caller or `OPOKAY_ATTN_COOP=0`): Qwen's f32 tiles, Gemma splits
+        let f32kv = |c: AttentionCase| AttentionCase { kv_f16: false, ..c };
+        assert_eq!(f32kv(qwen(512, 256)).plan(&c, &tu), AttentionPlan::Tile);
+        assert_eq!(f32kv(gemma(512, 256)).plan(&c, &tu), AttentionPlan::Split);
+        let off = Tuning { matrix_attention: false, ..tu.clone() };
+        assert_eq!(qwen(512, 256).plan(&c, &off), AttentionPlan::Tile);
+        assert_eq!(AttentionCase { matrices: false, ..qwen(512, 256) }.plan(&c, &tu), AttentionPlan::Tile);
+        // no cooperative matrices, or no subgroups
+        assert_eq!(qwen(512, 256).plan(&caps(true, false), &tu), AttentionPlan::Tile);
+        assert_eq!(qwen(512, 256).plan(&caps(false, false), &tu), AttentionPlan::Split);
+        // an ungated Qwen2 layer has none of them
+        let plain = AttentionCase { family: AttentionFamily::Qwen35 { gated: false }, ..qwen(512, 256) };
+        assert_eq!(plain.plan(&c, &tu), AttentionPlan::Split);
+        // Apple: the simdgroup matrices where the device has no 16x16 ones
+        let mut m = caps(true, false);
+        m.msl = true;
+        let mut apple = tu.clone();
+        apple.apple.attn_msl = true;
+        assert!(matches!(qwen(512, 256).plan(&m, &apple), AttentionPlan::Msl(_)));
+        assert!(matches!(gemma(512, 512).plan(&m, &apple), AttentionPlan::Msl(_)));
+        assert_eq!(qwen(512, 128).plan(&m, &apple), AttentionPlan::Split);
     }
 }

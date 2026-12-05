@@ -5,6 +5,8 @@
 //! browser cannot.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod attention;
+#[cfg(not(target_arch = "wasm32"))]
 mod gpu;
 pub mod shaders;
 
