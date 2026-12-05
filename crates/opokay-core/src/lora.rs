@@ -42,6 +42,7 @@ pub fn apply(tensors: &mut HashMap<String, TensorRef>, dir: &Path) -> Result<App
     let config = read_config(dir)?;
     let rank = config["r"].as_u64().context("adapter_config.json has no r")? as usize;
     let alpha = config["lora_alpha"].as_f64().context("adapter_config.json has no lora_alpha")? as f32;
+    ensure!(rank > 0, "adapter_config.json: r is 0, which is no adapter");
     let scale = alpha / rank as f32;
     let adapter = Weights::open_file(&dir.join("adapter_model.safetensors"))
         .with_context(|| format!("reading the adapter in {}", dir.display()))?;
@@ -410,6 +411,14 @@ mod tests {
             let error = apply(&mut model(), &adapter_dir("refused", cfg, &matrices)).unwrap_err().to_string();
             assert!(error.contains(key) && error.contains(word), "{error}");
         }
+    }
+
+    #[test]
+    fn a_rank_of_zero_is_refused() {
+        let mut cfg = config();
+        cfg["r"] = serde_json::json!(0);
+        let error = apply(&mut model(), &adapter_dir("rank0", cfg, &[])).unwrap_err().to_string();
+        assert!(error.contains("r is 0"), "{error}");
     }
 
     #[test]
