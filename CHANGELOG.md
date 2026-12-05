@@ -37,6 +37,14 @@ What changed, for somebody deciding whether to upgrade.
   `--drafts 0` turns it off.
 - Gemma 4's GELU no longer turns into NaN on Metal for large activations.
 - A Qwen3.5 reply's thinking that begins with "thought" (as "thoughtful") keeps that word.
+- Gemma 4 26B-A4B no longer gives NaN logits (and a `<pad>` first token) for some prompts: its
+  dense `ffn_down`, whose K is not a multiple of four blocks, read stale activation sums past K
+  in the integer matrix product of prompt processing.
+- `opokay serve` with a Gemma 4 E4B reply and thinking on no longer sends the whole answer as
+  `reasoning_content` with an empty `content`: a reply that opens no thought channel is the
+  answer (26B-A4B's reply is still read as thinking from the start).
+- `summarize` (and the Ruby `opokay-summarize`) asks for Markdown bullets, each line starting
+  with `* `, in the summaries of the parts, of the groups and of the whole.
 
 ## 0.1.2 - 2026-12-02
 
