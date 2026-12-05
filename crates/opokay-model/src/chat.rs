@@ -74,6 +74,12 @@ pub enum Format {
     /// when the conversation has none (`None`: no system turn); it is read from the checkpoint's
     /// template once and kept for the life of the process (`Config::from_hf_dir`).
     Qwen2 { system: Option<&'static str> },
+    /// Llama 3 (`<|begin_of_text|>`, a header per turn, `<|eot_id|>`), no thinking. `knowledge` is
+    /// the date after `Cutting Knowledge Date:` in the checkpoint's template, which from Llama 3.1
+    /// on opens every conversation with a system turn saying it and today's date (`None`: Llama
+    /// 3's own template, with no such turn); it is read once and kept for the life of the process
+    /// (`Config::from_hf_dir`).
+    Llama { knowledge: Option<&'static str> },
 }
 
 impl Format {
@@ -83,6 +89,7 @@ impl Format {
             crate::Family::Gemma4(g) => Format::Gemma4 { empty_thought: g.empty_thought },
             crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
             crate::Family::Qwen35(_) => Format::Qwen,
+            crate::Family::Llama { knowledge, .. } => Format::Llama { knowledge: *knowledge },
         }
     }
 
@@ -92,6 +99,7 @@ impl Format {
             Format::Qwen => "qwen",
             Format::Gemma4 { .. } => "gemma4",
             Format::Qwen2 { .. } => "qwen2",
+            Format::Llama { .. } => "llama",
         }
     }
 
@@ -100,6 +108,7 @@ impl Format {
         match self {
             Format::Qwen | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
             Format::Gemma4 { .. } => &["<turn|>", "<eos>"],
+            Format::Llama { .. } => &["<|eot_id|>", "<|end_of_text|>"],
         }
     }
 
@@ -108,7 +117,7 @@ impl Format {
         // (the markers the thinking may open with, in order, and the one it ends with)
         let (open, end): (&[&str], _) = match self {
             // (no thinking: a `</think>` in the text is the text's)
-            Format::Qwen2 { .. } => return (None, text.trim().to_string()),
+            Format::Qwen2 { .. } | Format::Llama { .. } => return (None, text.trim().to_string()),
             // (the prompt ends with `<think>`)
             Format::Qwen => (&[], "</think>"),
             Format::Gemma4 { .. } => (&["<|channel>", "thought"], "<channel|>"),
@@ -133,6 +142,9 @@ pub struct ChatOptions {
     pub preserve_thinking: bool,
     /// End with the start of the assistant's turn.
     pub add_generation_prompt: bool,
+    /// Today's date as `%d %b %Y` (`05 Dec 2026`), for a template that says it (Llama 3.1's);
+    /// `None`: the date by the clock, in UTC.
+    pub today: Option<String>,
 }
 
 impl Default for ChatOptions {
@@ -143,6 +155,7 @@ impl Default for ChatOptions {
             effort: Effort::XHigh,
             preserve_thinking: true,
             add_generation_prompt: true,
+            today: None,
         }
     }
 }
@@ -163,6 +176,7 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     match opts.format {
         Format::Gemma4 { empty_thought } => return render_gemma4(messages, opts, empty_thought),
         Format::Qwen2 { system } => return Ok(render_qwen2(messages, opts, system)),
+        Format::Llama { knowledge } => return Ok(render_llama(messages, opts, knowledge)),
         Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
@@ -246,14 +260,30 @@ pub fn qwen2_default_system(template: &str) -> Option<&'static str> {
     if text == QWEN2_SYSTEM {
         return Some(QWEN2_SYSTEM);
     }
+    Some(keep(text))
+}
+
+/// `text` for the life of the program; the same text again is the one kept before.
+fn keep(text: String) -> &'static str {
     static KEPT: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&s) = kept.iter().find(|&&s| s == text) {
-        return Some(s);
+        return s;
     }
     let s: &'static str = Box::leak(text.into_boxed_str());
     kept.push(s);
-    Some(s)
+    s
+}
+
+/// The date a Llama `chat_template` gives as the model's knowledge (`"Cutting Knowledge Date:
+/// December 2023\n"` in Llama 3.1's); `None` when the template has no such text, as Llama 3's.
+pub fn llama_knowledge_date(template: &str) -> Option<&'static str> {
+    const OPEN: &str = "Cutting Knowledge Date: ";
+    let rest = &template[template.find(OPEN)? + OPEN.len()..];
+    // (the literal ends at its newline, written `\n`, or at its quote)
+    let end = rest.find(['\\', '"', '\'', '\n'])?;
+    let date = rest[..end].trim();
+    (!date.is_empty()).then(|| keep(date.to_string()))
 }
 
 /// A Qwen2-family template (its `chat_template` without tools): ChatML, a system turn first (the
@@ -285,6 +315,62 @@ fn render_qwen2(messages: &[Message], opts: &ChatOptions, default: Option<&str>)
         out += "<|im_start|>assistant\n";
     }
     out
+}
+
+/// A Llama 3 template (its `chat_template` without tools): every message trimmed, a header per
+/// turn. From 3.1 on (`knowledge`), the first message, if a system one, is not a turn of its own
+/// but follows `Cutting Knowledge Date` and `Today Date` in a system turn that every conversation
+/// begins with.
+fn render_llama(messages: &[Message], opts: &ChatOptions, knowledge: Option<&str>) -> String {
+    let mut out = String::from("<|begin_of_text|>");
+    let rest = match knowledge {
+        None => messages,
+        Some(knowledge) => {
+            let (system, rest) = match messages.split_first() {
+                Some((m, rest)) if m.role == Role::System => (trim(&m.content), rest),
+                _ => ("", messages),
+            };
+            let today = opts.today.clone().unwrap_or_else(today);
+            out += &format!(
+                "<|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: {knowledge}\nToday Date: {today}\n\n{system}<|eot_id|>"
+            );
+            rest
+        }
+    };
+    for m in rest {
+        let role = match m.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        out += &format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", trim(&m.content));
+    }
+    if opts.add_generation_prompt {
+        out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    }
+    out
+}
+
+/// The date by the clock in UTC, as `strftime("%d %b %Y")`.
+fn today() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    date_of_day((secs / 86_400) as i64)
+}
+
+/// The Gregorian date of a day counted from 1970-01-01, as `%d %b %Y`.
+fn date_of_day(days: i64) -> String {
+    // (Howard Hinnant's civil_from_days)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{day:02} {} {year}", MONTHS[month as usize - 1])
 }
 
 /// Gemma 4's template (its `chat_template` without tools and media): `<bos>`, a system turn
@@ -360,7 +446,7 @@ mod tests {
             "<bos><|turn>system\nYou help.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n\
              <|turn>user\nBye<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
         );
-        let think = ChatOptions { enable_thinking: true, ..opts };
+        let think = ChatOptions { enable_thinking: true, ..opts.clone() };
         assert_eq!(
             render(&m[1..2], &think).unwrap(),
             "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
@@ -370,7 +456,7 @@ mod tests {
             (Some("hmm".to_string()), "Yes.".to_string())
         );
         // E4B's template: no empty thought channel.
-        let e4b = ChatOptions { format: Format::Gemma4 { empty_thought: false }, ..opts };
+        let e4b = ChatOptions { format: Format::Gemma4 { empty_thought: false }, ..opts.clone() };
         assert_eq!(render(&m[1..2], &e4b).unwrap(), "<bos><|turn>user\nHi<turn|>\n<|turn>model\n");
         assert!(gemma4_empty_thought(
             r"{{- '<|turn>model\n' -}}{%- if not enable_thinking -%}{{- '<|channel>thought\n<channel|>' -}}"
@@ -391,10 +477,75 @@ mod tests {
         );
         let m = [Message::system("Be brief."), Message::user("Hi"), Message::assistant("Hello"), Message::user("Bye")];
         assert_eq!(
-            render(&m, &ChatOptions { add_generation_prompt: false, ..opts }).unwrap(),
+            render(&m, &ChatOptions { add_generation_prompt: false, ..opts.clone() }).unwrap(),
             "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
              <|im_start|>assistant\nHello<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n"
         );
+    }
+
+    #[test]
+    fn llama3_turns_are_trimmed() {
+        let opts = ChatOptions { format: Format::Llama { knowledge: None }, ..Default::default() };
+        let m =
+            [Message::system(" Be brief.\n"), Message::user("Hi"), Message::assistant("Hello"), Message::user("Bye")];
+        assert_eq!(
+            render(&m, &opts).unwrap(),
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\nHello<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        // (no system turn is made up)
+        assert_eq!(
+            render(&[Message::user("Hi ")], &opts).unwrap(),
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        assert_eq!(opts.format.split_reasoning("a </think> b"), (None, "a </think> b".to_string()));
+        assert_eq!(opts.format.stop_tokens(), ["<|eot_id|>", "<|end_of_text|>"]);
+    }
+
+    #[test]
+    fn llama31_opens_with_the_knowledge_and_the_date() {
+        let opts = ChatOptions {
+            format: Format::Llama { knowledge: Some("December 2023") },
+            today: Some("05 Dec 2026".into()),
+            ..Default::default()
+        };
+        let head = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n\
+                    Cutting Knowledge Date: December 2023\nToday Date: 05 Dec 2026\n\n";
+        assert_eq!(
+            render(&[Message::user("Hi")], &opts).unwrap(),
+            format!(
+                "{head}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\n"
+            )
+        );
+        // (a system message goes after the date, and is not a turn of its own)
+        let m = [Message::system(" Be brief. "), Message::user("Hi"), Message::assistant("Hello")];
+        assert_eq!(
+            render(&m, &ChatOptions { add_generation_prompt: false, ..opts.clone() }).unwrap(),
+            format!(
+                "{head}Be brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\nHello<|eot_id|>"
+            )
+        );
+    }
+
+    #[test]
+    fn the_knowledge_date_of_a_llama_template() {
+        // (Llama 3.1's: a Jinja string literal, its newline written `\n`)
+        let t = r#"{{- "Cutting Knowledge Date: December 2023\n" }}{{- "Today Date: " + date_string + "\n\n" }}"#;
+        assert_eq!(llama_knowledge_date(t), Some("December 2023"));
+        assert_eq!(llama_knowledge_date(r#"{{ '<|start_header_id|>' + message['role'] }}"#), None);
+    }
+
+    #[test]
+    fn days_are_dates() {
+        assert_eq!(date_of_day(0), "01 Jan 1970");
+        assert_eq!(date_of_day(19_782), "29 Feb 2024");
+        assert_eq!(date_of_day(20_427), "05 Dec 2025");
     }
 
     #[test]

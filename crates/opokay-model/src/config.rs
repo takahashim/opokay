@@ -119,6 +119,24 @@ impl DeltaNet {
     }
 }
 
+/// The chat template of the checkpoint in `dir`: `tokenizer_config.json`'s `chat_template` (a
+/// string, or the one named `default` of a list), or else `chat_template.jinja`.
+fn hf_chat_template(dir: &Path) -> Option<String> {
+    let from_config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| match v.get("chat_template")? {
+            Value::String(s) => Some(s.clone()),
+            // (named templates: the default one)
+            Value::Array(l) => l
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("default"))
+                .and_then(|t| t.get("template")?.as_str().map(str::to_string)),
+            _ => None,
+        });
+    from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok())
+}
+
 /// The architecture, with what only it has.
 #[derive(Debug, Clone)]
 pub enum Family {
@@ -129,6 +147,14 @@ pub enum Family {
     /// as `1 + w`). `system` is what the chat template puts in a system turn when the
     /// conversation has none ([`Config::from_hf_dir`] reads it from the checkpoint's template).
     Qwen2 { system: Option<&'static str> },
+    /// Llama (`model_type: "llama"`): every layer is a plain attention layer (no output gate, no
+    /// q/k norms, no bias on q, k or v) and an MLP, with the norms' weights used as they are.
+    /// `rope_factors` divides the RoPE frequencies, one per dimension pair, as llama.cpp's
+    /// converter writes them in `rope_freqs.weight` for a `llama3` rope scaling (and as a plain
+    /// `linear` scaling sets them all to its factor); empty without a scaling. `knowledge` is the
+    /// date its chat template gives as the model's knowledge, if it does ([`Config::from_hf_dir`]
+    /// reads it from the checkpoint's template).
+    Llama { rope_factors: Vec<f32>, knowledge: Option<&'static str> },
     /// Gemma 4.
     Gemma4(Gemma4),
 }
@@ -180,6 +206,33 @@ impl Config {
         matches!(self.family, Family::Qwen2 { .. })
     }
 
+    /// The architecture is Llama's.
+    pub fn is_llama(&self) -> bool {
+        matches!(self.family, Family::Llama { .. })
+    }
+
+    /// The layers are plain attention and MLP ones (Qwen2's and Llama's), which gives the
+    /// checkpoint its shape: tensors under `model.` (not `model.language_model.`), norm weights
+    /// used as they are (not as `1 + w`), and, in a GGUF file, `ffn_norm` for the norm before the MLP.
+    pub fn is_plain_stack(&self) -> bool {
+        self.is_qwen2() || self.is_llama()
+    }
+
+    /// The RoPE frequencies, one per dimension pair: `1 / theta^(2i/rotary_dim)`, divided by
+    /// the family's factors where it has them (Llama's scaling; Gemma 4's global layers have
+    /// their own, in [`Gemma4`]).
+    pub fn inv_freq(&self) -> Vec<f32> {
+        let dim = self.rotary_dim as f32;
+        let mut v: Vec<f32> =
+            (0..self.rotary_dim).step_by(2).map(|i| 1.0 / (self.rope_theta as f32).powf(i as f32 / dim)).collect();
+        if let Family::Llama { rope_factors, .. } = &self.family {
+            for (f, d) in v.iter_mut().zip(rope_factors) {
+                *f /= d;
+            }
+        }
+        v
+    }
+
     /// Values of a sequence's convolution and recurrent states in a DeltaNet layer (none
     /// without such layers).
     pub fn state_sizes(&self) -> (usize, usize) {
@@ -205,27 +258,21 @@ impl Config {
     /// From an HF checkpoint's directory: its `config.json`, and for Qwen2 the default system prompt
     /// of its chat template (`tokenizer_config.json`'s `chat_template`, or `chat_template.jinja`;
     /// a template with none gives no system turn, and a checkpoint with no template, such as a
-    /// merged fine-tune, Qwen2.5's).
+    /// merged fine-tune, Qwen2.5's), for Llama the knowledge date of the template (a template
+    /// without one is Llama 3's).
     pub fn from_hf_dir(dir: &Path) -> Result<Self> {
         let mut cfg =
             Self::from_hf_json(&std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?)?;
-        if let Family::Qwen2 { system } = &mut cfg.family {
-            let from_config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| match v.get("chat_template")? {
-                    Value::String(s) => Some(s.clone()),
-                    // (named templates: the default one)
-                    Value::Array(l) => l
-                        .iter()
-                        .find(|t| t.get("name").and_then(Value::as_str) == Some("default"))
-                        .and_then(|t| t.get("template")?.as_str().map(str::to_string)),
-                    _ => None,
-                });
-            let template = from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok());
-            if let Some(t) = template {
-                *system = crate::chat::qwen2_default_system(&t);
+        match &mut cfg.family {
+            Family::Qwen2 { system } => {
+                if let Some(t) = hf_chat_template(dir) {
+                    *system = crate::chat::qwen2_default_system(&t);
+                }
             }
+            Family::Llama { knowledge, .. } => {
+                *knowledge = hf_chat_template(dir).and_then(|t| crate::chat::llama_knowledge_date(&t));
+            }
+            _ => {}
         }
         Ok(cfg)
     }
@@ -236,6 +283,9 @@ impl Config {
         let root: Value = serde_json::from_str(text).context("parsing config.json")?;
         if root.get("model_type").and_then(Value::as_str) == Some("qwen2") {
             return Self::from_hf_qwen2(&root);
+        }
+        if root.get("model_type").and_then(Value::as_str) == Some("llama") {
+            return Self::from_hf_llama(&root);
         }
         let t = root.get("text_config").unwrap_or(&root);
         let u = |k: &str| -> Result<usize> {
@@ -342,6 +392,87 @@ impl Config {
         Ok(cfg)
     }
 
+    /// From the `config.json` of a `LlamaForCausalLM` (Llama 3, and what is built to its shape):
+    /// GQA attention with no bias and no q/k norms, RoPE over the whole head, SwiGLU. A
+    /// `llama3` rope scaling becomes the frequency divisors llama.cpp's converter writes as
+    /// `rope_freqs.weight`; a `linear` one sets them all. Sliding-window attention (Mistral's
+    /// use of the shape) is refused, as are biases a plain Llama does not have.
+    fn from_hf_llama(t: &Value) -> Result<Self> {
+        let u = |k: &str| -> Result<usize> {
+            t.get(k).and_then(Value::as_u64).map(|v| v as usize).with_context(|| format!("config.json: {k} missing"))
+        };
+        ensure!(
+            !t.get("use_sliding_window").and_then(Value::as_bool).unwrap_or(false),
+            "Llama with use_sliding_window is not supported"
+        );
+        ensure!(
+            !t.get("attention_bias").and_then(Value::as_bool).unwrap_or(false),
+            "Llama with attention_bias is not supported"
+        );
+        ensure!(!t.get("mlp_bias").and_then(Value::as_bool).unwrap_or(false), "Llama with mlp_bias is not supported");
+        if let Some(act) = t.get("hidden_act").and_then(Value::as_str) {
+            ensure!(act == "silu", "hidden_act {act:?} is not supported (expected silu)");
+        }
+        let heads = u("num_attention_heads")?;
+        let hidden = u("hidden_size")?;
+        let head_dim = match t.get("head_dim").and_then(Value::as_u64) {
+            Some(d) => d as usize,
+            None => {
+                ensure!(hidden.is_multiple_of(heads), "hidden_size is not a multiple of the heads");
+                hidden / heads
+            }
+        };
+        // (as `opokay convert` reads them: `rope_parameters` of newer configs before the top level
+        // and `rope_scaling` of older ones)
+        let rope_params = t.get("rope_parameters").filter(|v| v.is_object());
+        let scaling = rope_params.or_else(|| t.get("rope_scaling").filter(|v| !v.is_null()));
+        let rope_theta = rope_params
+            .and_then(|r| r.get("rope_theta"))
+            .or_else(|| t.get("rope_theta"))
+            .and_then(Value::as_f64)
+            // (HF's default, which `opokay convert` and llama.cpp take too when a file names none)
+            .unwrap_or(10000.0);
+        let rope_factors = match scaling {
+            None => Vec::new(),
+            Some(s) => {
+                let kind = s.get("rope_type").or_else(|| s.get("type")).and_then(Value::as_str).unwrap_or("default");
+                let num = |k: &str| -> Result<f64> {
+                    s.get(k).and_then(Value::as_f64).with_context(|| format!("rope_scaling: {k} missing"))
+                };
+                match kind {
+                    "default" => Vec::new(),
+                    "linear" => vec![num("factor")? as f32; head_dim / 2],
+                    "llama3" => llama3_rope_factors(
+                        head_dim,
+                        rope_theta,
+                        num("factor")?,
+                        num("low_freq_factor")?,
+                        num("high_freq_factor")?,
+                        num("original_max_position_embeddings")?,
+                    ),
+                    other => bail!("rope scaling {other:?} is not supported"),
+                }
+            }
+        };
+        let cfg = Config {
+            hidden_size: hidden,
+            intermediate_size: u("intermediate_size")?,
+            vocab_size: u("vocab_size")?,
+            rms_norm_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
+            layers: vec![LayerKind::Full; u("num_hidden_layers")?],
+            num_heads: heads,
+            num_kv_heads: u("num_key_value_heads").unwrap_or(heads),
+            head_dim,
+            rotary_dim: head_dim,
+            rope_theta,
+            tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
+            moe: None,
+            family: Family::Llama { rope_factors, knowledge: None },
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// From the `qwen35.*` (or `qwen35moe.*`) metadata of a GGUF file. The MTP layer
     /// (`nextn_predict_layers`) counts in `block_count` but is not part of the model proper.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
@@ -349,11 +480,12 @@ impl Config {
         match arch {
             "gemma4" => return Self::from_gguf_gemma4(g),
             "qwen2" => return Self::from_gguf_qwen2(g),
+            "llama" => return Self::from_gguf_llama(g),
             _ => {}
         }
         ensure!(
             arch == "qwen35" || arch == "qwen35moe",
-            "GGUF architecture {arch:?} is not supported (expected qwen35, qwen35moe, qwen2 or gemma4)"
+            "GGUF architecture {arch:?} is not supported (expected qwen35, qwen35moe, qwen2, gemma4 or llama)"
         );
         let m = ArchMeta { g, arch };
         let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
@@ -442,6 +574,69 @@ impl Config {
             tie_embeddings: tensor("output.weight").is_none(),
             moe: None,
             family: Family::Qwen2 { system: qwen2_system },
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// From the `llama.*` metadata of a GGUF file (llama.cpp's converter's, or `opokay
+    /// convert`'s, of a `LlamaForCausalLM`): the model [`Config::from_hf_llama`] reads from
+    /// `config.json`. A rope scaling rides in the file as the `rope_freqs.weight` tensor, as
+    /// the converter writes it for `llama3` (a `linear` scaling's metadata is read as the
+    /// constant divisor it names).
+    fn from_gguf_llama(g: &Gguf) -> Result<Self> {
+        let m = ArchMeta { g, arch: "llama" };
+        let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
+        let tensor = |name: &str| gguf_tensor(g, name);
+        // (llama.cpp files Mixtral under this architecture too)
+        ensure!(num("expert_count").ok().is_none_or(|n| n == 0.0), "a Llama with experts is not supported");
+        let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
+        let (hidden, heads) = (u("embedding_length")?, u("attention.head_count")?);
+        let head_dim = match num("attention.key_length") {
+            Ok(d) => d as usize,
+            Err(_) => {
+                ensure!(hidden.is_multiple_of(heads), "embedding_length is not a multiple of the heads");
+                hidden / heads
+            }
+        };
+        let rotary_dim = num("rope.dimension_count").map_or(head_dim, |d| d as usize);
+        let rope_factors = match tensor("rope_freqs.weight") {
+            Some(t) => {
+                // (llama.cpp writes the tensor for `llama3` and leaves the type at none)
+                if let Some(kind) = g.meta.get("llama.rope.scaling.type").and_then(Meta::as_str) {
+                    ensure!(matches!(kind, "none" | "linear" | "llama3"), "rope scaling {kind:?} is not supported");
+                }
+                let v = t.to_f32_vec();
+                ensure!(v.len() == rotary_dim / 2, "rope_freqs.weight has {} entries", v.len());
+                v
+            }
+            None => match g.meta.get("llama.rope.scaling.type").and_then(Meta::as_str) {
+                None | Some("none") => Vec::new(),
+                Some("linear") => {
+                    vec![num("rope.scaling.factor")? as f32; rotary_dim / 2]
+                }
+                Some(kind) => {
+                    bail!("rope scaling {kind:?} without a rope_freqs.weight tensor is not supported")
+                }
+            },
+        };
+        let knowledge =
+            g.meta.get("tokenizer.chat_template").and_then(Meta::as_str).and_then(crate::chat::llama_knowledge_date);
+        let cfg = Config {
+            hidden_size: hidden,
+            intermediate_size: u("feed_forward_length")?,
+            vocab_size: embd.shape[0],
+            rms_norm_eps: num("attention.layer_norm_rms_epsilon")? as f32,
+            layers: vec![LayerKind::Full; u("block_count")?],
+            num_heads: heads,
+            num_kv_heads: u("attention.head_count_kv")?,
+            head_dim,
+            rotary_dim,
+            // (llama.cpp's default when the file names none)
+            rope_theta: num("rope.freq_base").unwrap_or(10000.0),
+            tie_embeddings: tensor("output.weight").is_none(),
+            moe: None,
+            family: Family::Llama { rope_factors, knowledge },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -558,6 +753,37 @@ impl Config {
     }
 }
 
+/// The divisors of a `llama3` rope scaling, one per dimension pair, as llama.cpp's
+/// converter computes them for `rope_freqs.weight` (and as HF's own formula divides): a pair
+/// whose wavelength is longer than `original / low_freq_factor` is divided by `factor`, one
+/// shorter than `original / high_freq_factor` is left alone, and between the two the divisor
+/// interpolates smoothly.
+pub fn llama3_rope_factors(
+    head_dim: usize,
+    theta: f64,
+    factor: f64,
+    low_freq_factor: f64,
+    high_freq_factor: f64,
+    original_context: f64,
+) -> Vec<f32> {
+    let low_len = original_context / low_freq_factor;
+    let high_len = original_context / high_freq_factor;
+    (0..head_dim / 2)
+        .map(|j| {
+            let freq = 1.0 / theta.powf(2.0 * j as f64 / head_dim as f64);
+            let wavelen = 2.0 * std::f64::consts::PI / freq;
+            if wavelen > low_len {
+                factor as f32
+            } else if wavelen < high_len {
+                1.0
+            } else {
+                let smooth = (original_context / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                (1.0 / ((1.0 - smooth) / factor + smooth)) as f32
+            }
+        })
+        .collect()
+}
+
 /// A GGUF file's tensor by name.
 fn gguf_tensor<'a>(g: &'a Gguf, name: &str) -> Option<&'a opokay_core::TensorRef> {
     g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t)
@@ -600,7 +826,92 @@ impl ArchMeta<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Gemma4;
+    use super::{Config, Gemma4, llama3_rope_factors};
+
+    /// Llama 3.2's scaling (factor 8, band 1..4, 8192 of original context, theta 500000,
+    /// head_dim 128): the fast pairs keep their frequency, the slow ones are divided by 8,
+    /// and the divisors between are smooth and in between.
+    #[test]
+    fn llama3_factors_divide_the_slow_pairs() {
+        let f = llama3_rope_factors(128, 500000.0, 8.0, 1.0, 4.0, 8192.0);
+        assert_eq!(f.len(), 64);
+        assert_eq!(f[0], 1.0);
+        assert_eq!(f[63], 8.0);
+        assert!(f.iter().all(|&d| (1.0..=8.0).contains(&d)));
+        assert!(f.windows(2).all(|w| w[0] <= w[1]));
+        // (pair 32 by HF's formula, recomputed here: neither left alone nor fully divided)
+        let freq = 1.0 / 500000f64.powf(64.0 / 128.0);
+        let wavelen = 2.0 * std::f64::consts::PI / freq;
+        let smooth = (8192.0 / wavelen - 1.0) / 3.0;
+        let want = (1.0 / ((1.0 - smooth) / 8.0 + smooth)) as f32;
+        assert!(want > 1.0 && want < 8.0, "the chosen pair is in the band: {want}");
+        assert!((f[32] - want).abs() < 1e-6, "{} vs {want}", f[32]);
+    }
+
+    const LLAMA_JSON: &str = r#"{"model_type":"llama","architectures":["LlamaForCausalLM"],
+        "hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,
+        "num_key_value_heads":2,"rms_norm_eps":1e-5,"vocab_size":100,"rope_theta":500000.0,
+        "tie_word_embeddings":true,"max_position_embeddings":131072,"rope_scaling":{"rope_type":"llama3","factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192}}"#;
+
+    #[test]
+    fn a_llama_config_reads_with_its_scaling() {
+        let c = Config::from_hf_json(LLAMA_JSON).unwrap();
+        assert!(c.is_llama());
+        assert!(c.tie_embeddings);
+        assert_eq!((c.head_dim, c.rotary_dim, c.num_kv_heads), (16, 16, 2));
+        // (the scaled frequencies: the first pair untouched, the last divided by 8)
+        let inv = c.inv_freq();
+        let plain = 1.0 / 500000f32.powf(14.0 / 16.0);
+        assert_eq!(inv[0], 1.0);
+        assert!((inv[7] - plain / 8.0).abs() / plain < 1e-6, "{} vs {}", inv[7], plain / 8.0);
+    }
+
+    #[test]
+    fn a_llama_config_refuses_what_it_cannot_run() {
+        let yarn = LLAMA_JSON.replace("\"llama3\"", "\"yarn\"");
+        assert!(Config::from_hf_json(&yarn).is_err());
+        let biased = LLAMA_JSON.replace("\"tie_word_embeddings\":true", "\"attention_bias\":true");
+        assert!(Config::from_hf_json(&biased).is_err());
+        let windowed = LLAMA_JSON.replace("\"tie_word_embeddings\":true", "\"use_sliding_window\":true");
+        assert!(Config::from_hf_json(&windowed).is_err());
+        // (no scaling at all is a plain Llama: no divisors, the plain frequencies)
+        let plain = LLAMA_JSON.replace(
+            ",\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}",
+            "",
+        );
+        let c = Config::from_hf_json(&plain).unwrap();
+        assert_eq!(c.inv_freq()[7], 1.0 / 500000f32.powf(14.0 / 16.0));
+    }
+
+    #[test]
+    fn a_llama_config_reads_its_rope_keys_as_convert_does() {
+        // (`rope_parameters` before the top level's `rope_theta` and `rope_scaling`)
+        let both = LLAMA_JSON.replace(
+            "\"rope_theta\":500000.0,",
+            "\"rope_theta\":1.0,\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":500000.0},",
+        );
+        let c = Config::from_hf_json(&both).unwrap();
+        assert_eq!(c.rope_theta, 500000.0);
+        assert_eq!(c.inv_freq()[7], 1.0 / 500000f32.powf(14.0 / 16.0));
+    }
+
+    #[test]
+    fn a_llama_checkpoint_takes_the_knowledge_date_of_its_template() {
+        let dir = std::env::temp_dir().join(format!("opokay-llama-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), LLAMA_JSON).unwrap();
+        let knowledge = |c: &Config| match &c.family {
+            super::Family::Llama { knowledge, .. } => *knowledge,
+            _ => panic!("not a Llama"),
+        };
+        // (no template: Llama 3's way, no system turn)
+        assert_eq!(knowledge(&Config::from_hf_dir(&dir).unwrap()), None);
+        let template = r#"{{- "Cutting Knowledge Date: December 2023\n" }}"#;
+        std::fs::write(dir.join("tokenizer_config.json"), serde_json::json!({ "chat_template": template }).to_string())
+            .unwrap();
+        assert_eq!(knowledge(&Config::from_hf_dir(&dir).unwrap()), Some("December 2023"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// E4B: 42 layers, a global one after every 5 sliding-window ones, the last 18 without K and
     /// V. Those read layer 22's (sliding-window) or layer 23's (global), as llama.cpp's

@@ -27,6 +27,10 @@ const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{
 const QWEN2_PATTERN: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Llama 3's (`tokenizer.json`, and llama.cpp's `llama-bpe`): Qwen2's, except that a number is
+/// one to three digits, not one.
+const LLAMA_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// A token that is matched in the text as it is, before anything else.
 #[derive(Debug, Clone)]
 pub struct AddedToken {
@@ -79,6 +83,13 @@ pub struct Tokenizer {
     added: Vec<AddedToken>,
     is_special: Vec<bool>,
     re: Regex,
+    /// The text is normalized to NFC first (Qwen's `tokenizer.json` says so; Llama 3's has no
+    /// normalizer, and llama.cpp's BPE does not normalize either).
+    nfc: bool,
+    /// With `ignore_merges` (Llama 3's `tokenizer.json`, llama.cpp's `llama-bpe`): the id of each
+    /// token by its bytes. A piece that is a token as it is, is that token whether or not the
+    /// merges would make it (588 of Llama 3.2's 128,000 tokens are not).
+    whole: Option<HashMap<Vec<u8>, u32>>,
 }
 
 /// GPT-2's byte -> printable character table.
@@ -100,11 +111,29 @@ fn byte_chars() -> [char; 256] {
     table
 }
 
+/// What a byte-level tokenizer does besides its merges.
+#[derive(Clone, Copy)]
+struct ByteLevelOpts {
+    nfc: bool,
+    ignore_merges: bool,
+}
+
+/// Whether a `tokenizer.json`'s `normalizer` normalizes to NFC (alone or in a `Sequence`).
+pub fn normalizes_to_nfc(normalizer: &Value) -> bool {
+    match normalizer.get("type").and_then(Value::as_str) {
+        Some("NFC") => true,
+        Some("Sequence") => {
+            normalizer.get("normalizers").and_then(Value::as_array).is_some_and(|l| l.iter().any(normalizes_to_nfc))
+        }
+        _ => false,
+    }
+}
+
 impl Tokenizer {
     /// From the model's vocabulary (`token -> id`, in the byte-level alphabet), the merges
     /// (`left right`, best first) and the added tokens, splitting as Qwen3.5 does.
     pub fn new(vocab: &[(String, u32)], merges: &[(String, String)], added: Vec<AddedToken>) -> Result<Self> {
-        Self::byte_level(vocab, merges, added, PATTERN)
+        Self::byte_level(vocab, merges, added, PATTERN, ByteLevelOpts { nfc: true, ignore_merges: false })
     }
 
     /// [`Tokenizer::new`] with the pre-tokenizer's regular expression `pattern`.
@@ -113,6 +142,7 @@ impl Tokenizer {
         merges: &[(String, String)],
         added: Vec<AddedToken>,
         pattern: &str,
+        opts: ByteLevelOpts,
     ) -> Result<Self> {
         let chars = byte_chars();
         let char_byte: HashMap<char, u8> = chars.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
@@ -155,6 +185,8 @@ impl Tokenizer {
             map.entry(pair(li, ri)).or_insert((rank as u32, mi));
         }
         let re = Regex::new(pattern).with_context(|| format!("pre-tokenizer pattern {pattern:?}"))?;
+        let whole =
+            opts.ignore_merges.then(|| vocab.iter().map(|(_, id)| (bytes[*id as usize].clone(), *id)).collect());
         Ok(Tokenizer {
             kind: Kind::ByteLevel,
             byte_ids,
@@ -164,6 +196,8 @@ impl Tokenizer {
             added,
             is_special,
             re,
+            nfc: opts.nfc,
+            whole,
         })
     }
 
@@ -214,7 +248,18 @@ impl Tokenizer {
         }
         let char_ids = by_str.into_iter().filter(|(t, _)| t.chars().count() == 1 || t.starts_with('\n')).collect();
         let re = Regex::new(PATTERN).context("pre-tokenizer pattern")?;
-        Ok(Tokenizer { kind: Kind::SentencePiece, byte_ids, char_ids, merges: map, bytes, added, is_special, re })
+        Ok(Tokenizer {
+            kind: Kind::SentencePiece,
+            byte_ids,
+            char_ids,
+            merges: map,
+            bytes,
+            added,
+            is_special,
+            re,
+            nfc: false,
+            whole: None,
+        })
     }
 
     /// From the text of an HF `tokenizer.json` (a BPE model with the byte-level pre-tokenizer),
@@ -262,12 +307,16 @@ impl Tokenizer {
             .transpose()?
             .unwrap_or_default();
         let pattern = split_pattern(&root["pre_tokenizer"])?.unwrap_or(PATTERN);
-        Self::byte_level(&vocab, &merges, added, pattern)
+        let opts = ByteLevelOpts {
+            nfc: root.get("normalizer").is_some_and(normalizes_to_nfc),
+            ignore_merges: model.get("ignore_merges").and_then(Value::as_bool).unwrap_or(false),
+        };
+        Self::byte_level(&vocab, &merges, added, pattern, opts)
     }
 
     /// From the `tokenizer.ggml.*` metadata of a GGUF file (llama.cpp's `gpt2` model with the
-    /// `qwen35` or `qwen2` pre-tokenizer). Token types: 1 normal, 3 control and 4 user-defined
-    /// (both added tokens), 5 unused padding.
+    /// `qwen35`, `qwen2` or `llama-bpe` pre-tokenizer). Token types: 1 normal, 3 control and 4
+    /// user-defined (both added tokens), 5 unused padding.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.meta.get("tokenizer.ggml.model").and_then(Meta::as_str).unwrap_or("");
         if model == "gemma4" {
@@ -279,10 +328,11 @@ impl Tokenizer {
         let pattern = match pre {
             "qwen35" => PATTERN,
             "qwen2" => QWEN2_PATTERN,
+            "llama-bpe" => LLAMA_PATTERN,
             // (a file from before llama.cpp wrote `pre`, spring 2024: Qwen1.5's. llama.cpp then
             // splits as GPT-2 does and warns; this splits as the model's own tokenizer does)
             "" if arch == Some("qwen2") => QWEN2_PATTERN,
-            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35 or qwen2)"),
+            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35, qwen2 or llama-bpe)"),
         };
         let GgufVocab { vocab, added, .. } = GgufVocab::read(g)?;
         let merges = gguf_array(g, "tokenizer.ggml.merges")?
@@ -294,7 +344,17 @@ impl Tokenizer {
                     .context("GGUF merge entry")
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::byte_level(&vocab, &merges, added, pattern)
+        // (llama.cpp's `ignore_merges` is on for Llama 3's pre-tokenizer. The NFC is the file's to
+        // say; a file that does not, such as llama.cpp's own for a Qwen, is normalized as the model's
+        // `tokenizer.json` does, and Llama 3's, whose has no normalizer, is not)
+        let opts = ByteLevelOpts {
+            nfc: match g.meta.get("tokenizer.ggml.normalizer.nfc") {
+                Some(Meta::Bool(b)) => *b,
+                _ => pre != "llama-bpe",
+            },
+            ignore_merges: pre == "llama-bpe",
+        };
+        Self::byte_level(&vocab, &merges, added, pattern, opts)
     }
 
     /// Gemma 4's (`tokenizer.ggml.model` `gemma4`): token types 1 normal, 3 control and 4
@@ -369,7 +429,7 @@ impl Tokenizer {
             return self.encode_sentencepiece(text, out);
         }
         let owned;
-        let text = if is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        let text = if !self.nfc || is_nfc_quick(text.chars()) == IsNormalized::Yes {
             text
         } else {
             owned = text.nfc().collect::<String>();
@@ -418,6 +478,10 @@ impl Tokenizer {
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
+        if let Some(&id) = self.whole.as_ref().and_then(|w| w.get(piece.as_bytes())) {
+            out.push(id);
+            return;
+        }
         let mut ids: Vec<u32> = piece.bytes().map(|b| self.byte_ids[b as usize]).collect();
         self.merge(&mut ids);
         out.extend(ids);
@@ -674,8 +738,11 @@ mod tests {
             let mut meta = HashMap::from([
                 ("general.architecture".to_string(), Meta::Str(arch.into())),
                 ("tokenizer.ggml.model".to_string(), Meta::Str("gpt2".into())),
-                ("tokenizer.ggml.tokens".to_string(), strs(byte_chars().iter().map(char::to_string).collect())),
-                ("tokenizer.ggml.token_type".to_string(), Meta::Array(vec![Meta::Int(1); 256])),
+                (
+                    "tokenizer.ggml.tokens".to_string(),
+                    strs(byte_chars().iter().map(char::to_string).chain(["xyz".to_string()]).collect()),
+                ),
+                ("tokenizer.ggml.token_type".to_string(), Meta::Array(vec![Meta::Int(1); 257])),
                 ("tokenizer.ggml.merges".to_string(), strs(vec![])),
             ]);
             if let Some(p) = pre {
@@ -689,7 +756,52 @@ mod tests {
         assert_eq!(pieces(&gguf("qwen35", Some("qwen35")).unwrap(), text), [text]);
         assert_eq!(pieces(&gguf("qwen2", None).unwrap(), text), qwen2_pieces);
         assert!(gguf("qwen35", None).is_err());
-        assert!(gguf("qwen2", Some("llama-bpe")).is_err());
+        assert!(gguf("qwen2", Some("gpt2")).is_err());
+        // (llama-bpe: a number is one to three digits, where qwen2's is one)
+        assert_eq!(pieces(&gguf("llama", Some("llama-bpe")).unwrap(), "1234"), ["123", "4"]);
+        assert_eq!(pieces(&gguf("qwen2", Some("qwen2")).unwrap(), "1234"), ["1", "2", "3", "4"]);
+        // (llama-bpe takes a piece that is a token as it is, though no merge makes it; qwen2 merges)
+        assert_eq!(gguf("llama", Some("llama-bpe")).unwrap().encode("xyz"), [256]);
+        assert_eq!(gguf("qwen2", Some("qwen2")).unwrap().encode("xyz").len(), 3);
+        // (U+095C is U+0921 U+093C under NFC: 3 bytes as it is, 6 normalized. llama-bpe's reference
+        // tokenizers do not normalize, qwen2's HF one does)
+        assert_eq!(gguf("llama", Some("llama-bpe")).unwrap().encode("\u{95c}").len(), 3);
+        assert_eq!(gguf("qwen2", Some("qwen2")).unwrap().encode("\u{95c}").len(), 6);
+    }
+
+    /// A `tokenizer.json` normalizes to NFC when its `normalizer` says so.
+    #[test]
+    fn nfc_is_the_normalizers_to_say() {
+        let vocab: serde_json::Map<String, Value> =
+            byte_chars().iter().enumerate().map(|(b, c)| (c.to_string(), Value::from(b))).collect();
+        let json = |normalizer: Value| {
+            serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "normalizer": normalizer})
+                .to_string()
+        };
+        let len = |n: Value| Tokenizer::from_hf_json(&json(n)).unwrap().encode("\u{95c}").len();
+        assert_eq!(len(Value::Null), 3);
+        assert_eq!(len(serde_json::json!({"type": "NFC"})), 6);
+        assert_eq!(
+            len(serde_json::json!({"type": "Sequence", "normalizers": [{"type": "Lowercase"}, {"type": "NFC"}]})),
+            6
+        );
+        assert_eq!(len(serde_json::json!({"type": "Lowercase"})), 3);
+    }
+
+    /// `ignore_merges` of a `tokenizer.json`: a piece that is a token is that token.
+    #[test]
+    fn ignore_merges_takes_a_piece_that_is_a_token() {
+        let mut vocab: serde_json::Map<String, Value> =
+            byte_chars().iter().enumerate().map(|(b, c)| (c.to_string(), Value::from(b))).collect();
+        vocab.insert("xyz".into(), 256.into());
+        let json = |ignore: bool| {
+            serde_json::json!({"model": {"type": "BPE", "vocab": vocab, "merges": [], "ignore_merges": ignore}})
+                .to_string()
+        };
+        assert_eq!(Tokenizer::from_hf_json(&json(true)).unwrap().encode("xyz"), [256]);
+        assert_eq!(Tokenizer::from_hf_json(&json(false)).unwrap().encode("xyz").len(), 3);
+        // (a token among others in the text is still found by the pieces' split)
+        assert_eq!(Tokenizer::from_hf_json(&json(true)).unwrap().encode("xyz xyz").len(), 1 + 4);
     }
 
     #[test]

@@ -77,10 +77,7 @@ impl QwenGpu {
 
 /// The RoPE table of `cfg` for positions `< max_pos`, computed as the CPU reference does.
 fn rope_table(cfg: &Config, max_pos: usize) -> Vec<f32> {
-    let dim = cfg.rotary_dim as f32;
-    let inv_freq: Vec<f32> =
-        (0..cfg.rotary_dim).step_by(2).map(|i| 1.0 / (cfg.rope_theta as f32).powf(i as f32 / dim)).collect();
-    rope_table_of(&inv_freq, max_pos)
+    rope_table_of(&cfg.inv_freq(), max_pos)
 }
 
 /// `[cos | sin][max_pos][frequencies]` of `inv_freq`.

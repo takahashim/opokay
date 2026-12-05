@@ -144,9 +144,7 @@ impl QwenOps for Cpu {
 
     fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<Store> {
         ensure!(slots > 0, "at least one state slot");
-        let dim = cfg.rotary_dim as f32;
-        let inv_freq =
-            (0..cfg.rotary_dim).step_by(2).map(|i| 1.0 / (cfg.rope_theta as f32).powf(i as f32 / dim)).collect();
+        let inv_freq = cfg.inv_freq();
         let full = cfg.layers.iter().filter(|k| **k == crate::LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
         let full = cfg.kv_arenas();

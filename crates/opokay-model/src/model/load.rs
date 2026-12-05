@@ -180,9 +180,20 @@ impl<B: Backend> Loader<'_, B> {
                 Mixer::Linear { qkv, z, ba, out, small }
             }
             LayerKind::Full => {
+                let (q_t, k_t) = (
+                    get("self_attn.q_proj.weight", "attn_q.weight")?,
+                    get("self_attn.k_proj.weight", "attn_k.weight")?,
+                );
+                // (a llama GGUF file's q and k rows are permuted for GGML's rope; see
+                // TensorRef::llama_unpermute. A checkpoint's are not, and neither are Qwen2's)
+                let (q_u, k_u) = if cfg.is_llama() && s.gguf {
+                    (Some(q_t.llama_unpermute(cfg.num_heads)?), Some(k_t.llama_unpermute(cfg.num_kv_heads)?))
+                } else {
+                    (None, None)
+                };
                 let (q, k, v, o) = (
-                    self.mat(get("self_attn.q_proj.weight", "attn_q.weight")?)?,
-                    self.mat(get("self_attn.k_proj.weight", "attn_k.weight")?)?,
+                    self.mat(q_u.as_ref().unwrap_or(q_t))?,
+                    self.mat(k_u.as_ref().unwrap_or(k_t))?,
                     self.mat(get("self_attn.v_proj.weight", "attn_v.weight")?)?,
                     self.mat(get("self_attn.o_proj.weight", "attn_output.weight")?)?,
                 );
@@ -193,6 +204,9 @@ impl<B: Backend> Loader<'_, B> {
                         self.vector(&vec("self_attn.v_proj.bias", "attn_v.bias")?)?,
                     ];
                     Mixer::Full { q, k, v, o, q_norm: None, k_norm: None, bias: Some(bias) }
+                } else if cfg.is_llama() {
+                    // (Llama: no bias on q, k or v, and no norms on them either)
+                    Mixer::Full { q, k, v, o, q_norm: None, k_norm: None, bias: None }
                 } else {
                     Mixer::Full {
                         q,
@@ -232,8 +246,9 @@ impl<B: Backend> Loader<'_, B> {
                 }
             }
         };
-        // (llama.cpp names Qwen2's norm before the MLP for the MLP, Qwen3.5's for the attention)
-        let post = if cfg.is_qwen2() { "ffn_norm.weight" } else { "post_attention_norm.weight" };
+        // (llama.cpp names Qwen2's and Llama's norm before the MLP for the MLP, Qwen3.5's for
+        // the attention)
+        let post = if cfg.is_plain_stack() { "ffn_norm.weight" } else { "post_attention_norm.weight" };
         Ok(Layer {
             in_norm: self.vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
             post_norm: self.vector(&norm("post_attention_layernorm.weight", post)?)?,
@@ -267,7 +282,7 @@ impl<B: Backend> Loader<'_, B> {
 impl<B: Backend> Model<B> {
     pub(super) fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
         let mut ld = Loader { s: &s, b: &mut b, bytes: 0 };
-        let hf = if cfg.is_qwen2() { "model." } else { "model.language_model." };
+        let hf = if cfg.is_plain_stack() { "model." } else { "model.language_model." };
         let embed_t = s.get(&format!("{hf}embed_tokens.weight"), "token_embd.weight")?;
         ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
         let embed = ld.b.load_embedding(embed_t)?;

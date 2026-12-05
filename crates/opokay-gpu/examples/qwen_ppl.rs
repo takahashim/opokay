@@ -1,7 +1,7 @@
 //! Perplexity of a qwen35 model on a text file, as llama.cpp's `llama-perplexity` computes
 //! it: the tokens in chunks of `--ctx` (default 512), each chunk from an empty state, and the
 //! second half of every chunk scored (`ctx / 2 - 1` predictions per chunk; Gemma 4's chunks
-//! start with `<bos>`).
+//! start with `<bos>`, Llama's with `<|begin_of_text|>`).
 //!
 //! `cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND] [--output q4|q8] [--kv-f32]`
 
@@ -29,7 +29,7 @@ fn main() -> Result<()> {
         }
     }
     let tok = repl::tokenizer(&model_path)?;
-    let ids = tok.encode(&std::fs::read_to_string(&file)?);
+    let mut ids = tok.encode(&std::fs::read_to_string(&file)?);
     let mut gpu = GpuBackend::new()?;
     let quant = if f32_path {
         gpu.set_gemm(GemmKind::F32);
@@ -48,16 +48,28 @@ fn main() -> Result<()> {
     let mut model = Model::load(&model_path, backend, Options { kv_tokens: ctx, slots: 1, snapshots: 0 })?;
     model.backend.gpu.precompile();
     let vocab = model.cfg.vocab_size;
+    let bos = if model.cfg.gemma().is_some() {
+        tok.token_id("<bos>")
+    } else if model.cfg.is_llama() {
+        tok.token_id("<|begin_of_text|>")
+    } else {
+        None
+    };
+    // (llama-perplexity tokenizes with the BOS in front, which shifts the chunks by one token)
+    if model.cfg.is_llama()
+        && let Some(b) = bos
+    {
+        ids.insert(0, b);
+    }
     let chunks = (ids.len() / ctx).min(max_chunks);
     eprintln!("{} tokens, {chunks} chunks of {ctx} on {}", ids.len(), model.backend.name());
-    let bos = model.cfg.gemma().and(tok.token_id("<bos>"));
     let first = ctx / 2;
     let rows: Vec<usize> = (first..ctx - 1).collect();
     let (mut nll, mut nll2, mut count) = (0f64, 0f64, 0usize);
     let t = Instant::now();
     for c in 0..chunks {
         let mut chunk = ids[c * ctx..(c + 1) * ctx].to_vec();
-        // (Gemma 4 wants its `<bos>` first: llama-perplexity puts it in place of the chunk's
+        // (Gemma 4 and Llama want their BOS first: llama-perplexity puts it in place of the chunk's
         // first token)
         if let Some(b) = bos {
             chunk[0] = b;
