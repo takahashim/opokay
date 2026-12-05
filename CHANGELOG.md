@@ -2,8 +2,14 @@
 
 What changed, for somebody deciding whether to upgrade.
 
-## Unreleased
+## 0.1.3 - 2026-12-06
 
+- Llama 3 checkpoints load and run, from a Hugging Face directory or a GGUF file, and
+  `convert` writes them as it writes Qwen2: the llama3 rope scaling (from the file's
+  `rope_freqs` tensor, as llama.cpp writes it), tied embeddings, the llama-bpe tokenizer and
+  the Llama 3 chat template, stopping at `<|eot_id|>`. A GGUF file's q and k rows are put
+  back in the checkpoint's order as they are read (llama.cpp permutes them for its rope).
+  GGUF files with a SentencePiece tokenizer (Llama 2) are not read.
 - Gemma 4 E4B (Google's QAT Q4_0 GGUF, 5.15 GB) loads and runs on the CPU and the GPU: its
   layers without experts, its per-layer inputs and the layers that share another layer's keys
   and values. Its greedy output is llama.cpp's, word for word. On an M2 it processes prompts as
@@ -31,6 +37,14 @@ What changed, for somebody deciding whether to upgrade.
   `--drafts 0` turns it off.
 - Gemma 4's GELU no longer turns into NaN on Metal for large activations.
 - A Qwen3.5 reply's thinking that begins with "thought" (as "thoughtful") keeps that word.
+- Gemma 4 26B-A4B no longer gives NaN logits (and a `<pad>` first token) for some prompts: its
+  dense `ffn_down`, whose K is not a multiple of four blocks, read stale activation sums past K
+  in the integer matrix product of prompt processing.
+- `opokay serve` with a Gemma 4 E4B reply and thinking on no longer sends the whole answer as
+  `reasoning_content` with an empty `content`: a reply that opens no thought channel is the
+  answer (26B-A4B's reply is still read as thinking from the start).
+- `summarize` (and the Ruby `opokay-summarize`) asks for Markdown bullets, each line starting
+  with `* `, in the summaries of the parts, of the groups and of the whole.
 
 ## 0.1.2 - 2026-12-02
 
