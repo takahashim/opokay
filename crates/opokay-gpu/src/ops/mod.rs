@@ -1,6 +1,5 @@
 //! The model's operations on the GPU (`GpuBackend`'s methods forward here).
 
-mod attention;
 mod matmul;
 mod moe;
 

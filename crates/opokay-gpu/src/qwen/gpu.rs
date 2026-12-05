@@ -7,25 +7,12 @@ use opokay_model::{
     Act, AttnSpec, Config, DeltaNetWeights, GemmaOps, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
 };
 
-use super::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES, recurrence_cols};
+use super::attention::{self, Prefill};
+use super::shaders::recurrence_cols;
 use crate::kernels::KernelId;
+use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS, decode_attention};
+use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
-
-/// Passes of more rows than this take the tiled attention (`shaders::attn_tile`); fewer
-/// (decode, verification) the per-row one, with its keys split over workgroups.
-const TILE_MIN_ROWS: usize = 16;
-
-/// `OPOKAY_ATTN_COOP=0`: the prefill attention on neither cooperative matrices nor Apple's
-/// simdgroup matrices (to compare with the other kernels).
-fn attn_matrices_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("OPOKAY_ATTN_COOP").is_ok_and(|v| v == "0"))
-}
-
-/// Whether the prefill attention runs on cooperative matrices (`shaders::attn_coop`).
-fn attn_coop(caps: &crate::DeviceCaps) -> bool {
-    caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES && !attn_matrices_off()
-}
 
 /// A GPU context running qwen35 models, with the format its matrices are kept in.
 pub struct QwenGpu {
@@ -135,10 +122,28 @@ impl QwenGpu {
     /// (as `attention` and `gated_attention` choose them).
     fn layer_kernels(&self, cfg: &Config) -> Vec<KernelId> {
         let f16 = self.kv_f16;
-        let caps = self.gpu.g().caps.clone();
-        let apple = self.gpu.g().tuning.apple;
-        let coop =
-            |hd: usize| caps.subgroups && f16 && self.coop_attention && attn_coop(&caps) && (hd == 256 || hd == 512);
+        let (caps, tuning) = {
+            let g = self.gpu.g();
+            (g.caps.clone(), g.tuning.clone())
+        };
+        let apple = tuning.apple;
+        // (the kernel a long pass takes, for a layer of head size `hd`, `g` query heads per KV head)
+        let prefill = |family, hd, g| {
+            AttentionCase { family, rows: TILE_MIN_ROWS + 1, hd, g, kv_f16: f16, matrices: self.coop_attention }
+                .plan(&caps, &tuning)
+        };
+        let add_prefill = |plan: AttentionPlan, hd: usize, add: &mut dyn FnMut(KernelId)| match plan {
+            AttentionPlan::Coop => {
+                add(ModelKernel::QwVTail.into());
+                add(ModelKernel::QwAttnCoop { hd }.into());
+            }
+            AttentionPlan::Msl(k) => {
+                add(ModelKernel::QwVTail.into());
+                add(ModelKernel::QwAttnMsl(k).into());
+            }
+            AttentionPlan::Tile => add(ModelKernel::QwAttnTile { hd, f16 }.into()),
+            AttentionPlan::Split => {}
+        };
         let mut ids = Vec::new();
         let mut add = |id: KernelId| {
             if !ids.contains(&id) {
@@ -153,66 +158,39 @@ impl QwenGpu {
             }
             for i in 0..cfg.num_layers() {
                 let (nkv, hd, _) = cfg.attention_of(i);
-                add(KernelId::GmPrep { f16 });
-                add(KernelId::GmAttention { g: cfg.num_heads / nkv, hd, f16 });
-                add(KernelId::GmAttnCombine);
-                if coop(hd) {
-                    add(KernelId::QwVTail);
-                    add(KernelId::QwAttnCoop { hd });
-                }
+                add(ModelKernel::GmPrep { f16 }.into());
+                add(ModelKernel::GmAttention { g: cfg.num_heads / nkv, hd, f16 }.into());
+                add(ModelKernel::GmAttnCombine.into());
                 let g = cfg.num_heads / nkv;
-                if let Some(k) = attn_dec(&caps, &apple, hd, g, f16) {
-                    add(KernelId::GmAttnDec(k));
-                }
-                if f16 && self.coop_attention && caps.msl && apple.attn_msl && crate::msl::attn_takes(hd, g) {
-                    add(KernelId::QwVTail);
-                    add(KernelId::QwAttnMsl(crate::msl::Attn::new(hd, g, apple.attn_msl_heads, apple.attn_msl_rows)));
+                add_prefill(prefill(AttentionFamily::Gemma, hd, g), hd, &mut add);
+                if let Some(k) = decode_attention(&caps, &apple, hd, g, f16) {
+                    add(ModelKernel::GmAttnDec(k).into());
                 }
             }
         } else {
             let (nkv, hd) = (cfg.num_kv_heads, cfg.head_dim);
-            add(KernelId::QwQkPrep { f16 });
+            add(ModelKernel::QwQkPrep { f16 }.into());
             let (g, sg) = (cfg.num_heads / nkv, caps.subgroups);
             for r in 1..=super::shaders::attention_rows(g, hd, sg, caps.max_workgroup_storage) {
-                add(KernelId::QwAttention { g, hd, f16, r, sg });
+                add(ModelKernel::QwAttention { g, hd, f16, r, sg }.into());
             }
-            add(KernelId::QwAttnCombine);
-            if coop(hd) && hd == 256 {
-                add(KernelId::QwVTail);
-                add(KernelId::QwAttnCoop { hd });
-            } else if hd == 256 && caps.subgroups && caps.max_workgroup_storage >= ATTN_TILE_BYTES {
-                add(KernelId::QwAttnTile { hd, f16 });
-            }
+            add(ModelKernel::QwAttnCombine.into());
+            add_prefill(prefill(AttentionFamily::Qwen35 { gated: true }, hd, g), hd, &mut add);
             if cfg.layers.contains(&LayerKind::Linear) {
                 for id in [
-                    KernelId::QwConv,
-                    KernelId::QwConvState,
-                    KernelId::QwL2Norm,
-                    KernelId::QwGates,
-                    KernelId::QwRecurrence { cols: recurrence_cols(&caps) },
-                    KernelId::QwGatedNorm,
+                    ModelKernel::QwConv,
+                    ModelKernel::QwConvState,
+                    ModelKernel::QwL2Norm,
+                    ModelKernel::QwGates,
+                    ModelKernel::QwRecurrence { cols: recurrence_cols(&caps) },
+                    ModelKernel::QwGatedNorm,
                 ] {
-                    add(id);
+                    add(id.into());
                 }
             }
         }
         ids
     }
-}
-
-/// Gemma 4's `msl::decode` kernel for head size `hd`, `g` query heads per KV head, where the
-/// device takes it.
-fn attn_dec(
-    caps: &crate::device::DeviceCaps,
-    a: &crate::device::AppleTuning,
-    hd: usize,
-    g: usize,
-    f16: bool,
-) -> Option<crate::msl::AttnDec> {
-    (caps.msl && a.attn_dec && crate::msl::AttnDec::takes(hd, g, 1)).then(|| {
-        let gt = (1..=a.attn_dec_heads.min(g)).rev().find(|d| g.is_multiple_of(*d)).unwrap_or(1);
-        crate::msl::AttnDec { hd, gt, sgs: a.attn_dec_sgs, f16 }
-    })
 }
 
 impl QwenGpu {
@@ -243,7 +221,7 @@ impl QwenGpu {
         // in at the bindings of the K and V the kernel then does not read)
         let (k, v, k_norm) = kv.map_or((q, None, q_norm), |(k, v, k_norm)| (k, v, k_norm));
         g.dispatch(
-            KernelId::GmPrep { f16: store.kv.f16 },
+            ModelKernel::GmPrep { f16: store.kv.f16 },
             &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.unwrap_or(k).buf(), vector(q_norm), vector(k_norm), rope, &rows],
             &[
                 nh as u32,
@@ -258,70 +236,53 @@ impl QwenGpu {
             ((nh + if kv.is_some() { nkv } else { 0 }) as u32, t as u32),
         );
         let o = g.tensor(t, nh * hd);
-        // Prefill passes on cooperative matrices (Qwen's kernel without its gate, within the
-        // window, for heads of 256 and 512); the rest split the keys.
-        if t > TILE_MIN_ROWS
-            && (hd == 256 || hd == 512)
-            && g.caps.subgroups
-            && store.kv.f16
-            && self.coop_attention
-            && attn_coop(&g.caps)
-        {
-            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
-            let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
-            let runs = g.meta_buf(MetaBuf::QwRuns);
-            // (K's tail too: a block's slots past the sequence hold what an earlier sequence left,
-            // which moved the scores' rounding, so that a reply depended on what ran before it)
-            for c in [&vc, &kc] {
-                g.dispatch(
-                    KernelId::QwVTail,
-                    &[c, &rows, &runs, &pages],
-                    &[(kvd / 2) as u32, 0],
-                    (self.runs as u32, 1),
-                );
+        // Prefill passes on matrix units (Qwen's kernels without the gate, within the window);
+        // the rest split the keys.
+        let case = AttentionCase {
+            family: AttentionFamily::Gemma,
+            rows: t,
+            hd,
+            g: nh / nkv,
+            kv_f16: store.kv.f16,
+            matrices: self.coop_attention,
+        };
+        let call = Prefill {
+            o: &o,
+            qo: &qo,
+            kc: &kc,
+            vc: &vc,
+            gate: qo.buf(),
+            gated: false,
+            heads: nh,
+            kv_heads: nkv,
+            kv_dim: kvd,
+            first_key: 0,
+            window: window.unwrap_or(0),
+            scale,
+            runs: self.runs,
+        };
+        match case.plan(&g.caps, &g.tuning) {
+            AttentionPlan::Coop => {
+                attention::coop(&mut g, &call, hd);
+                return o;
             }
-            g.dispatch(
-                KernelId::QwAttnCoop { hd },
-                &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles, qh.buf()],
-                &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
-                (nh as u32, n_tiles),
-            );
-            return o;
-        }
-        // Apple GPUs: the same on Metal's 8x8 simdgroup matrices, in MSL (it gives the keys
-        // that do not count probability 0 by a select, so only V's tail is zeroed).
-        if t > TILE_MIN_ROWS
-            && store.kv.f16
-            && self.coop_attention
-            && g.caps.msl
-            && g.tuning.apple.attn_msl
-            && !attn_matrices_off()
-            && crate::msl::attn_takes(hd, nh / nkv)
-        {
-            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
-            let runs = g.meta_buf(MetaBuf::QwRuns);
-            g.dispatch(KernelId::QwVTail, &[&vc, &rows, &runs, &pages], &[(kvd / 2) as u32, 0], (self.runs as u32, 1));
-            let a = g.tuning.apple;
-            let k = crate::msl::Attn::new(hd, nh / nkv, a.attn_msl_heads, a.attn_msl_rows);
-            g.dispatch(
-                KernelId::QwAttnMsl(k),
-                &[o.buf(), qo.buf(), &kc, &vc, qo.buf(), &rows, &pages, &tiles],
-                &[nh as u32, nkv as u32, 0, scale.to_bits(), window.unwrap_or(0) as u32, kvd as u32, 0],
-                (k.head_groups(nh) as u32, n_tiles * k.parts() as u32),
-            );
-            return o;
+            AttentionPlan::Msl(k) => {
+                attention::simdgroup(&mut g, &call, k);
+                return o;
+            }
+            AttentionPlan::Tile | AttentionPlan::Split => {}
         }
         // Apple GPUs: the rows that see few keys on `msl::decode`, the others (if any) on the
         // split kernel, dispatched first (HISTORY 8.103).
         let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
         let a = g.tuning.apple;
-        let dec = attn_dec(&g.caps, &a, hd, nh / nkv, store.kv.f16);
+        let dec = decode_attention(&g.caps, &a, hd, nh / nkv, store.kv.f16);
         if dec.is_none() || keys > a.attn_dec_keys {
             Self::split_attention(&mut g, &o, &qo, &kc, &vc, spec, keys, store.kv.f16, kvd);
         }
         if let Some(k) = dec {
             g.dispatch(
-                KernelId::GmAttnDec(k),
+                ModelKernel::GmAttnDec(k),
                 &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages],
                 &[
                     nh as u32,
@@ -365,7 +326,7 @@ impl QwenGpu {
             (g.tensor(1, 1), g.tensor(1, 1))
         };
         g.dispatch(
-            KernelId::GmAttention { g: nh / nkv, hd, f16 },
+            ModelKernel::GmAttention { g: nh / nkv, hd, f16 },
             &[o.buf(), qo.buf(), kc, vc, &rows, &pages, po.buf(), pml.buf()],
             &[
                 nh as u32,
@@ -381,7 +342,7 @@ impl QwenGpu {
         );
         if nsplit > 1 {
             g.dispatch(
-                KernelId::GmAttnCombine,
+                ModelKernel::GmAttnCombine,
                 &[o.buf(), po.buf(), pml.buf()],
                 &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
                 (nh as u32, t as u32),
@@ -651,13 +612,13 @@ impl QwenOps for QwenGpu {
 
         let x = g.tensor(t, cd);
         g.dispatch(
-            KernelId::QwConv,
+            ModelKernel::QwConv,
             &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta, &store.ck_conv[lin]],
             &[cd as u32, kern as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
             (cgroups, t as u32),
         );
         g.dispatch(
-            KernelId::QwConvState,
+            ModelKernel::QwConvState,
             &[conv_st, qkv.buf(), &runs_meta],
             &[cd as u32, kern as u32],
             (cgroups, runs),
@@ -665,14 +626,14 @@ impl QwenOps for QwenGpu {
         let qk = g.tensor(t, 2 * nk * dk);
         let scale = 1.0 / (dk as f32).sqrt();
         g.dispatch(
-            KernelId::QwL2Norm,
+            ModelKernel::QwL2Norm,
             &[qk.buf(), x.buf()],
             &[cd as u32, nk as u32, dk as u32, scale.to_bits()],
             ((2 * nk) as u32, t as u32),
         );
         let gb = g.tensor(t, 2 * nv);
         g.dispatch(
-            KernelId::QwGates,
+            ModelKernel::QwGates,
             &[gb.buf(), ba.buf(), vector(&w.a_neg), vector(&w.dt_bias)],
             &[nv as u32],
             (nv.div_ceil(64) as u32, t as u32),
@@ -681,14 +642,14 @@ impl QwenOps for QwenGpu {
         let tiled = (c.v_order == VOrder::Tiled) as u32;
         let cols = recurrence_cols(&g.caps);
         g.dispatch(
-            KernelId::QwRecurrence { cols },
+            ModelKernel::QwRecurrence { cols },
             &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
             &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
             ((nv * (128 / cols)) as u32, runs),
         );
         let core = g.tensor(t, nv * dv);
         g.dispatch(
-            KernelId::QwGatedNorm,
+            ModelKernel::QwGatedNorm,
             &[core.buf(), o.buf(), z.buf(), vector(&w.norm)],
             &[nv as u32, dv as u32, store.cfg.rms_norm_eps.to_bits()],
             (nv as u32, t as u32),
@@ -719,7 +680,7 @@ impl QwenOps for QwenGpu {
         let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
         let qo = g.tensor(t, nh * hd);
         g.dispatch(
-            KernelId::QwQkPrep { f16: store.kv.f16 },
+            ModelKernel::QwQkPrep { f16: store.kv.f16 },
             &[
                 qo.buf(),
                 &kc,
@@ -746,81 +707,45 @@ impl QwenOps for QwenGpu {
         );
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
-        // Prefill passes: tiles of rows share the keys' loads, on cooperative matrices where
-        // there are 16x16 ones and the KV is f16 (`OPOKAY_ATTN_COOP=0`: the f32 tile kernel).
-        if t > TILE_MIN_ROWS
-            && hd == 256
-            && gated
-            && g.caps.subgroups
-            && store.kv.f16
-            && self.coop_attention
-            && attn_coop(&g.caps)
-        {
-            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
-            // (the queries in f16, 32 rows per tile; the heads of a tile are dispatched side by
-            // side: those of a KV head read the same keys at about the same time)
-            let qh = g.tensor(n_tiles as usize * 32, nh * hd / 2);
-            let runs = g.meta_buf(MetaBuf::QwRuns);
-            // (K's tail too: see `attention`)
-            for c in [&vc, &kc] {
-                g.dispatch(
-                    KernelId::QwVTail,
-                    &[c, &rows, &runs, &pages],
-                    &[(nkv * hd / 2) as u32, first_key as u32],
-                    (self.runs as u32, 1),
-                );
+        // Prefill passes: tiles of rows share the keys' loads, on matrix units where the device
+        // has them and the KV is f16 (`OPOKAY_ATTN_COOP=0`: the f32 tile kernel).
+        let case = AttentionCase {
+            family: AttentionFamily::Qwen35 { gated },
+            rows: t,
+            hd,
+            g: nh / nkv,
+            kv_f16: store.kv.f16,
+            matrices: self.coop_attention,
+        };
+        let call = Prefill {
+            o: &o,
+            qo: &qo,
+            kc: &kc,
+            vc: &vc,
+            gate: q.buf(),
+            gated,
+            heads: nh,
+            kv_heads: nkv,
+            kv_dim: nkv * hd,
+            first_key,
+            window: 0,
+            scale,
+            runs: self.runs,
+        };
+        match case.plan(&g.caps, &g.tuning) {
+            AttentionPlan::Coop => {
+                attention::coop(&mut g, &call, hd);
+                return o;
             }
-            g.dispatch(
-                KernelId::QwAttnCoop { hd: 256 },
-                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles, qh.buf()],
-                &[nh as u32, nkv as u32, first_key as u32, scale.to_bits(), 0, (nkv * hd) as u32, 1],
-                (nh as u32, n_tiles),
-            );
-            return o;
-        }
-        // Apple GPUs: the same on Metal's 8x8 simdgroup matrices, in MSL.
-        if t > TILE_MIN_ROWS
-            && gated
-            && store.kv.f16
-            && self.coop_attention
-            && g.caps.msl
-            && g.tuning.apple.attn_msl
-            && !attn_matrices_off()
-            && crate::msl::attn_takes(hd, nh / nkv)
-        {
-            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
-            let runs = g.meta_buf(MetaBuf::QwRuns);
-            // (V past the sequences' ends is read with probability 0: zeroed, as for `attn_coop`)
-            g.dispatch(
-                KernelId::QwVTail,
-                &[&vc, &rows, &runs, &pages],
-                &[(nkv * hd / 2) as u32, first_key as u32],
-                (self.runs as u32, 1),
-            );
-            let a = g.tuning.apple;
-            let k = crate::msl::Attn::new(hd, nh / nkv, a.attn_msl_heads, a.attn_msl_rows);
-            g.dispatch(
-                KernelId::QwAttnMsl(k),
-                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles],
-                &[nh as u32, nkv as u32, first_key as u32, scale.to_bits(), 0, (nkv * hd) as u32, 1],
-                (k.head_groups(nh) as u32, n_tiles * k.parts() as u32),
-            );
-            return o;
-        }
-        if t > TILE_MIN_ROWS
-            && hd == 256
-            && gated
-            && g.caps.subgroups
-            && g.caps.max_workgroup_storage >= ATTN_TILE_BYTES
-        {
-            let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
-            g.dispatch(
-                KernelId::QwAttnTile { hd, f16: store.kv.f16 },
-                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, &tiles],
-                &[nh as u32, nkv as u32, first_key as u32, scale.to_bits()],
-                (n_tiles, nh as u32),
-            );
-            return o;
+            AttentionPlan::Msl(k) => {
+                attention::simdgroup(&mut g, &call, k);
+                return o;
+            }
+            AttentionPlan::Tile => {
+                attention::tile(&mut g, &call, hd, store.kv.f16);
+                return o;
+            }
+            AttentionPlan::Split => {}
         }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
         // least `Tuning::attn_min_span` keys.
@@ -842,7 +767,7 @@ impl QwenOps for QwenGpu {
         let cpr = n.div_ceil(r);
         let runs = g.meta_buf(MetaBuf::QwRuns);
         g.dispatch(
-            KernelId::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
+            ModelKernel::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
             &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf(), &runs],
             &[
                 nh as u32,
@@ -858,7 +783,7 @@ impl QwenOps for QwenGpu {
         );
         if nsplit > 1 {
             g.dispatch(
-                KernelId::QwAttnCombine,
+                ModelKernel::QwAttnCombine,
                 &[o.buf(), po.buf(), pml.buf(), q.buf()],
                 &[nh as u32, nkv as u32, nsplit as u32, hd as u32, gated as u32],
                 (nh as u32, t as u32),
@@ -951,7 +876,7 @@ impl GemmaOps for QwenGpu {
         let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
         let none = g.tensor(1, 1);
         g.dispatch(
-            KernelId::GmPrep { f16: store.kv.f16 },
+            ModelKernel::GmPrep { f16: store.kv.f16 },
             &[
                 none.buf(),
                 &kc,

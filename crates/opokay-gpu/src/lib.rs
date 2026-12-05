@@ -71,9 +71,6 @@ use weights::LoadReport;
 pub use weights::{Format, Matrix, Weight};
 pub(crate) use weights::{QROW_MOD, QROW_PAD, SCALE_PAD};
 
-/// The head size the attention kernels are written for (PLaMo 3's; qwen35 needs 256).
-pub(crate) const HEAD_DIM: usize = 128;
-
 type Pool = Arc<Mutex<HashMap<u64, Vec<Buf>>>>;
 
 /// A `[rows, cols]` f32 tensor on the GPU. Its buffer returns to the pool on drop.
@@ -140,7 +137,7 @@ struct Pass {
     ids: Vec<u32>,
     rows: usize,
     max_pos: usize,
-    /// Attention tiles (see `ATTN_TILE`).
+    /// Attention tiles (see `ATTN_TILE_ROWS`).
     tiles: usize,
 }
 
@@ -165,13 +162,6 @@ enum MetaBuf {
     Lookup = 6,
 }
 
-/// Workgroup memory of `attn_tile`: the `var<workgroup>` arrays of `ATTN_TILE` in
-/// shaders.rs (`qs`, `kv`, `ss`, `rm`, `rl`, `rc`, `kslot`), as a test checks.
-pub(crate) const ATTN_TILE_SHARED_BYTES: u32 = 1056 * 16 * 2 + 1056 * 4 + 32 * 4 * 4;
-/// The same without `qs`, for the variant that reads the queries from the buffer
-/// (`shaders::attn_tile(false)`).
-pub(crate) const ATTN_TILE_SHARED_BYTES_NO_QS: u32 = ATTN_TILE_SHARED_BYTES - 1056 * 16;
-
 impl Gpu {
     /// Opens the GPU (see `dev::Dev::open`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -192,14 +182,14 @@ impl Gpu {
     }
 
     fn from_device(mut dev: Dev, caps: DeviceCaps, env: Environment) -> Self {
-        let tuning = Tuning::for_device(&caps);
+        let tuning = env.tune(Tuning::for_device(&caps));
         let argmax_out = dev.storage("argmax", (ARGMAX_ROWS * 8) as u64);
         let argmax_part = dev.storage("argmax-part", (ARGMAX_ROWS * ARGMAX_SLICES * 16) as u64);
         let mut kernels = KernelCache::new(CompileSettings::for_device(&caps), env.compile_log);
         kernels.compile_ahead(&dev, &caps, &tuning, &kernels::base_kernels(&caps), "base kernels");
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] // (the gemv2 check is native)
         let mut b = Gpu {
-            rec: Recorder::new(dev, &tuning, env.profile.is_some()),
+            rec: Recorder::new(dev, &tuning, env.profile.is_some(), env.ablation),
             kernels,
             gemm: tuning.gemm,
             tuning,

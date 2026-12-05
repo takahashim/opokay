@@ -4,7 +4,8 @@
 
 use crate::device::{AppleTuning, DeviceCaps, Tuning};
 use crate::msl;
-use crate::{ATTN_TILE_SHARED_BYTES, ATTN_TILE_SHARED_BYTES_NO_QS, Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv};
+use crate::qwen::shaders::{ATTN_COOP_BYTES, ATTN_TILE_BYTES};
+use crate::{Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv};
 
 /// The kernels of `x [t, k] · w [n, k]^T`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,89 +273,98 @@ pub(crate) enum GluPlan {
     MatmulThenSwiglu,
 }
 
-/// Query heads per KV head with a compiled split-attention kernel (`attn_split{g}_..`).
-pub(crate) const SPLIT_GROUPS: [usize; 7] = [1, 2, 4, 6, 8, 12, 16];
-/// Query heads of one KV head a split-attention workgroup may take (`.._{hg}`).
-pub(crate) const SPLIT_HEAD_GROUPS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-/// Keys per chunk of the split attention kernels (`.._{ch}_..`).
-pub(crate) const SPLIT_CHUNKS: [usize; 2] = [16, 32];
-/// Rows per attention tile (`ATTN_TILE`'s `BM`).
+/// Rows per attention tile (`attn_tile`'s `BM`).
 pub(crate) const ATTN_TILE_ROWS: usize = 32;
 
-/// The kernels of one layer's attention over a pass.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
+/// Passes of more rows than this take a prefill attention kernel; fewer (decode,
+/// verification) the one that splits the keys over workgroups.
+pub(crate) const TILE_MIN_ROWS: usize = 16;
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
+/// Which model's attention: Qwen3.5's (a layer's gate may share the query projection; the
+/// kernels are written for heads of 256) or Gemma 4's (no gate, heads of 256 or 512).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttentionPlan {
-    /// A workgroup per row, KV head (`hg` of its query heads) and chunk of `ch` keys
-    /// (`nch` chunks), then `attn_combine`.
-    Split { g: usize, hg: usize, ch: usize, nch: usize },
-    /// The tiled kernel, with the keys in `nch` chunks of `ch` (merged by `attn_combine`
-    /// when more than one).
-    Tile { nch: usize, ch: usize },
-    /// A workgroup per row and head.
-    PerRow,
+pub(crate) enum AttentionFamily {
+    Qwen35 { gated: bool },
+    Gemma,
 }
 
-/// What an attention's plan depends on besides the device.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
+/// What a layer's attention kernel depends on besides the device.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttentionCase {
+    pub family: AttentionFamily,
     pub rows: usize,
-    pub hq: usize,
-    pub hkv: usize,
-    /// The layer's sliding window, if any.
-    pub window: Option<usize>,
-    /// The largest position in the pass.
-    pub max_pos: usize,
-    /// Attention tiles of the pass (runs of consecutive positions of one sequence).
-    pub tiles: usize,
+    pub hd: usize,
+    /// Query heads per KV head.
+    pub g: usize,
+    pub kv_f16: bool,
+    /// The caller allows the matrix units (`QwenGpu::coop_attention`).
+    pub matrices: bool,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
+/// The kernel a layer's attention runs in a pass (the keys are always split by the
+/// `Split` one's own rules).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AttentionPlan {
+    /// Tiles of 32 rows on cooperative matrices (16x16).
+    Coop,
+    /// The same on Apple's 8x8 simdgroup matrices.
+    Msl(msl::Attn),
+    /// Tiles of rows sharing the keys' loads, in f32 (Qwen3.5 only).
+    Tile,
+    /// A workgroup per row, the keys split over more when the rows alone give few.
+    Split,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 impl AttentionCase {
     pub(crate) fn plan(&self, caps: &DeviceCaps, tuning: &Tuning) -> AttentionPlan {
-        let &AttentionCase { rows: t, hq, hkv, window, max_pos, tiles } = self;
-        let g = hq / hkv;
-        let ctx = match window {
-            Some(w) => (max_pos + 1).min(w),
-            None => max_pos + 1,
+        let &AttentionCase { family, rows, hd, g, kv_f16, matrices } = self;
+        if rows <= TILE_MIN_ROWS {
+            return AttentionPlan::Split;
+        }
+        let (gated, coop_hd) = match family {
+            AttentionFamily::Qwen35 { gated } => (gated, hd == 256),
+            AttentionFamily::Gemma => (true, hd == 256 || hd == 512),
         };
-        let ch = if ctx <= tuning.short_context { 16 } else { 32 };
-        let nch = ctx.div_ceil(ch);
-        // Query heads per workgroup: few workgroups (short contexts, one KV head) leave
-        // the GPU idle, so the heads of a KV head are split over up to `attn_split_wgs`.
-        let hg = SPLIT_HEAD_GROUPS
-            .into_iter()
-            .find(|&h| g.is_multiple_of(h) && t * hkv * (g / h) * nch <= tuning.attn_split_wgs)
-            .unwrap_or(g);
-        // (the split attention reduces with subgroup shuffles)
-        let split_compiled = caps.subgroups && SPLIT_GROUPS.contains(&g) && SPLIT_HEAD_GROUPS.contains(&hg);
-        if t <= tuning.split_attn_max_rows && split_compiled {
-            return AttentionPlan::Split { g, hg, ch, nch };
+        let matrices = matrices && kv_f16 && tuning.matrix_attention;
+        let coop = caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES;
+        if gated && coop_hd && matrices && caps.subgroups && coop {
+            return AttentionPlan::Coop;
         }
-        if t > tuning.split_attn_max_rows && tuning.tile_wgs > 0 && tile_compiled(caps) {
-            // Split the keys into chunks while there are few workgroups (short passes over
-            // long contexts). Keys a tile can span: its first row's window up to its last.
-            let span = match window {
-                Some(w) => (max_pos + 1).min(w + ATTN_TILE_ROWS - 1),
-                None => max_pos + 1,
-            };
-            let nch = tuning.tile_wgs.div_ceil(tiles * hq).clamp(1, span.div_ceil(128));
-            let ch = span.div_ceil(nch).next_multiple_of(32);
-            return AttentionPlan::Tile { nch: span.div_ceil(ch), ch };
+        if gated && matrices && caps.msl && tuning.apple.attn_msl && msl::attn_takes(hd, g) {
+            let a = tuning.apple;
+            return AttentionPlan::Msl(msl::Attn::new(hd, g, a.attn_msl_heads, a.attn_msl_rows));
         }
-        AttentionPlan::PerRow
+        if family != AttentionFamily::Gemma
+            && gated
+            && hd == 256
+            && caps.subgroups
+            && caps.max_workgroup_storage >= ATTN_TILE_BYTES
+        {
+            return AttentionPlan::Tile;
+        }
+        AttentionPlan::Split
     }
 }
 
-/// Whether the tiled attention kernel is compiled: it needs subgroups, and the workgroup
-/// memory of one of its variants (see [`tile_stages_queries`]).
-pub(crate) fn tile_compiled(caps: &DeviceCaps) -> bool {
-    caps.subgroups && caps.max_workgroup_storage >= ATTN_TILE_SHARED_BYTES_NO_QS
-}
-
-/// Whether the tiled attention stages the tile's queries in workgroup memory (37.6 KiB in
-/// all), or reads them from the buffer at each block of keys (21.1 KiB: devices with 32
-/// KiB, such as Apple GPUs).
-pub(crate) fn tile_stages_queries(caps: &DeviceCaps) -> bool {
-    caps.max_workgroup_storage >= ATTN_TILE_SHARED_BYTES
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
+/// Gemma 4's `msl::decode` kernel for head size `hd`, `g` query heads per KV head, where the
+/// device takes it.
+pub(crate) fn decode_attention(
+    caps: &DeviceCaps,
+    a: &AppleTuning,
+    hd: usize,
+    g: usize,
+    f16: bool,
+) -> Option<msl::AttnDec> {
+    (caps.msl && a.attn_dec && msl::AttnDec::takes(hd, g, 1)).then(|| {
+        let gt = (1..=a.attn_dec_heads.min(g)).rev().find(|d| g.is_multiple_of(*d)).unwrap_or(1);
+        msl::AttnDec { hd, gt, sgs: a.attn_dec_sgs, f16 }
+    })
 }
 
 #[cfg(test)]
@@ -464,20 +474,44 @@ mod tests {
     }
 
     #[test]
-    fn attention_plans_split_decode_and_tile_prompts() {
+    fn attention_takes_the_kernel_of_its_device_and_model() {
         let (c, tu) = (caps(true, true), tuning());
-        let a =
-            |rows, max_pos, window| AttentionCase { rows, hq: 16, hkv: 8, window, max_pos, tiles: rows.div_ceil(32) };
-        // A decode row over a short context: 16-key chunks, heads split for workgroups.
-        assert_eq!(a(1, 40, None).plan(&c, &tu), AttentionPlan::Split { g: 2, hg: 1, ch: 16, nch: 3 });
-        assert!(matches!(a(16, 1000, None).plan(&c, &tu), AttentionPlan::Split { ch: 32, .. }));
-        // A prompt pass takes the tiled kernel; a sliding window bounds its span.
-        assert!(matches!(a(512, 511, None).plan(&c, &tu), AttentionPlan::Tile { .. }));
-        // (64 rows over a 1024-key window span 1055 keys: 9 chunks of 128)
-        assert_eq!(a(64, 4000, Some(1024)).plan(&c, &tu), AttentionPlan::Tile { nch: 9, ch: 128 });
-        // Without subgroups, or with the tiles off: the per-row kernel.
-        assert_eq!(a(1, 40, None).plan(&caps(false, false), &tu), AttentionPlan::PerRow);
-        let off = Tuning { tile_wgs: 0, ..tuning() };
-        assert_eq!(a(512, 511, None).plan(&c, &off), AttentionPlan::PerRow);
+        let qwen = |rows, hd| AttentionCase {
+            family: AttentionFamily::Qwen35 { gated: true },
+            rows,
+            hd,
+            g: 6,
+            kv_f16: true,
+            matrices: true,
+        };
+        let gemma = |rows, hd| AttentionCase { family: AttentionFamily::Gemma, g: 4, ..qwen(rows, hd) };
+        // decode and verification passes split the keys; prompts take the matrix kernel
+        assert_eq!(qwen(1, 256).plan(&c, &tu), AttentionPlan::Split);
+        assert_eq!(qwen(16, 256).plan(&c, &tu), AttentionPlan::Split);
+        assert_eq!(qwen(512, 256).plan(&c, &tu), AttentionPlan::Coop);
+        // Gemma's global heads of 512 take it too; Qwen's kernels are for 256
+        assert_eq!(gemma(512, 512).plan(&c, &tu), AttentionPlan::Coop);
+        assert_eq!(qwen(512, 512).plan(&c, &tu), AttentionPlan::Split);
+        // without matrices (f32 KV, the caller or `OPOKAY_ATTN_COOP=0`): Qwen's f32 tiles, Gemma splits
+        let f32kv = |c: AttentionCase| AttentionCase { kv_f16: false, ..c };
+        assert_eq!(f32kv(qwen(512, 256)).plan(&c, &tu), AttentionPlan::Tile);
+        assert_eq!(f32kv(gemma(512, 256)).plan(&c, &tu), AttentionPlan::Split);
+        let off = Tuning { matrix_attention: false, ..tu.clone() };
+        assert_eq!(qwen(512, 256).plan(&c, &off), AttentionPlan::Tile);
+        assert_eq!(AttentionCase { matrices: false, ..qwen(512, 256) }.plan(&c, &tu), AttentionPlan::Tile);
+        // no cooperative matrices, or no subgroups
+        assert_eq!(qwen(512, 256).plan(&caps(true, false), &tu), AttentionPlan::Tile);
+        assert_eq!(qwen(512, 256).plan(&caps(false, false), &tu), AttentionPlan::Split);
+        // an ungated Qwen2 layer has none of them
+        let plain = AttentionCase { family: AttentionFamily::Qwen35 { gated: false }, ..qwen(512, 256) };
+        assert_eq!(plain.plan(&c, &tu), AttentionPlan::Split);
+        // Apple: the simdgroup matrices where the device has no 16x16 ones
+        let mut m = caps(true, false);
+        m.msl = true;
+        let mut apple = tu.clone();
+        apple.apple.attn_msl = true;
+        assert!(matches!(qwen(512, 256).plan(&m, &apple), AttentionPlan::Msl(_)));
+        assert!(matches!(gemma(512, 512).plan(&m, &apple), AttentionPlan::Msl(_)));
+        assert_eq!(qwen(512, 128).plan(&m, &apple), AttentionPlan::Split);
     }
 }

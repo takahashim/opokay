@@ -110,6 +110,9 @@ pub struct Tuning {
     /// A dense MLP's gate/up GEMM ends with the GLU and the rounding for the down GEMM
     /// (`ops::mlp_glu`; `OPOKAY_GLU_FUSE=0` turns it off).
     pub glu_fuse: bool,
+    /// Prefill attention on cooperative matrices, or Apple's simdgroup matrices, where the
+    /// device has them (`OPOKAY_ATTN_COOP=0` turns it off, to compare with the other kernels).
+    pub matrix_attention: bool,
     /// Dispatches of a small pass recorded before it is first submitted (about one layer):
     /// the GPU then runs while the host records the rest. 2B GGUF decode 44.0 -> 44.8 tok/s.
     pub early_submit_dispatches: usize,
@@ -146,31 +149,11 @@ pub struct Tuning {
     /// 16 rows 185 / 116 / 109 / 180; single-row decode in tok/s with 1 / 4 / 8: 2B Q4_K_M
     /// 44.1 / 44.6 / 43.6, 0.8B Q2_K 166 / 188 / 184.
     pub gemvi_rows: usize,
-    /// Passes with at most this many rows use the split-key attention (a workgroup per
-    /// row and chunk of keys). Decode passes are rows of different requests, which the
-    /// tiled attention of prompt passes handles badly: 16 requests in one pass took 74 ms
-    /// with it against 38 ms (2B), so this covers every pass the decode kernels take in
-    /// one dispatch.
-    pub split_attn_max_rows: usize,
     /// The fewest keys of a span of the decode attention of qwen35 and Gemma 4 (`row_span`), a
     /// multiple of 32: a row's keys go to one workgroup per KV head and span. 256 on the 780M;
     /// on an M2 that left 4 workgroups a layer at 512 keys, and 64 takes 4.7 ms off a token of
     /// Gemma 4 E4B there (HISTORY 8.96).
     pub attn_min_span: usize,
-    /// Workgroups the split attention aims for at most when it splits heads: few
-    /// workgroups (short contexts, one KV head) leave the GPU idle, more reread the keys
-    /// for little gain (780M: 0.8B at 64 keys 26 -> 8.6 us per layer; 2B and 8B at 1024
-    /// keys slower when split).
-    pub attn_split_wgs: usize,
-    /// Contexts up to this many keys take 16-key chunks in the split attention, longer
-    /// ones 32: short chunks give short contexts more workgroups, longer ones keep the
-    /// merge (`attn_combine`, linear in the chunk count) cheap. Measured on a 780M:
-    /// decode attention at 1024 keys 129 -> 102 us per layer (2B), and the 0.8B (one KV
-    /// head) gains 11% at 256 keys over the per-head kernel.
-    pub short_context: usize,
-    /// Tiled attention for passes of more than `split_attn_max_rows` rows: keys are split
-    /// into chunks until about this many workgroups run (0: the per-row kernel instead).
-    pub tile_wgs: usize,
     /// The prefill GEMM and the kernels of passes of up to 16 rows when the caller does
     /// not choose.
     pub gemm: GemmKind,
@@ -257,6 +240,7 @@ impl Tuning {
         Tuning {
             submit_flops: 4e9,
             glu_fuse: true,
+            matrix_attention: true,
             early_submit_dispatches: 12,
             early_submit_max_rows: 16,
             gemv_int_max_rows: 48,
@@ -267,11 +251,7 @@ impl Tuning {
             gemv_f32_rows: 2,
             apple: AppleTuning::default(),
             gemvi_rows: 4,
-            split_attn_max_rows: 16,
             attn_min_span: 256,
-            attn_split_wgs: 64,
-            short_context: 64,
-            tile_wgs: 384,
             // (Qwen3.8-27B Q4_K_M, 512 rows: int8 92.0 tok/s, int16 59.6, coop 39.7; PPL on the
             // corpus 5.5182 against 5.5142, llama.cpp 5.5196. HISTORY 8.12)
             gemm: GemmKind::Int8,
@@ -321,10 +301,6 @@ impl Tuning {
                 attn_msl: true,
                 ..t.apple
             };
-            // (the tiled attention without staged queries: M2, 2B, ms per pass of 256 /
-            // 512 / 1024 rows with 64 / 128 / 192 / 384 workgroups 677 / 686 / 678 / 716,
-            // 1403 / 1399 / 1396 / 1427, 2931 / 2933 / 2933 / 2996; per-row 732 / 1628 / 3886)
-            t.tile_wgs = 128;
             t.attn_min_span = 64;
             if caps.coop_size == 8 {
                 // The 8x8 matrix GEMM in f32: 2.1x the f32 GEMM (256 rows 1744 -> 809 ms),
@@ -338,13 +314,6 @@ impl Tuning {
                 t.gemm = GemmKind::CoopF16;
                 t.multi_split_max_rows = GEMVM_MAX_T;
             }
-        }
-        if std::env::var("OPOKAY_GLU_FUSE").is_ok_and(|v| v == "0") {
-            t.glu_fuse = false;
-        }
-        // (`OPOKAY_SUBMIT_FLOPS=4e9`: to measure the submission interval)
-        if let Some(v) = std::env::var("OPOKAY_SUBMIT_FLOPS").ok().and_then(|v| v.parse::<f64>().ok()) {
-            t.submit_flops = v;
         }
         t
     }
@@ -399,16 +368,70 @@ pub(crate) struct Environment {
     /// `OPOKAY_DEVICE=metal` (macOS): Metal directly, without wgpu.
     #[cfg(target_os = "macos")]
     pub metal_direct: bool,
+    /// `OPOKAY_GLU_FUSE=0`: the gate/up GEMM does not end with the GLU.
+    pub glu_fuse_off: bool,
+    /// `OPOKAY_ATTN_COOP=0`: no prefill attention on matrix units.
+    pub matrix_attention_off: bool,
+    /// `OPOKAY_SUBMIT_FLOPS=4e9`: the submission interval, to measure it.
+    pub submit_flops: Option<f64>,
+    pub ablation: Ablation,
 }
 
 impl Environment {
     pub(crate) fn read() -> Self {
+        let var = |name: &str| std::env::var(name).ok();
+        let ablate = var("OPOKAY_ABLATE").unwrap_or_default();
         Environment {
-            profile: std::env::var("OPOKAY_PROFILE").ok().map(|v| if v == "2" { 2 } else { 1 }),
+            profile: var("OPOKAY_PROFILE").map(|v| if v == "2" { 2 } else { 1 }),
             compile_log: std::env::var_os("OPOKAY_COMPILE_LOG").is_some(),
             software: std::env::var_os("OPOKAY_SOFTWARE_GPU").is_some_and(|v| v == "1"),
             #[cfg(target_os = "macos")]
-            metal_direct: std::env::var("OPOKAY_DEVICE").is_ok_and(|v| v == "metal"),
+            metal_direct: var("OPOKAY_DEVICE").is_some_and(|v| v == "metal"),
+            glu_fuse_off: var("OPOKAY_GLU_FUSE").is_some_and(|v| v == "0"),
+            matrix_attention_off: var("OPOKAY_ATTN_COOP").is_some_and(|v| v == "0"),
+            submit_flops: var("OPOKAY_SUBMIT_FLOPS").and_then(|v| v.parse().ok()),
+            ablation: Ablation::parse(&ablate),
         }
+    }
+
+    /// `tuning` with what the environment sets over it.
+    pub(crate) fn tune(&self, mut tuning: Tuning) -> Tuning {
+        if self.glu_fuse_off {
+            tuning.glu_fuse = false;
+        }
+        if self.matrix_attention_off {
+            tuning.matrix_attention = false;
+        }
+        if let Some(flops) = self.submit_flops {
+            tuning.submit_flops = flops;
+        }
+        tuning
+    }
+}
+
+/// `OPOKAY_ABLATE=a,b,...` (measurement only): dispatches whose label (kernel name, and
+/// `NxK` for a matrix product) start with one of these are not recorded, so that the
+/// wall-clock time without them can be measured; `OPOKAY_ABLATE=only:a,b,...` keeps only
+/// those. The results are wrong.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ablation {
+    only: bool,
+    prefixes: Vec<String>,
+}
+
+impl Ablation {
+    fn parse(spec: &str) -> Self {
+        let (only, list) = spec.strip_prefix("only:").map_or((false, spec), |rest| (true, rest));
+        Ablation { only, prefixes: list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect() }
+    }
+
+    /// Whether the dispatch labelled `label` is left out (the label is built only if some
+    /// prefix is set).
+    pub(crate) fn skips(&self, label: impl FnOnce() -> String) -> bool {
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        let label = label();
+        self.prefixes.iter().any(|p| label.starts_with(p.as_str())) != self.only
     }
 }
