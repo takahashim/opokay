@@ -211,7 +211,7 @@ impl QwenOps for Cpu {
         }
         if self.round_embedding {
             for v in &mut x {
-                *v = opokay_core::bf16_to_f32(opokay_core::weights::f32_to_bf16(*v));
+                *v = opokay_core::bf16_to_f32(opokay_core::bf16::f32_to_bf16(*v));
             }
         }
         tensor(self.pass.rows(), m.k, x)

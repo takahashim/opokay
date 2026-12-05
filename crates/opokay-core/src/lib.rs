@@ -1,6 +1,7 @@
 //! What the models share: GGUF and safetensors files, the ggml and opokay quantization
 //! formats, and the paged KV cache with the row metadata of a forward pass.
 
+pub mod bf16;
 pub mod ggml;
 pub mod gguf;
 pub mod gguf_write;
@@ -16,7 +17,8 @@ pub mod quantize;
 pub mod testing;
 pub mod weights;
 
+pub use bf16::bf16_to_f32;
 pub use kv::{KvCache, KvFull, MAX_CACHED, MIN_REUSE, PAGE, PageCopy, SeqId};
 pub use pass::{PassMeta, PassRows};
 pub use quant::Quant;
-pub use weights::{TensorRef, Weights, bf16_to_f32};
+pub use weights::{TensorRef, Weights};

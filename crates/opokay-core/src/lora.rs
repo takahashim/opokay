@@ -19,8 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::bf16::f32_to_bf16;
 use crate::ggml::GgmlType;
-use crate::weights::{TensorRef, Weights, f32_to_bf16};
+use crate::weights::{TensorRef, Weights};
 
 /// What PEFT puts before a module's own path in the file.
 const PREFIX: &str = "base_model.model.";

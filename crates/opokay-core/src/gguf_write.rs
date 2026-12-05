@@ -16,9 +16,9 @@ use anyhow::{Context, Result, bail, ensure};
 use half::f16;
 use rayon::prelude::*;
 
+use crate::bf16::f32_to_bf16;
 use crate::ggml::GgmlType;
 use crate::gguf::ValueType;
-use crate::weights::f32_to_bf16;
 
 pub const GGUF_VERSION: u32 = 3;
 /// `general.alignment` when a file does not say.

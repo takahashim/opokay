@@ -6,7 +6,7 @@ use anyhow::Result;
 use half::f16;
 use rayon::prelude::*;
 
-use crate::bf16_to_f32;
+use crate::bf16::bf16_to_f32;
 
 /// How matrix weights are stored on the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
