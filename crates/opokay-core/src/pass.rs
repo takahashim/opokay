@@ -1,6 +1,6 @@
 //! The rows of a forward pass: what each row is and which KV pages it reads and writes.
 
-use crate::kv;
+use crate::page;
 
 /// Row metadata of one forward pass. Rows of the same sequence are consecutive and have
 /// consecutive positions; every row sees the keys of its own sequence at positions `<= pos`.
@@ -38,7 +38,7 @@ impl PassMeta {
 
     /// The arena slot of position `pos` of row `row`'s sequence.
     pub fn slot(&self, row: usize, pos: usize) -> usize {
-        kv::slot(self.page_table(row), pos)
+        page::slot(self.page_table(row), pos)
     }
 }
 

@@ -10,16 +10,8 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 
+use crate::page::{PAGE, slot};
 use crate::pass::{PassMeta, PassRows};
-
-/// KV cache page size in tokens. Sequences own lists of pages; a page can be shared by
-/// several sequences (common prefixes) and is copied before it is written while shared.
-pub const PAGE: usize = 128;
-
-/// The arena slot of position `pos` of a sequence whose page table is `pages`.
-pub fn slot(pages: &[u32], pos: usize) -> usize {
-    pages[pos / PAGE] as usize * PAGE + pos % PAGE
-}
 
 /// Shortest common prefix worth reusing (shorter ones are recomputed).
 pub const MIN_REUSE: usize = 16;

@@ -10,6 +10,7 @@ pub mod iq_tables;
 pub mod kv;
 pub mod layout;
 pub mod lora;
+pub mod page;
 pub mod pass;
 pub mod quant;
 pub mod quantize;
@@ -19,7 +20,8 @@ pub mod testing;
 pub mod weights;
 
 pub use bf16::bf16_to_f32;
-pub use kv::{KvCache, KvFull, MAX_CACHED, MIN_REUSE, PAGE, PageCopy, SeqId};
+pub use kv::{KvCache, KvFull, MAX_CACHED, MIN_REUSE, PageCopy, SeqId};
+pub use page::PAGE;
 pub use pass::{PassMeta, PassRows};
 pub use quant::Quant;
 pub use weights::{TensorRef, Weights};

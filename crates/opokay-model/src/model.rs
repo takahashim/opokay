@@ -582,7 +582,7 @@ impl<B: Backend> Model<B> {
             for p in first_pos..end {
                 meta.ids.push(next[p - first_pos]);
                 meta.pos.push(p as u32);
-                meta.kv_slot.push(opokay_core::kv::slot(pages, p) as u32);
+                meta.kv_slot.push(opokay_core::page::slot(pages, p) as u32);
                 meta.pt_off.push(off);
                 slot.push(st.slot);
             }

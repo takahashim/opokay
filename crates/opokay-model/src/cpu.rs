@@ -2,7 +2,7 @@
 //! matches HF transformers (`tests/golden.rs`) and is what the GPU is checked against.
 
 use anyhow::{Result, ensure};
-use opokay_core::{PAGE, TensorRef, kv};
+use opokay_core::{PAGE, TensorRef, page};
 use rayon::prelude::*;
 
 use crate::backend::{Act, AttnSpec, DeltaNetWeights, GemmaOps, MoeWeights, Pass, QwenOps};
@@ -411,7 +411,7 @@ impl QwenOps for Cpu {
                 let qh = &q[idx * hd..(idx + 1) * hd];
                 let pt = meta.page_table(ti);
                 let len = meta.pos[ti] as usize + 1;
-                let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
+                let key = |j: usize| page::slot(pt, j) * kv_dim + kvh * hd;
                 let mut o = attend_head(qh, kc, vc, first_key..len, key, scale);
                 if gated {
                     let g = &gate[idx * hd..(idx + 1) * hd];
@@ -512,7 +512,7 @@ impl Cpu {
                 let pt = meta.page_table(ti);
                 let len = meta.pos[ti] as usize + 1;
                 let first = window.map_or(0, |w| len.saturating_sub(w));
-                let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
+                let key = |j: usize| page::slot(pt, j) * kv_dim + kvh * hd;
                 attend_head(qh, kc, vc, first..len, key, scale)
             })
             .collect();
