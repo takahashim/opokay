@@ -108,7 +108,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   pre-tokenizer は `llama-bpe` (数字は 3 桁まで)、`ignore_merges` あり。チャットは `Format::Llama { knowledge }`: 全メッセージを trim し、
   チェックポイントのテンプレートに `Cutting Knowledge Date` があれば (3.1 以降) 先頭にその日付と今日の日付の system ターンを出す。
   `opokay convert` は HF の Llama を GGUF にする (q / k を llama.cpp の並びに戻す、`llama3` scaling は `rope_freqs.weight`)。
-  SentencePiece の GGUF (Llama 2 など) と BOS の自動付与 (生の補完) は未対応。
+  トークナイザは HF の `tokenizers` と llama.cpp に 46 万件で一致 (HISTORY 8.111)。SentencePiece の GGUF (Llama 2 など) と BOS の自動付与 (生の補完) は未対応。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 

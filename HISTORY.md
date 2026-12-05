@@ -3439,5 +3439,19 @@ PR #32 (Llama 3.x を HF と GGUF から読み、`opokay convert` で書く) を
 
 **確かめたこと**: 極小の Llama (head_dim 64、GQA、2 層、`llama3` scaling、乱数の重み、F32) を `opokay convert` で GGUF にして、`qwen_vs_cpu` の
 15 件が GPU と CPU で一致。PR 側は bartowski の Llama-3.2-1B-Instruct Q4_K_M を CPU で読んで greedy の答えを確かめている。
-**確かめていないこと**: 実モデルでの `opokay convert` の通し、実モデルの greedy の llama.cpp との一字一句の比較、GPU での実モデル、トークナイザの
-全語彙での llama.cpp との照合。
+**トークナイザの照合 (2026-12-05)**: llama.cpp の `models/ggml-vocab-llama-bpe.gguf` (語彙だけの GGUF) と、公式の Llama-3.2-1B-Instruct の
+`tokenizer.json` で、HF `tokenizers` 0.23.3、llama.cpp (別ディレクトリでビルド、`llama_tokenize` を直接呼ぶ小さなプログラム。BOS なし、特殊トークンの文字列は文字として)、
+opokay の `tokenizer.json` 経由と GGUF 経由の 4 つを、同じ 462,939 件で比べた。テキストはこのリポジトリの文書とソース (全体、行、5 行ずつ)、語彙
+全トークンの文字列 (そのまま、空白と改行を前に付けた形)、トークン 2〜8 個のランダムな連結 6 万件、境界条件の文字列 (空白の並び、数字、縮約、結合文字、絵文字、
+NFD など)。ハーネスは llama.cpp 自身の `.inp` / `.out` の 46 件を 0 件の違いで再現してから使った。
+- 直す前: HF と llama.cpp は 462,939 件すべて一致。opokay はどちらの経路も 102 件で食い違い、2 つの経路の間は 0 件。原因は NFC (下)。
+- 直した後: 4 つが 462,939 件すべて一致 (違い 0)。
+- `ignore_merges` を外すと llama.cpp 自身の 46 件のうち 1 件 (`[34, 91163, 101798]`) が食い違う (この修正の裏づけ)。
+- NFC: opokay はバイトレベルの BPE すべてに NFC を掛けていた。Qwen の `tokenizer.json` には NFC の normalizer があるが、Llama 3 のは `null` で、
+  llama.cpp の BPE も掛けない。nukta 付きのデーヴァナーガリー文字 (U+095C など) とギリシャ語の tonos 付きの文字がずれた。`normalizer` が NFC のときだけ掛ける
+  (GGUF は `tokenizer.ggml.normalizer.nfc`、キーがなければ従来どおり。ただし `llama-bpe` は掛けない)。
+- Qwen2.5-0.5B の `tokenizer.json` でも同じ 462,939 件を HF と比べ、違い 0 (直す前後で Qwen の動作は変わらない)。
+- 再現: `crates/opokay-model/tests/llama_cpp_vocab.rs` (`matches_llama_cpps_vocab_tests` は llama.cpp の 46 件、`dump_ids_of_a_corpus` は任意のコーパスの id を出す)。
+- 範囲外: Gemma 4 の語彙データ (形式が違い、ハーネスが読めない。Gemma の経路は今回触っていない)、`parse_special` ありの特殊トークンの文字列、BOS の付与。
+
+**確かめていないこと**: 実モデルでの `opokay convert` の通し、実モデルの greedy の llama.cpp との一字一句の比較、GPU での実モデル。
