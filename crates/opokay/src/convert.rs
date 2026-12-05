@@ -232,6 +232,12 @@ impl Hyper {
             c["architectures"]
         );
         ensure!(c["use_sliding_window"].as_bool() != Some(true), "use_sliding_window is true: a window is not written");
+        ensure!(
+            c["hidden_act"].as_str().is_none_or(|a| a == "silu"),
+            "hidden_act is {}: llama.cpp's {} runs SiLU",
+            c["hidden_act"],
+            arch.name()
+        );
         if arch == Arch::Llama {
             ensure!(c["attention_bias"].as_bool() != Some(true), "attention_bias is true: a bias is not written");
             ensure!(c["mlp_bias"].as_bool() != Some(true), "mlp_bias is true: a bias is not written");
@@ -451,6 +457,8 @@ struct Tokenizer {
     add_special: BTreeMap<&'static str, bool>,
     chat_template: Option<String>,
     nfc: bool,
+    /// Write `tokenizer.ggml.normalizer.nfc` even when false.
+    say_nfc: bool,
     clean_spaces: Option<bool>,
     /// The `tokenizer.ggml.pre` name of the architecture's pre-tokenizer.
     pre_name: &'static str,
@@ -583,7 +591,9 @@ impl Tokenizer {
             special_ids,
             add_special,
             chat_template: template,
-            nfc: tj["normalizer"]["type"].as_str() == Some("NFC"),
+            nfc: opokay_model::tokenizer::normalizes_to_nfc(&tj["normalizer"]),
+            // (the file says it unless the reader would guess it right: it takes Llama 3's as none)
+            say_nfc: arch == Arch::Qwen2,
             clean_spaces: tc["clean_up_tokenization_spaces"].as_bool(),
             pre_name,
         })
@@ -614,6 +624,8 @@ impl Tokenizer {
         }
         if self.nfc {
             w.add("tokenizer.ggml.normalizer.nfc", Meta::Bool(true));
+        } else if self.say_nfc {
+            w.add("tokenizer.ggml.normalizer.nfc", Meta::Bool(false));
         }
         if let Some(v) = self.clean_spaces {
             w.add("tokenizer.ggml.clean_spaces", Meta::Bool(v));
@@ -972,6 +984,20 @@ mod tests {
         assert!(post_processor_adds_bos(&template(serde_json::json!([eos, a])), Some(6)).is_err());
         assert!(post_processor_adds_bos(&template(serde_json::json!([bos, a])), Some(7)).is_err());
         assert!(post_processor_adds_bos(&serde_json::json!({ "type": "BertProcessing" }), None).is_err());
+    }
+
+    #[test]
+    fn an_activation_other_than_silu_is_refused() {
+        let cfg = |act: &str| {
+            serde_json::from_str::<Value>(&format!(
+                r#"{{"model_type":"llama","architectures":["LlamaForCausalLM"],"num_hidden_layers":1,"max_position_embeddings":64,
+                "hidden_size":32,"intermediate_size":64,"num_attention_heads":2,"rms_norm_eps":1e-5,"vocab_size":10{act}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(Hyper::read(&cfg("")).is_ok());
+        assert!(Hyper::read(&cfg(r#","hidden_act":"silu""#)).is_ok());
+        assert!(Hyper::read(&cfg(r#","hidden_act":"gelu""#)).is_err());
     }
 
     #[test]

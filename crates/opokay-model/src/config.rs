@@ -422,11 +422,13 @@ impl Config {
                 hidden / heads
             }
         };
+        // (as `opokay convert` reads them: `rope_parameters` of newer configs before the top level
+        // and `rope_scaling` of older ones)
         let rope_params = t.get("rope_parameters").filter(|v| v.is_object());
-        let scaling = t.get("rope_scaling").filter(|v| !v.is_null()).or(rope_params);
-        let rope_theta = t
-            .get("rope_theta")
-            .or_else(|| rope_params.and_then(|r| r.get("rope_theta")))
+        let scaling = rope_params.or_else(|| t.get("rope_scaling").filter(|v| !v.is_null()));
+        let rope_theta = rope_params
+            .and_then(|r| r.get("rope_theta"))
+            .or_else(|| t.get("rope_theta"))
             .and_then(Value::as_f64)
             // (HF's default, which `opokay convert` and llama.cpp take too when a file names none)
             .unwrap_or(10000.0);
@@ -600,6 +602,10 @@ impl Config {
         let rotary_dim = num("rope.dimension_count").map_or(head_dim, |d| d as usize);
         let rope_factors = match tensor("rope_freqs.weight") {
             Some(t) => {
+                // (llama.cpp writes the tensor for `llama3` and leaves the type at none)
+                if let Some(kind) = g.meta.get("llama.rope.scaling.type").and_then(Meta::as_str) {
+                    ensure!(matches!(kind, "none" | "linear" | "llama3"), "rope scaling {kind:?} is not supported");
+                }
                 let v = t.to_f32_vec();
                 ensure!(v.len() == rotary_dim / 2, "rope_freqs.weight has {} entries", v.len());
                 v
@@ -874,6 +880,18 @@ mod tests {
             "",
         );
         let c = Config::from_hf_json(&plain).unwrap();
+        assert_eq!(c.inv_freq()[7], 1.0 / 500000f32.powf(14.0 / 16.0));
+    }
+
+    #[test]
+    fn a_llama_config_reads_its_rope_keys_as_convert_does() {
+        // (`rope_parameters` before the top level's `rope_theta` and `rope_scaling`)
+        let both = LLAMA_JSON.replace(
+            "\"rope_theta\":500000.0,",
+            "\"rope_theta\":1.0,\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":500000.0},",
+        );
+        let c = Config::from_hf_json(&both).unwrap();
+        assert_eq!(c.rope_theta, 500000.0);
         assert_eq!(c.inv_freq()[7], 1.0 / 500000f32.powf(14.0 / 16.0));
     }
 

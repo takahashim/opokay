@@ -119,7 +119,7 @@ struct ByteLevelOpts {
 }
 
 /// Whether a `tokenizer.json`'s `normalizer` normalizes to NFC (alone or in a `Sequence`).
-fn normalizes_to_nfc(normalizer: &Value) -> bool {
+pub fn normalizes_to_nfc(normalizer: &Value) -> bool {
     match normalizer.get("type").and_then(Value::as_str) {
         Some("NFC") => true,
         Some("Sequence") => {
