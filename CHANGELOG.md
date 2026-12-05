@@ -2,8 +2,14 @@
 
 What changed, for somebody deciding whether to upgrade.
 
-## Unreleased
+## 0.1.3 - 2026-12-06
 
+- Llama 3 checkpoints load and run, from a Hugging Face directory or a GGUF file, and
+  `convert` writes them as it writes Qwen2: the llama3 rope scaling (from the file's
+  `rope_freqs` tensor, as llama.cpp writes it), tied embeddings, the llama-bpe tokenizer and
+  the Llama 3 chat template, stopping at `<|eot_id|>`. A GGUF file's q and k rows are put
+  back in the checkpoint's order as they are read (llama.cpp permutes them for its rope).
+  GGUF files with a SentencePiece tokenizer (Llama 2) are not read.
 - Gemma 4 E4B (Google's QAT Q4_0 GGUF, 5.15 GB) loads and runs on the CPU and the GPU: its
   layers without experts, its per-layer inputs and the layers that share another layer's keys
   and values. Its greedy output is llama.cpp's, word for word. On an M2 it processes prompts as

@@ -25,7 +25,7 @@ ruby/exe/opokay-review MODEL.gguf ARTICLE.md [--prompt P.md]   # as opokay revie
 scripts/docs.sh run DIR review MODEL --ruby   # the Ruby version from docs.sh (Ruby runs inside bwrap too)
 ruby -Iruby/lib ruby/test/test_worker.rb               # tests of the worker's requests (0.8B, CPU, about 2 s)
 ruby -Iruby/lib ruby/test/test_bin.rb                  # finding the binary, what require loads, building the gem (no model)
-ruby ruby/script/build_gem.rb arm64-darwin target/release/opokay -o pkg   # a gem with the binary (pkg/opokay-0.1.2-arm64-darwin.gem)
+ruby ruby/script/build_gem.rb arm64-darwin target/release/opokay -o pkg   # a gem with the binary (pkg/opokay-0.1.3-arm64-darwin.gem)
 ```
 
 - `lib/opokay/worker.rb`: `Opokay::Worker` (the child process and its requests). `extract`, `count`,
