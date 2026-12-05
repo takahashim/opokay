@@ -1,8 +1,8 @@
 //! The prefill attention kernels' dispatches, shared by Qwen3.5's attention and Gemma 4's:
 //! which one runs is [`crate::plan::AttentionCase::plan`]'s to say, how it is called is here.
 
-use crate::kernels::KernelId;
 use crate::msl;
+use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, Gpu, MetaBuf, Tensor};
 
 /// What the prefill kernels read of a layer's attention call.
@@ -49,7 +49,7 @@ impl Prefill<'_> {
         let runs = g.meta_buf(MetaBuf::QwRuns);
         for c in bufs {
             g.dispatch(
-                KernelId::QwVTail,
+                ModelKernel::QwVTail,
                 &[c, &rows, &runs, &pages],
                 &[(self.kv_dim / 2) as u32, self.first_key as u32],
                 (self.runs as u32, 1),
@@ -69,7 +69,7 @@ pub(super) fn coop(g: &mut Gpu, c: &Prefill, hd: usize) {
     // which moved the scores' rounding, so that a reply depended on what ran before it)
     c.zero_tails(g, &[c.vc, c.kc]);
     g.dispatch(
-        KernelId::QwAttnCoop { hd },
+        ModelKernel::QwAttnCoop { hd },
         &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, &rows, &pages, &tiles, qh.buf()],
         &c.params(),
         (c.heads as u32, n_tiles),
@@ -83,7 +83,7 @@ pub(super) fn simdgroup(g: &mut Gpu, c: &Prefill, k: msl::Attn) {
     let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
     c.zero_tails(g, &[c.vc]);
     g.dispatch(
-        KernelId::QwAttnMsl(k),
+        ModelKernel::QwAttnMsl(k),
         &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, &rows, &pages, &tiles],
         &c.params(),
         (k.head_groups(c.heads) as u32, n_tiles * k.parts() as u32),
@@ -95,7 +95,7 @@ pub(super) fn tile(g: &mut Gpu, c: &Prefill, hd: usize, f16: bool) {
     let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
     let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
     g.dispatch(
-        KernelId::QwAttnTile { hd, f16 },
+        ModelKernel::QwAttnTile { hd, f16 },
         &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, &rows, &pages, &tiles],
         &c.params()[..4],
         (n_tiles, c.heads as u32),

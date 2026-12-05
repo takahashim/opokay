@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::dev::{Dev, Kernel};
 use crate::device::{CompileSettings, DeviceCaps, Tuning};
 use crate::plan::{self, MatmulCase};
+use crate::qwen::kernels::ModelKernel;
 use crate::{
     Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv, QROW_MOD, QROW_PAD, SCALE_PAD, gemm_int, gemv_f32, gemv_int, msl,
     shaders, steps,
@@ -157,64 +158,20 @@ pub(crate) enum KernelId {
     GeluMulCols,
     Scale,
     Add,
-    /// qwen35 (`qwen::shaders`): the DeltaNet's convolution, its state, the q/k
-    /// normalisation, the gates, the recurrence and the gated norm.
-    QwConv,
-    QwConvState,
-    QwL2Norm,
-    QwGates,
-    QwRecurrence {
-        /// State columns per workgroup (`qwen::shaders::recurrence_cols`).
-        cols: usize,
-    },
-    QwGatedNorm,
-    /// qwen35: q/k norm, RoPE and the KV write; the gated attention for `g` query heads per
-    /// KV head and head size `hd`.
-    QwQkPrep {
-        f16: bool,
-    },
-    /// (and groups of up to `r` rows of a sequence sharing the loads of the KV)
-    QwAttention {
-        g: usize,
-        hd: usize,
-        f16: bool,
-        r: usize,
-        sg: bool,
-    },
-    QwAttnCombine,
-    /// qwen35: the tiled attention of prefill passes, for head size `hd`.
-    QwAttnTile {
-        hd: usize,
-        f16: bool,
-    },
-    /// qwen35: the prefill attention on cooperative matrices (head size 256, or Gemma 4's 512;
-    /// f16 KV), and the zeroing of the V it reads past the sequences' ends.
-    QwAttnCoop {
-        hd: usize,
-    },
-    QwVTail,
-    /// qwen35: the prefill attention of `QwAttnCoop` in MSL on Apple GPUs (`msl::attn`).
-    QwAttnMsl(msl::Attn),
-    /// Gemma 4's attention of rows that see few keys, on Apple GPUs (`msl::decode`).
-    GmAttnDec(msl::AttnDec),
-    /// Gemma 4: q/k/v norms, RoPE and the KV write; the attention without a gate, within a
-    /// window, for `g` query heads per KV head and head size `hd`; its merge.
-    GmPrep {
-        f16: bool,
-    },
-    GmAttention {
-        g: usize,
-        hd: usize,
-        f16: bool,
-    },
-    GmAttnCombine,
+    /// A layer kernel of qwen35 or Gemma 4.
+    Model(ModelKernel),
+}
+
+impl From<ModelKernel> for KernelId {
+    fn from(k: ModelKernel) -> Self {
+        KernelId::Model(k)
+    }
 }
 
 impl KernelId {
     /// Its name, for the compile log, the profile and the device's labels.
     pub(crate) fn name(self) -> String {
         use KernelId::*;
-        let kv = |f16: bool| if f16 { "_kvh" } else { "" };
         let gl = |glu: bool| if glu { "g" } else { "" };
         match self {
             Gemv1(f) => format!("gemv1_{}", f.suffix()),
@@ -289,32 +246,7 @@ impl KernelId {
             GeluMulCols => "gelu_mul_cols".into(),
             Scale => "scale".into(),
             Add => "add".into(),
-            QwConv => "qw_conv".into(),
-            QwConvState => "qw_conv_state".into(),
-            QwL2Norm => "qw_l2norm".into(),
-            QwGates => "qw_gates".into(),
-            QwRecurrence { cols } => {
-                if cols == 128 {
-                    "qw_recurrence".into()
-                } else {
-                    format!("qw_recurrence_c{cols}")
-                }
-            }
-            QwGatedNorm => "qw_gated_norm".into(),
-            QwQkPrep { f16 } => format!("qw_qk_prep{}", kv(f16)),
-            QwAttention { g, hd, f16, r, sg } => {
-                format!("qw_attention_g{g}_d{hd}_r{r}{}{}", if sg { "_sg" } else { "" }, kv(f16))
-            }
-            QwAttnCombine => "qw_attn_combine".into(),
-            QwAttnTile { hd, f16 } => format!("qw_attn_tile_d{hd}{}", kv(f16)),
-            QwAttnCoop { hd: 256 } => "qw_attn_coop".into(),
-            QwAttnCoop { hd } => format!("qw_attn_coop_d{hd}"),
-            QwVTail => "qw_v_tail".into(),
-            QwAttnMsl(k) => format!("qw_attn_msl_d{}_g{}_h{}_r{}", k.hd, k.g, k.gt, k.r),
-            GmAttnDec(k) => format!("gm_attn_dec_d{}_h{}_s{}{}", k.hd, k.gt, k.sgs, kv(k.f16)),
-            GmPrep { f16 } => format!("gm_prep{}", kv(f16)),
-            GmAttention { g, hd, f16 } => format!("gm_attention_g{g}_d{hd}{}", kv(f16)),
-            GmAttnCombine => "gm_attn_combine".into(),
+            Model(m) => m.name(),
         }
     }
 
@@ -358,23 +290,7 @@ impl KernelId {
             EmbedQ4k => &[false, true, true, true],
             Argmax1 | Argmax2 | Swiglu | GeluGlu | GeluMulCols | Add => &[false, true],
             Scale => &[false],
-            QwConv => &[false, true, true, true, true, false],
-            QwConvState => &[false, true, true],
-            QwL2Norm => &[false, true],
-            QwGates | QwGatedNorm => &[false, true, true, true],
-            QwRecurrence { .. } => &[false, false, true, true, true, true, false],
-            QwQkPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
-            QwAttention { .. } => &[false, true, true, true, true, true, true, false, false, true],
-            QwAttnCombine => &[false, true, true, true],
-            QwAttnTile { .. } => &[false, true, true, true, true, true, true, true],
-            // (and the queries in f16)
-            QwAttnCoop { .. } => &[false, true, true, true, true, true, true, true, false],
-            QwVTail => &[false, true, true, true],
-            QwAttnMsl(_) => &[false, true, true, true, true, true, true, true],
-            GmAttnDec(_) => &[false, true, true, true, true, true],
-            GmPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
-            GmAttention { .. } => &[false, true, true, true, true, true, false, false],
-            GmAttnCombine => &[false, true, true],
+            Model(m) => m.read_only(),
         }
     }
 
@@ -470,29 +386,7 @@ impl KernelId {
             GeluMulCols => GELU_MUL_COLS.into(),
             Scale => SCALE.into(),
             Add => ADD.into(),
-            QwConv => crate::qwen::shaders::CONV.into(),
-            QwConvState => crate::qwen::shaders::CONV_STATE.into(),
-            QwL2Norm => crate::qwen::shaders::L2NORM.into(),
-            QwGates => crate::qwen::shaders::GATES.into(),
-            QwRecurrence { cols } => crate::qwen::shaders::recurrence(cols),
-            QwGatedNorm => crate::qwen::shaders::GATED_NORM.into(),
-            QwQkPrep { f16 } => crate::qwen::shaders::qk_prep(f16),
-            QwAttention { g, hd, f16, r, sg } => crate::qwen::shaders::with_min_span(
-                crate::qwen::shaders::attention_with(g, hd, f16, r, sg, crate::qwen::shaders::scalar_pw(caps)),
-                tuning.attn_min_span,
-            ),
-            QwAttnCombine => crate::qwen::shaders::ATTN_COMBINE.into(),
-            QwAttnTile { hd, f16 } => crate::qwen::shaders::attn_tile(hd, f16),
-            QwAttnCoop { hd } => crate::qwen::shaders::attn_coop(hd),
-            QwVTail => crate::qwen::shaders::V_TAIL.into(),
-            QwAttnMsl(k) => k.source(),
-            GmAttnDec(k) => k.source(),
-            GmPrep { f16 } => crate::qwen::shaders::gemma_prep(f16),
-            GmAttention { g, hd, f16 } => crate::qwen::shaders::with_min_span(
-                crate::qwen::shaders::attention_plain(g, hd, f16),
-                tuning.attn_min_span,
-            ),
-            GmAttnCombine => crate::qwen::shaders::ATTN_COMBINE_PLAIN.into(),
+            Model(m) => m.source(caps, tuning),
         };
         fill_pads(&src)
     }
@@ -575,37 +469,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl), AddNormScale]);
     }
     out.extend([Swiglu, Add]);
-    out.extend([
-        QwConv,
-        QwConvState,
-        QwL2Norm,
-        QwGates,
-        QwRecurrence { cols: crate::qwen::shaders::recurrence_cols(caps) },
-        QwGatedNorm,
-        QwAttnCombine,
-    ]);
-    // (those of Qwen3.5-0.8B/4B and Qwen3.8-27B)
-    for f16 in [false, true] {
-        out.push(QwQkPrep { f16 });
-        for g in [4, 6] {
-            let sg = caps.subgroups;
-            for r in 1..=crate::qwen::shaders::attention_rows(g, 256, sg, caps.max_workgroup_storage) {
-                out.push(QwAttention { g, hd: 256, f16, r, sg });
-            }
-        }
-        if caps.subgroups && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_TILE_BYTES {
-            out.push(QwAttnTile { hd: 256, f16 });
-        }
-    }
-    if caps.subgroups && caps.coop_size == 16 && caps.max_workgroup_storage >= crate::qwen::shaders::ATTN_COOP_BYTES {
-        out.extend([QwAttnCoop { hd: 256 }, QwVTail]);
-    }
-    // (chosen at dispatch where `AppleTuning::attn_msl`; those of Qwen3.5-0.8B/9B and Qwen3.8-27B)
-    if caps.msl {
-        let t = crate::device::AppleTuning::default();
-        out.extend([4, 6].map(|g| QwAttnMsl(msl::Attn::new(256, g, t.attn_msl_heads, t.attn_msl_rows))));
-        out.push(QwVTail);
-    }
+    out.extend(ModelKernel::base(caps).into_iter().map(Model));
     out
 }
 
@@ -967,7 +831,7 @@ mod tests {
     #[test]
     fn attention_weights_are_scalars_on_apple_only() {
         let apple = DeviceCaps { vendor: Vendor::Apple, api: Api::Metal, ..vulkan() };
-        let id = KernelId::QwAttention { g: 7, hd: 64, f16: true, r: 4, sg: true };
+        let id = KernelId::Model(ModelKernel::QwAttention { g: 7, hd: 64, f16: true, r: 4, sg: true });
         let tuning = Tuning::for_device(&vulkan());
         let (on_apple, elsewhere) = (id.source(&apple, &tuning), id.source(&vulkan(), &tuning));
         assert!(on_apple.contains("var<workgroup> pw: array<f32,"), "{on_apple}");

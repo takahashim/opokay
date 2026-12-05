@@ -11,6 +11,7 @@ use super::attention::{self, Prefill};
 use super::shaders::recurrence_cols;
 use crate::kernels::KernelId;
 use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS, decode_attention};
+use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
 
 /// A GPU context running qwen35 models, with the format its matrices are kept in.
@@ -133,14 +134,14 @@ impl QwenGpu {
         };
         let add_prefill = |plan: AttentionPlan, hd: usize, add: &mut dyn FnMut(KernelId)| match plan {
             AttentionPlan::Coop => {
-                add(KernelId::QwVTail);
-                add(KernelId::QwAttnCoop { hd });
+                add(ModelKernel::QwVTail.into());
+                add(ModelKernel::QwAttnCoop { hd }.into());
             }
             AttentionPlan::Msl(k) => {
-                add(KernelId::QwVTail);
-                add(KernelId::QwAttnMsl(k));
+                add(ModelKernel::QwVTail.into());
+                add(ModelKernel::QwAttnMsl(k).into());
             }
-            AttentionPlan::Tile => add(KernelId::QwAttnTile { hd, f16 }),
+            AttentionPlan::Tile => add(ModelKernel::QwAttnTile { hd, f16 }.into()),
             AttentionPlan::Split => {}
         };
         let mut ids = Vec::new();
@@ -157,34 +158,34 @@ impl QwenGpu {
             }
             for i in 0..cfg.num_layers() {
                 let (nkv, hd, _) = cfg.attention_of(i);
-                add(KernelId::GmPrep { f16 });
-                add(KernelId::GmAttention { g: cfg.num_heads / nkv, hd, f16 });
-                add(KernelId::GmAttnCombine);
+                add(ModelKernel::GmPrep { f16 }.into());
+                add(ModelKernel::GmAttention { g: cfg.num_heads / nkv, hd, f16 }.into());
+                add(ModelKernel::GmAttnCombine.into());
                 let g = cfg.num_heads / nkv;
                 add_prefill(prefill(AttentionFamily::Gemma, hd, g), hd, &mut add);
                 if let Some(k) = decode_attention(&caps, &apple, hd, g, f16) {
-                    add(KernelId::GmAttnDec(k));
+                    add(ModelKernel::GmAttnDec(k).into());
                 }
             }
         } else {
             let (nkv, hd) = (cfg.num_kv_heads, cfg.head_dim);
-            add(KernelId::QwQkPrep { f16 });
+            add(ModelKernel::QwQkPrep { f16 }.into());
             let (g, sg) = (cfg.num_heads / nkv, caps.subgroups);
             for r in 1..=super::shaders::attention_rows(g, hd, sg, caps.max_workgroup_storage) {
-                add(KernelId::QwAttention { g, hd, f16, r, sg });
+                add(ModelKernel::QwAttention { g, hd, f16, r, sg }.into());
             }
-            add(KernelId::QwAttnCombine);
+            add(ModelKernel::QwAttnCombine.into());
             add_prefill(prefill(AttentionFamily::Qwen35 { gated: true }, hd, g), hd, &mut add);
             if cfg.layers.contains(&LayerKind::Linear) {
                 for id in [
-                    KernelId::QwConv,
-                    KernelId::QwConvState,
-                    KernelId::QwL2Norm,
-                    KernelId::QwGates,
-                    KernelId::QwRecurrence { cols: recurrence_cols(&caps) },
-                    KernelId::QwGatedNorm,
+                    ModelKernel::QwConv,
+                    ModelKernel::QwConvState,
+                    ModelKernel::QwL2Norm,
+                    ModelKernel::QwGates,
+                    ModelKernel::QwRecurrence { cols: recurrence_cols(&caps) },
+                    ModelKernel::QwGatedNorm,
                 ] {
-                    add(id);
+                    add(id.into());
                 }
             }
         }
@@ -220,7 +221,7 @@ impl QwenGpu {
         // in at the bindings of the K and V the kernel then does not read)
         let (k, v, k_norm) = kv.map_or((q, None, q_norm), |(k, v, k_norm)| (k, v, k_norm));
         g.dispatch(
-            KernelId::GmPrep { f16: store.kv.f16 },
+            ModelKernel::GmPrep { f16: store.kv.f16 },
             &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.unwrap_or(k).buf(), vector(q_norm), vector(k_norm), rope, &rows],
             &[
                 nh as u32,
@@ -281,7 +282,7 @@ impl QwenGpu {
         }
         if let Some(k) = dec {
             g.dispatch(
-                KernelId::GmAttnDec(k),
+                ModelKernel::GmAttnDec(k),
                 &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages],
                 &[
                     nh as u32,
@@ -325,7 +326,7 @@ impl QwenGpu {
             (g.tensor(1, 1), g.tensor(1, 1))
         };
         g.dispatch(
-            KernelId::GmAttention { g: nh / nkv, hd, f16 },
+            ModelKernel::GmAttention { g: nh / nkv, hd, f16 },
             &[o.buf(), qo.buf(), kc, vc, &rows, &pages, po.buf(), pml.buf()],
             &[
                 nh as u32,
@@ -341,7 +342,7 @@ impl QwenGpu {
         );
         if nsplit > 1 {
             g.dispatch(
-                KernelId::GmAttnCombine,
+                ModelKernel::GmAttnCombine,
                 &[o.buf(), po.buf(), pml.buf()],
                 &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
                 (nh as u32, t as u32),
@@ -611,13 +612,13 @@ impl QwenOps for QwenGpu {
 
         let x = g.tensor(t, cd);
         g.dispatch(
-            KernelId::QwConv,
+            ModelKernel::QwConv,
             &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta, &store.ck_conv[lin]],
             &[cd as u32, kern as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
             (cgroups, t as u32),
         );
         g.dispatch(
-            KernelId::QwConvState,
+            ModelKernel::QwConvState,
             &[conv_st, qkv.buf(), &runs_meta],
             &[cd as u32, kern as u32],
             (cgroups, runs),
@@ -625,14 +626,14 @@ impl QwenOps for QwenGpu {
         let qk = g.tensor(t, 2 * nk * dk);
         let scale = 1.0 / (dk as f32).sqrt();
         g.dispatch(
-            KernelId::QwL2Norm,
+            ModelKernel::QwL2Norm,
             &[qk.buf(), x.buf()],
             &[cd as u32, nk as u32, dk as u32, scale.to_bits()],
             ((2 * nk) as u32, t as u32),
         );
         let gb = g.tensor(t, 2 * nv);
         g.dispatch(
-            KernelId::QwGates,
+            ModelKernel::QwGates,
             &[gb.buf(), ba.buf(), vector(&w.a_neg), vector(&w.dt_bias)],
             &[nv as u32],
             (nv.div_ceil(64) as u32, t as u32),
@@ -641,14 +642,14 @@ impl QwenOps for QwenGpu {
         let tiled = (c.v_order == VOrder::Tiled) as u32;
         let cols = recurrence_cols(&g.caps);
         g.dispatch(
-            KernelId::QwRecurrence { cols },
+            ModelKernel::QwRecurrence { cols },
             &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
             &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
             ((nv * (128 / cols)) as u32, runs),
         );
         let core = g.tensor(t, nv * dv);
         g.dispatch(
-            KernelId::QwGatedNorm,
+            ModelKernel::QwGatedNorm,
             &[core.buf(), o.buf(), z.buf(), vector(&w.norm)],
             &[nv as u32, dv as u32, store.cfg.rms_norm_eps.to_bits()],
             (nv as u32, t as u32),
@@ -679,7 +680,7 @@ impl QwenOps for QwenGpu {
         let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
         let qo = g.tensor(t, nh * hd);
         g.dispatch(
-            KernelId::QwQkPrep { f16: store.kv.f16 },
+            ModelKernel::QwQkPrep { f16: store.kv.f16 },
             &[
                 qo.buf(),
                 &kc,
@@ -766,7 +767,7 @@ impl QwenOps for QwenGpu {
         let cpr = n.div_ceil(r);
         let runs = g.meta_buf(MetaBuf::QwRuns);
         g.dispatch(
-            KernelId::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
+            ModelKernel::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
             &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf(), &runs],
             &[
                 nh as u32,
@@ -782,7 +783,7 @@ impl QwenOps for QwenGpu {
         );
         if nsplit > 1 {
             g.dispatch(
-                KernelId::QwAttnCombine,
+                ModelKernel::QwAttnCombine,
                 &[o.buf(), po.buf(), pml.buf(), q.buf()],
                 &[nh as u32, nkv as u32, nsplit as u32, hd as u32, gated as u32],
                 (nh as u32, t as u32),
@@ -875,7 +876,7 @@ impl GemmaOps for QwenGpu {
         let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
         let none = g.tensor(1, 1);
         g.dispatch(
-            KernelId::GmPrep { f16: store.kv.f16 },
+            ModelKernel::GmPrep { f16: store.kv.f16 },
             &[
                 none.buf(),
                 &kc,

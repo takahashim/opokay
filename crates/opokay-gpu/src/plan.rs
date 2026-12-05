@@ -276,10 +276,12 @@ pub(crate) enum GluPlan {
 /// Rows per attention tile (`attn_tile`'s `BM`).
 pub(crate) const ATTN_TILE_ROWS: usize = 32;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 /// Passes of more rows than this take a prefill attention kernel; fewer (decode,
 /// verification) the one that splits the keys over workgroups.
 pub(crate) const TILE_MIN_ROWS: usize = 16;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 /// Which model's attention: Qwen3.5's (a layer's gate may share the query projection; the
 /// kernels are written for heads of 256) or Gemma 4's (no gate, heads of 256 or 512).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +290,7 @@ pub(crate) enum AttentionFamily {
     Gemma,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 /// What a layer's attention kernel depends on besides the device.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttentionCase {
@@ -301,6 +304,7 @@ pub(crate) struct AttentionCase {
     pub matrices: bool,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 /// The kernel a layer's attention runs in a pass (the keys are always split by the
 /// `Split` one's own rules).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,6 +319,7 @@ pub(crate) enum AttentionPlan {
     Split,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 impl AttentionCase {
     pub(crate) fn plan(&self, caps: &DeviceCaps, tuning: &Tuning) -> AttentionPlan {
         let &AttentionCase { family, rows, hd, g, kv_f16, matrices } = self;
@@ -346,6 +351,7 @@ impl AttentionCase {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
 /// Gemma 4's `msl::decode` kernel for head size `hd`, `g` query heads per KV head, where the
 /// device takes it.
 pub(crate) fn decode_attention(

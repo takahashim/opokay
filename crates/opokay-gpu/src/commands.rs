@@ -155,7 +155,8 @@ impl Gpu {
         Tensor { buf: Some(buf), rows, cols, pool: self.pool.clone() }
     }
 
-    pub(crate) fn dispatch(&mut self, id: KernelId, bufs: &[&Buf], params: &[u32], groups: (u32, u32)) {
+    pub(crate) fn dispatch(&mut self, id: impl Into<KernelId>, bufs: &[&Buf], params: &[u32], groups: (u32, u32)) {
+        let id = id.into();
         if self.rec.ablation.skips(|| id.name()) {
             return;
         }
