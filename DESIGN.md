@@ -258,7 +258,7 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 - 行列は既定 (`Quant::Auto`) でファイルの形式のまま GPU 用に並べ替える: Q8_0、Q4_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_XS、
   IQ3_XXS、IQ3_S、IQ2_S。bf16 の
   行列 (HF のチェックポイント、MTP 層) は Q8 に変換する (`--mtp-q4k` で MTP 層は読み込み時に Q4_K、HISTORY 8.29)。f32 の経路 (`Quant::Bf16`) は bf16 のまま。
-- Q5_K は Q4_K のヘッダと nibble に 5 ビット目の面を足した並び (44 u32 / 256 値、`ggml::q5k_from_q5_k`)。
+- Q5_K は Q4_K のヘッダと nibble に 5 ビット目の面を足した並び (44 u32 / 256 値、`layout::q5k_from_q5_k`)。
 - IQ4_XS (`Format::Iq4`、`ggml::iq4_from_iq4_xs`): 16 個の非線形の値 (int8) の 4 ビットの番号を Q4_K と同じ要素順で 32 u32 /
   256 値、尺度 (d と 6 ビット × 8) は別のバッファに 2 u32 / 256 値。整数の GEMV と GEMM はバイト (番号 2 つ) → 値 2 つの表
   (256 個) をワークグループのメモリに置いて引く (`lut8`)。表は 16 部を交互に並べ、レーン `l` が `l % 16` 番目を読む (1 部だと

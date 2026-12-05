@@ -1550,7 +1550,7 @@ pub(crate) use iq3_table;
 
 pub const IQ3_TABLE_INIT: &str = "tl3 = li % 4u; for (var e = li; e < 1024u; e += 256u) { iq3t[e] = IQ3G[e / 4u]; }";
 
-/// Weight access for `[N, K]` IQ3X matrices (`ggml::iq3x_from_iq3_xxs`).
+/// Weight access for `[N, K]` IQ3X matrices (`layout::iq3x_from_iq3_xxs`).
 pub const W_IQ3X: &str = concat!(
     r#"
 @group(0) @binding(2) var<storage, read> wq: array<u32>;
@@ -2210,7 +2210,7 @@ pub(crate) use iq4_table;
 
 pub const IQ4_TABLE_INIT: &str = "tl = li % 16u; for (var e = li; e < 4096u; e += 256u) { let b = e / 16u; iq4t[e] = iq4lut((b & 15u) | ((b >> 4u) << 16u)) & 0x00ff00ffu; }";
 
-/// Weight access for `[N, K]` IQ4 matrices (`ggml::iq4_from_iq4_xs`): `wq` the indices, 32
+/// Weight access for `[N, K]` IQ4 matrices (`layout::iq4_from_iq4_xs`): `wq` the indices, 32
 /// u32 per 256 values in element order, `wsc` the scales, 2 u32 per 256 values.
 pub const W_IQ4: &str = concat!(
     r#"
@@ -2257,7 +2257,7 @@ fn wdot16(row: u32, j: u32, x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec
 "#
 );
 
-/// Weight access for `[N, K]` Q5K matrices (`ggml::q5k_from_q5_k`): 44 u32 per 256 values,
+/// Weight access for `[N, K]` Q5K matrices (`layout::q5k_from_q5_k`): 44 u32 per 256 values,
 /// the Q4_K header (4), the nibbles in element order (32), then the fifth bits (8).
 pub const W_Q5K: &str = r#"
 @group(0) @binding(2) var<storage, read> wq: array<u32>;
@@ -2360,7 +2360,7 @@ pub const W_Q6_16: &str = r#"
 @group(0) @binding(3) var<storage, read> wsc: array<u32>;
 // Per-row scale blocks, padded when their count is a multiple of 256 (`pad_scales`).
 fn sstride(blocks: u32) -> u32 { return blocks + select(0u, {SPAD}u, blocks % 256u == 0u); }
-// Per row: K / 256 f16 `d`, then K / 16 int8 scales (`q6_meta_stride` on the host).
+// Per row: K / 256 f16 `d`, then K / 16 int8 scales (`layout::meta_stride` on the host).
 fn q6scale(row: u32, blk: u32) -> f32 {
     let hb = p.k / 256u;
     var rs = (18u * hb + 3u) / 4u;
@@ -2418,7 +2418,7 @@ fn load4(row: u32, i: u32) -> vec4<f32> {
 pub const W_Q3_16: &str = r#"
 @group(0) @binding(2) var<storage, read> wq: array<u32>;
 @group(0) @binding(3) var<storage, read> wsc: array<u32>;
-// Per row: K / 256 f16 `d`, then K / 16 int8 scales (`q6_meta_stride` on the host).
+// Per row: K / 256 f16 `d`, then K / 16 int8 scales (`layout::meta_stride` on the host).
 fn q3scale(row: u32, blk: u32) -> f32 {
     let hb = p.k / 256u;
     var rs = (18u * hb + 3u) / 4u;

@@ -7,9 +7,11 @@ pub mod gguf_write;
 pub mod hub;
 pub mod iq_tables;
 pub mod kv;
+pub mod layout;
 pub mod lora;
 pub mod pass;
 pub mod quant;
+pub mod quantize;
 pub mod testing;
 pub mod weights;
 

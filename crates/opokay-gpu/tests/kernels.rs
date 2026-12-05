@@ -46,7 +46,7 @@ fn dequant(w: &[u16], k: usize, quant: Quant) -> Vec<f32> {
         }
         Quant::Q4K => {
             let x: Vec<f32> = w.iter().map(|&x| bf(x)).collect();
-            opokay_core::ggml::dequantize(GgmlType::Q4K, &opokay_core::quant::quantize_q4_k(&x), x.len())
+            opokay_core::ggml::dequantize(GgmlType::Q4K, &opokay_core::quantize::quantize_q4_k(&x), x.len())
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::Format;
 /// loaders): `load8(row, k)` decodes weights `k .. k + 8` of `row` (`k` a multiple of 8)
 /// with one or two loads.
 /// The scale of block `blk` of 16 values of a row of the K-quants that keep, per row, K / 256
-/// f16 `d` and then K / 16 int8 scales (Q6_K and Q3_K, `q6_meta_stride` on the host).
+/// f16 `d` and then K / 16 int8 scales (Q6_K and Q3_K, `layout::meta_stride` on the host).
 macro_rules! k_scale {
     () => {
         "static inline float kscale(device const uint* wsc, uint k, uint row, uint blk) {
@@ -121,7 +121,7 @@ static inline void load32(device const uint* wq, device const uint* wsc, uint k,
         Format::Q6 => {
             concat!(
                 "// 6 u32 per 32 values (4 of low nibbles, 2 of high 2-bit fields); per row K / 256 f16
-// `d`, then K / 16 int8 scales (`q6_meta_stride` on the host).
+// `d`, then K / 16 int8 scales (`layout::meta_stride` on the host).
 ",
                 k_scale!(),
                 "static inline void load8(device const uint* wq, device const uint* wsc, uint k, uint row, uint kk, thread float* w) {

@@ -104,8 +104,8 @@ impl TensorRef {
         let &[n, k] = &self.shape[..] else { bail!("requantizing needs a matrix") };
         ensure!(k.is_multiple_of(256), "{to:?} needs rows of whole blocks of 256 ({k} columns)");
         let quantize: fn(&[f32]) -> Vec<u8> = match to {
-            GgmlType::Q2K => crate::quant::quantize_q2_k,
-            GgmlType::Q4K => crate::quant::quantize_q4_k,
+            GgmlType::Q2K => crate::quantize::quantize_q2_k,
+            GgmlType::Q4K => crate::quantize::quantize_q4_k,
             _ => bail!("requantizing to {to:?} is not supported"),
         };
         let mut out = Vec::with_capacity(n * to.bytes_for(k));

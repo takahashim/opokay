@@ -18,15 +18,15 @@ pub enum Format {
     /// GGUF Q4_K values: nibbles and the per-256 headers, decoded in the kernels.
     Q4K,
     /// GGUF Q5_K values: as Q4K, with each block's fifth bits after its nibbles
-    /// (`ggml::q5k_from_q5_k`).
+    /// (`layout::q5k_from_q5_k`).
     Q5K,
     /// GGUF IQ4_XS: 4-bit indices of 16 values, in element order, and the scales apart
-    /// (`ggml::iq4_from_iq4_xs`).
+    /// (`layout::iq4_from_iq4_xs`).
     Iq4,
     /// GGUF IQ3_XXS: grid indices, signs and scales as in the file, `d` apart
-    /// (`ggml::iq3x_from_iq3_xxs`).
+    /// (`layout::iq3x_from_iq3_xxs`).
     Iq3x,
-    /// GGUF IQ3_S and IQ2_S: the blocks after `d` as in the file, `d` apart (`ggml::split_d`).
+    /// GGUF IQ3_S and IQ2_S: the blocks after `d` as in the file, `d` apart (`layout::split_d`).
     Iq3s,
     Iq2s,
     /// 6-bit values (GGUF Q6_K).
@@ -217,7 +217,7 @@ pub(crate) fn pad_scales(sc: Vec<u16>, n: usize, blocks: usize, unit: usize) -> 
 /// what has to fit the storage binding limit (pinned to the layouts by a test).
 pub(crate) fn ggml_largest_buffer(dtype: opokay_core::ggml::GgmlType, n: usize, k: usize) -> Option<usize> {
     use opokay_core::ggml::GgmlType;
-    use opokay_core::quant::q6_meta_stride;
+    use opokay_core::layout::meta_stride;
     // `pad_scales`: `blocks` entries of `unit` u16 per row, padded, as an even count.
     let scales = |blocks: usize, unit: usize| {
         let row = blocks * unit;
@@ -233,8 +233,8 @@ pub(crate) fn ggml_largest_buffer(dtype: opokay_core::ggml::GgmlType, n: usize, 
         GgmlType::Iq3Xxs => n * (k / 256) * 96,
         GgmlType::Iq3S => n * (k / 256) * 108,
         GgmlType::Iq2S => n * (k / 256) * 80,
-        GgmlType::Q6K => (n * 3 * k / 4).max(n * q6_meta_stride(k)).max(scales(k / 16, 1)),
-        GgmlType::Q3K => (n * 3 * k / 8).max(n * q6_meta_stride(k)).max(scales(k / 16, 1)),
+        GgmlType::Q6K => (n * 3 * k / 4).max(n * meta_stride(k)).max(scales(k / 16, 1)),
+        GgmlType::Q3K => (n * 3 * k / 8).max(n * meta_stride(k)).max(scales(k / 16, 1)),
         GgmlType::Q2K => (n * k / 4).max(n * 20 * (k / 256)).max(scales(k / 16, 2)),
         _ => return None,
     })
@@ -322,7 +322,7 @@ impl Gpu {
     pub(crate) fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
         let h = t.shape[1];
         if t.embedding_kept_as_q4k() {
-            let q = opokay_core::ggml::q4k_from_q4_k(t.bytes());
+            let q = opokay_core::layout::q4k_from_q4_k(t.bytes());
             let table = self.upload_weight("embedding-q4k", &q.data);
             return Ok(Weight::Embedding { table, h, fmt: Format::Q4K });
         }
@@ -338,7 +338,7 @@ impl Gpu {
         let (n, k) = (t.shape[0], t.shape[1]);
         if quant == Quant::Q4K && t.dtype != opokay_core::ggml::GgmlType::Q4K {
             anyhow::ensure!(k.is_multiple_of(256), "Q4_K needs rows of whole blocks of 256 ({k} columns)");
-            let q = opokay_core::quant::quantize_q4_k(&t.to_f32_vec());
+            let q = opokay_core::quantize::quantize_q4_k(&t.to_f32_vec());
             let t = TensorRef::from_bytes(vec![n, k], opokay_core::ggml::GgmlType::Q4K, q);
             return self.load_weight(&t, Quant::Auto);
         }
@@ -382,7 +382,7 @@ impl Gpu {
             Quant::Q4K => {
                 anyhow::ensure!(k.is_multiple_of(256), "Q4_K needs rows of whole blocks of 256 ({k} columns)");
                 let x: Vec<f32> = bf16.iter().map(|&b| opokay_core::bf16_to_f32(b)).collect();
-                let q = opokay_core::quant::quantize_q4_k(&x);
+                let q = opokay_core::quantize::quantize_q4_k(&x);
                 let t = TensorRef::from_bytes(vec![n, k], opokay_core::ggml::GgmlType::Q4K, q);
                 self.load_gguf_matrix(&t, n, k)?.expect("Q4_K has a GPU layout")
             }
@@ -423,42 +423,43 @@ impl Gpu {
         n: usize,
         k: usize,
     ) -> Option<Matrix> {
-        use opokay_core::ggml::{self, GgmlType};
+        use opokay_core::ggml::GgmlType;
+        use opokay_core::layout;
         Some(match dtype {
-            GgmlType::Q8_0 => self.upload_q8(ggml::q8_from_q8_0(b), n, k),
-            GgmlType::Q4_0 => self.upload_q4(ggml::q4_from_q4_0(b), n, k),
+            GgmlType::Q8_0 => self.upload_q8(layout::q8_from_q8_0(b), n, k),
+            GgmlType::Q4_0 => self.upload_q4(layout::q4_from_q4_0(b), n, k),
             GgmlType::Q4K => {
                 // One buffer, read through two bindings (nibbles and headers).
-                let qb = self.upload_weight("q4k", &ggml::q4k_from_q4_k(b).data);
+                let qb = self.upload_weight("q4k", &layout::q4k_from_q4_k(b).data);
                 Matrix { fmt: Format::Q4K, n, k, q: qb.clone(), s: Some(qb), s16: None }
             }
             GgmlType::Iq3S | GgmlType::Iq2S => {
                 let (fmt, bsz, name) =
                     if dtype == GgmlType::Iq3S { (Format::Iq3s, 110, "iq3s") } else { (Format::Iq2s, 82, "iq2s") };
-                let (q, d) = ggml::split_d(b, bsz);
+                let (q, d) = layout::split_d(b, bsz);
                 let qb = self.upload_weight(name, &q);
                 let sb = self.upload_weight("iq-d", &d);
                 Matrix { fmt, n, k, q: qb, s: Some(sb), s16: None }
             }
             GgmlType::Iq3Xxs => {
-                let (q, d) = ggml::iq3x_from_iq3_xxs(b);
+                let (q, d) = layout::iq3x_from_iq3_xxs(b);
                 let qb = self.upload_weight("iq3x", &q);
                 let sb = self.upload_weight("iq3x-d", &d);
                 Matrix { fmt: Format::Iq3x, n, k, q: qb, s: Some(sb), s16: None }
             }
             GgmlType::Iq4Xs => {
-                let (q, sc) = ggml::iq4_from_iq4_xs(b);
+                let (q, sc) = layout::iq4_from_iq4_xs(b);
                 let qb = self.upload_weight("iq4", &pad_rows(&q, n, k / 2));
                 let sb = self.upload_weight("iq4-scales", &sc);
                 Matrix { fmt: Format::Iq4, n, k, q: qb, s: Some(sb), s16: None }
             }
             GgmlType::Q5K => {
                 // (one buffer through two bindings, as Q4K)
-                let qb = self.upload_weight("q5k", &ggml::q5k_from_q5_k(b));
+                let qb = self.upload_weight("q5k", &layout::q5k_from_q5_k(b));
                 Matrix { fmt: Format::Q5K, n, k, q: qb.clone(), s: Some(qb), s16: None }
             }
             GgmlType::Q6K => {
-                let q = ggml::q6_from_q6_k(b, n, k);
+                let q = layout::q6_from_q6_k(b, n, k);
                 let qb = self.upload_weight("q6", &q.qs);
                 let sb = self.upload_weight("q6-meta", &q.meta);
                 let s16 = pad_scales(q.scales16.iter().map(|s| s.to_bits()).collect(), n, k / 16, 1);
@@ -466,7 +467,7 @@ impl Gpu {
                 Matrix { fmt: Format::Q6, n, k, q: qb, s: Some(sb), s16: Some(s16) }
             }
             GgmlType::Q3K => {
-                let q = ggml::q3_from_q3_k(b, n, k);
+                let q = layout::q3_from_q3_k(b, n, k);
                 let qb = self.upload_weight("q3", &q.qs);
                 let sb = self.upload_weight("q3-meta", &q.meta);
                 let s16 = pad_scales(q.scales16.iter().map(|s| s.to_bits()).collect(), n, k / 16, 1);
@@ -474,7 +475,7 @@ impl Gpu {
                 Matrix { fmt: Format::Q3, n, k, q: qb, s: Some(sb), s16: Some(s16) }
             }
             GgmlType::Q2K => {
-                let q = ggml::q2_from_q2_k(b, n, k);
+                let q = layout::q2_from_q2_k(b, n, k);
                 let qb = self.upload_weight("q2", &q.qs);
                 let sb = self.upload_weight("q2-meta", &q.meta);
                 let s16 = pad_scales(q.pairs16.iter().map(|s| s.to_bits()).collect(), n, k / 16, 2);
@@ -502,7 +503,8 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use opokay_core::ggml::{self, GgmlType};
+    use opokay_core::ggml::GgmlType;
+    use opokay_core::layout;
 
     use super::*;
 
@@ -516,16 +518,16 @@ mod tests {
             let sc = |v: &[half::f16], blocks: usize, unit: usize| {
                 u16s(pad_scales(v.iter().map(|s| s.to_bits()).collect(), n, blocks, unit))
             };
-            let q8 = ggml::q8_from_q8_0(&bytes(GgmlType::Q8_0));
-            let q4 = ggml::q4_from_q4_0(&bytes(GgmlType::Q4_0));
-            let q6 = ggml::q6_from_q6_k(&bytes(GgmlType::Q6K), n, k);
-            let q3 = ggml::q3_from_q3_k(&bytes(GgmlType::Q3K), n, k);
-            let q2 = ggml::q2_from_q2_k(&bytes(GgmlType::Q2K), n, k);
+            let q8 = layout::q8_from_q8_0(&bytes(GgmlType::Q8_0));
+            let q4 = layout::q4_from_q4_0(&bytes(GgmlType::Q4_0));
+            let q6 = layout::q6_from_q6_k(&bytes(GgmlType::Q6K), n, k);
+            let q3 = layout::q3_from_q3_k(&bytes(GgmlType::Q3K), n, k);
+            let q2 = layout::q2_from_q2_k(&bytes(GgmlType::Q2K), n, k);
             let want = [
                 (GgmlType::Q8_0, pad_rows(bytemuck::cast_slice(&q8.qs), n, k).len().max(sc(&q8.scales, k / 32, 1))),
                 (GgmlType::Q4_0, pad_rows(&q4.qs, n, k / 2).len().max(sc(&q4.scales, k / 32, 1))),
-                (GgmlType::Iq4Xs, pad_rows(&ggml::iq4_from_iq4_xs(&bytes(GgmlType::Iq4Xs)).0, n, k / 2).len()),
-                (GgmlType::Q4K, ggml::q4k_from_q4_k(&bytes(GgmlType::Q4K)).data.len()),
+                (GgmlType::Iq4Xs, pad_rows(&layout::iq4_from_iq4_xs(&bytes(GgmlType::Iq4Xs)).0, n, k / 2).len()),
+                (GgmlType::Q4K, layout::q4k_from_q4_k(&bytes(GgmlType::Q4K)).data.len()),
                 (GgmlType::Q6K, q6.qs.len().max(q6.meta.len()).max(sc(&q6.scales16, k / 16, 1))),
                 (GgmlType::Q3K, q3.qs.len().max(q3.meta.len()).max(sc(&q3.scales16, k / 16, 1))),
                 (GgmlType::Q2K, q2.qs.len().max(q2.meta.len()).max(sc(&q2.pairs16, k / 16, 2))),

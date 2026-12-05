@@ -408,7 +408,7 @@ impl GpuBackend {
         let mut g = self.g();
         let table = match dtype {
             GgmlType::Q4K => {
-                let q = opokay_core::ggml::q4k_from_q4_k(bytes);
+                let q = opokay_core::layout::q4k_from_q4_k(bytes);
                 Weight::Embedding { table: g.rec.dev.upload("embedding-q4k", &q.data), h, fmt: Format::Q4K }
             }
             GgmlType::Bf16 => Weight::Embedding { table: g.rec.dev.upload("embedding", bytes), h, fmt: Format::Bf16 },

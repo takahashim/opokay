@@ -41,7 +41,7 @@ fn f16scale(b: u32) -> f32 {
 ";
 
 /// Scales of Q6_K and Q3_K as in the file: per row `K / 256` f16 `d`, then `K / 16` int8
-/// (`q6_meta_stride` on the host).
+/// (`layout::meta_stride` on the host).
 const META_SCALE: &str = "fn mscale(row: u32, blk: u32) -> f32 {
     let hb = p.k / 256u;
     var rs = (18u * hb + 3u) / 4u;
