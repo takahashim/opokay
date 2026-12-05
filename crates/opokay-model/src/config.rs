@@ -305,20 +305,15 @@ impl Config {
             arch == "qwen35" || arch == "qwen35moe",
             "GGUF architecture {arch:?} is not supported (expected qwen35, qwen35moe, qwen2 or gemma4)"
         );
-        let num = |k: &str| -> Result<f64> {
-            g.meta
-                .get(&format!("{arch}.{k}"))
-                .and_then(Meta::as_f64)
-                .with_context(|| format!("GGUF metadata {arch}.{k} missing"))
-        };
-        let u = |k: &str| num(k).map(|v| v as usize);
+        let m = ArchMeta { g, arch };
+        let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
         let nextn = num("nextn_predict_layers").unwrap_or(0.0) as usize;
         let n_layers = u("block_count")? - nextn;
         let interval = u("full_attention_interval")?;
         let layers = (0..n_layers)
             .map(|i| if (i + 1).is_multiple_of(interval) { LayerKind::Full } else { LayerKind::Linear })
             .collect();
-        let embd = g.tensors.iter().find(|(n, _)| n == "token_embd.weight").context("token_embd.weight missing")?;
+        let embd = gguf_tensor(g, "token_embd.weight").context("token_embd.weight missing")?;
         let v_heads = u("ssm.time_step_rank")?;
         let moe = if arch == "qwen35moe" {
             Some(Moe {
@@ -333,7 +328,7 @@ impl Config {
         let cfg = Config {
             hidden_size: u("embedding_length")?,
             intermediate_size: if moe.is_some() { 0 } else { u("feed_forward_length")? },
-            vocab_size: embd.1.shape[0],
+            vocab_size: embd.shape[0],
             rms_norm_eps: num("attention.layer_norm_rms_epsilon")? as f32,
             layers,
             num_heads: u("attention.head_count")?,
@@ -346,7 +341,7 @@ impl Config {
             lin_k_dim: u("ssm.state_size")?,
             lin_v_dim: u("ssm.inner_size")? / v_heads,
             conv_kernel: u("ssm.conv_kernel")?,
-            tie_embeddings: !g.tensors.iter().any(|(n, _)| n == "output.weight"),
+            tie_embeddings: gguf_tensor(g, "output.weight").is_none(),
             v_order: VOrder::Tiled,
             moe,
             gemma: None,
@@ -362,19 +357,14 @@ impl Config {
     /// The default system prompt comes from the file's chat template, as `from_hf_dir` takes it
     /// from the checkpoint's (none in the file: Qwen2.5's).
     fn from_gguf_qwen2(g: &Gguf) -> Result<Self> {
-        let num = |k: &str| -> Result<f64> {
-            g.meta
-                .get(&format!("qwen2.{k}"))
-                .and_then(Meta::as_f64)
-                .with_context(|| format!("GGUF metadata qwen2.{k} missing"))
-        };
-        let u = |k: &str| num(k).map(|v| v as usize);
+        let m = ArchMeta { g, arch: "qwen2" };
+        let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
         if let Some(kind) = g.meta.get("qwen2.rope.scaling.type").and_then(Meta::as_str) {
             ensure!(kind == "none", "rope scaling {kind:?} is not supported");
         }
         // (`qwen2.attention.sliding_window` is not looked at: llama.cpp's converter does not write it
         // for Qwen2, and its `qwen2` model, which this one follows, attends to every position)
-        let tensor = |name: &str| g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t);
+        let tensor = |name: &str| gguf_tensor(g, name);
         let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
         let (hidden, heads) = (u("embedding_length")?, u("attention.head_count")?);
         let head_dim = match num("attention.key_length") {
@@ -417,25 +407,12 @@ impl Config {
         Ok(cfg)
     }
 
-    /// From the `gemma4.*` metadata of a GGUF file (and its `rope_freqs.weight`). Only the
-    /// 26B-A4B's kind is read: experts in every layer, no per-layer inputs, no shared KV.
+    /// From the `gemma4.*` metadata of a GGUF file (and its `rope_freqs.weight`): the 26B-A4B's
+    /// kind (experts in every layer) and the E2B's and E4B's (a dense MLP, per-layer inputs, and
+    /// the last layers reading the KV of earlier ones).
     fn from_gguf_gemma4(g: &Gguf) -> Result<Self> {
-        let get =
-            |k: &str| g.meta.get(&format!("gemma4.{k}")).with_context(|| format!("GGUF metadata gemma4.{k} missing"));
-        let num = |k: &str| -> Result<f64> { get(k)?.as_f64().with_context(|| format!("gemma4.{k} is not a number")) };
-        let u = |k: &str| num(k).map(|v| v as usize);
-        let list = |k: &str| -> Result<Vec<f64>> {
-            match get(k)? {
-                Meta::Array(v) => Ok(v
-                    .iter()
-                    .map(|x| match x {
-                        Meta::Bool(b) => *b as u8 as f64,
-                        x => x.as_f64().unwrap_or(0.0),
-                    })
-                    .collect()),
-                v => Ok(vec![v.as_f64().unwrap_or(0.0)]),
-            }
-        };
+        let m = ArchMeta { g, arch: "gemma4" };
+        let (num, u, list) = (|k: &str| m.num(k), |k: &str| m.usize(k), |k: &str| m.list(k));
         let n = u("block_count")?;
         let sliding: Vec<bool> = list("attention.sliding_window_pattern")?.iter().map(|&v| v != 0.0).collect();
         ensure!(sliding.len() == n, "gemma4.attention.sliding_window_pattern has {} entries", sliding.len());
@@ -456,7 +433,7 @@ impl Config {
         ensure!(kv_heads.len() == n, "gemma4.attention.head_count_kv is not per layer");
         let swa_kv = (0..n).find(|&i| sliding[i]).map(|i| kv_heads[i] as usize).context("no sliding-window layer")?;
         let glob_kv = (0..n).find(|&i| !sliding[i]).map_or(swa_kv, |i| kv_heads[i] as usize);
-        let tensor = |name: &str| g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t);
+        let tensor = |name: &str| gguf_tensor(g, name);
         let embd = tensor("token_embd.weight").context("token_embd.weight missing")?;
         let global_head_dim = u("attention.key_length")?;
         let rope_factors = match tensor("rope_freqs.weight") {
@@ -464,7 +441,7 @@ impl Config {
             None => vec![1.0; global_head_dim / 2],
         };
         ensure!(rope_factors.len() == global_head_dim / 2, "rope_freqs.weight has {} entries", rope_factors.len());
-        let has_experts = g.tensors.iter().any(|(t, _)| t == "blk.0.ffn_gate_inp.weight");
+        let has_experts = tensor("blk.0.ffn_gate_inp.weight").is_some();
         ensure!(
             per_layer_dim == 0 || tensor("per_layer_token_embd.weight").is_some(),
             "per_layer_token_embd.weight missing"
@@ -547,6 +524,46 @@ impl Config {
             .max()
             .unwrap_or(0)
             .max(self.num_kv_heads * self.head_dim)
+    }
+}
+
+/// A GGUF file's tensor by name.
+fn gguf_tensor<'a>(g: &'a Gguf, name: &str) -> Option<&'a opokay_core::TensorRef> {
+    g.tensors.iter().find(|(t, _)| t == name).map(|(_, t)| t)
+}
+
+/// A GGUF file's metadata under an architecture's prefix (`qwen35.`, `qwen2.`, `gemma4.`).
+struct ArchMeta<'a> {
+    g: &'a Gguf,
+    arch: &'a str,
+}
+
+impl ArchMeta<'_> {
+    fn get(&self, k: &str) -> Result<&Meta> {
+        let arch = self.arch;
+        self.g.meta.get(&format!("{arch}.{k}")).with_context(|| format!("GGUF metadata {arch}.{k} missing"))
+    }
+
+    fn num(&self, k: &str) -> Result<f64> {
+        self.get(k)?.as_f64().with_context(|| format!("{}.{k} is not a number", self.arch))
+    }
+
+    fn usize(&self, k: &str) -> Result<usize> {
+        self.num(k).map(|v| v as usize)
+    }
+
+    /// A per-layer array (booleans as 0 and 1), or one value as an array of one.
+    fn list(&self, k: &str) -> Result<Vec<f64>> {
+        Ok(match self.get(k)? {
+            Meta::Array(v) => v
+                .iter()
+                .map(|x| match x {
+                    Meta::Bool(b) => *b as u8 as f64,
+                    x => x.as_f64().unwrap_or(0.0),
+                })
+                .collect(),
+            v => vec![v.as_f64().unwrap_or(0.0)],
+        })
     }
 }
 
