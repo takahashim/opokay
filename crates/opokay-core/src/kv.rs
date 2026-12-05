@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::PassMeta;
+use crate::pass::{PassMeta, PassRows};
 
 /// KV cache page size in tokens. Sequences own lists of pages; a page can be shared by
 /// several sequences (common prefixes) and is copied before it is written while shared.
@@ -128,12 +128,6 @@ pub struct KvCache {
     prefix: PrefixCache,
     /// Keep finished sequences and reuse their KV for prompts sharing a prefix.
     reuse: bool,
-}
-
-/// The rows of a pass: its metadata, and the row of each item's last token.
-pub struct PassRows {
-    pub meta: PassMeta,
-    pub last: Vec<usize>,
 }
 
 impl KvCache {

@@ -3,7 +3,47 @@
 use half::f16;
 use rayon::prelude::*;
 
+use anyhow::Result;
+
 use crate::bf16_to_f32;
+
+/// How matrix weights are stored on the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quant {
+    /// As in the checkpoint (bf16), lossless.
+    #[default]
+    Bf16,
+    /// The file's own format where the backend can keep it (GGUF Q8_0, Q4_0, Q2_K, Q3_K,
+    /// Q4_K, Q6_K on Vulkan), otherwise Q8.
+    Auto,
+    /// For draft models: like `Auto` for tensors of at most 4 bits per weight, `Q4` for
+    /// the others (a Q2_K file keeps its Q2_K/Q3_K/Q4_K tensors and gets its Q6_K output
+    /// matrix at 4 bits; a checkpoint becomes Q4 throughout).
+    Auto4,
+    /// Blocks of 32 int8 values sharing one f16 scale (`max|w| / 127`).
+    Q8,
+    /// Blocks of 32 4-bit values sharing one f16 scale (`max|w| / 7`). Lossy enough to
+    /// change outputs; meant for the speculative draft model (Vulkan only).
+    Q4,
+    /// GGUF Q4_K (4.5 bits per value, with mins and 6-bit sub-block scales), quantized at load
+    /// from what the file has (`quant::quantize_q4_k`); a Q4_K tensor stays as it is.
+    Q4K,
+}
+
+impl std::str::FromStr for Quant {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "bf16" => Ok(Quant::Bf16),
+            "auto" => Ok(Quant::Auto),
+            "auto4" => Ok(Quant::Auto4),
+            "q8" => Ok(Quant::Q8),
+            "q4" => Ok(Quant::Q4),
+            "q4k" => Ok(Quant::Q4K),
+            _ => anyhow::bail!("unknown quantization {s:?} (expected auto, auto4, bf16, q8, q4 or q4k)"),
+        }
+    }
+}
 
 /// Weights per scale.
 pub const Q8_BLOCK: usize = 32;

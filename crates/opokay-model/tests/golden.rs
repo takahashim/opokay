@@ -147,7 +147,7 @@ fn pieces_equal_whole() {
         from = to;
     }
     assert_eq!(st.pos, ids.len());
-    let err = opokay_core::max_abs_diff(&whole, &last);
+    let err = opokay_core::testing::max_abs_diff(&whole, &last);
     eprintln!("pieces vs whole: max abs logit diff {err:.2e}");
     assert!(err < 1e-3);
 }
