@@ -175,6 +175,27 @@ struct PendingTensor<'a> {
     data: Source<'a>,
 }
 
+/// Puts the finished file at `path`, which must not hold a file. A hard link fails where a file
+/// is, which a rename would replace; that is why it is the way. Where the file system has no hard
+/// links (FAT and exFAT, some network mounts) it fails otherwise, and the rename after a look
+/// for the file is the next best.
+fn place(staged: &Path, path: &Path) -> Result<()> {
+    match std::fs::hard_link(staged, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} exists; this does not replace a file", path.display())
+        }
+        Err(link) => place_by_rename(staged, path)
+            .with_context(|| format!("placing {} (a hard link did not work either: {link})", path.display())),
+    }
+}
+
+fn place_by_rename(staged: &Path, path: &Path) -> Result<()> {
+    ensure!(!path.exists(), "{} exists; this does not replace a file", path.display());
+    std::fs::rename(staged, path)?;
+    Ok(())
+}
+
 /// A GGUF file being put together.
 #[derive(Default)]
 pub struct GgufWriter<'a> {
@@ -223,10 +244,7 @@ impl<'a> GgufWriter<'a> {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let file_name = path.file_name().context("the output has no file name")?.to_string_lossy();
         let staged: PathBuf = dir.join(format!(".{file_name}.part-{}", std::process::id()));
-        let result = self.write_to(&staged).and_then(|()| {
-            // (a link fails where a rename would replace, which is the point)
-            std::fs::hard_link(&staged, path).with_context(|| format!("placing {}", path.display()))
-        });
+        let result = self.write_to(&staged).and_then(|()| place(&staged, path));
         let _ = std::fs::remove_file(&staged);
         result
     }
@@ -369,6 +387,22 @@ mod tests {
         assert!(again.write(&path).is_err());
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 1, "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_placed_by_rename_where_it_cannot_be_linked_and_never_over_another() {
+        let dir = std::env::temp_dir().join(format!("opokay-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (staged, target) = (dir.join("staged"), dir.join("target"));
+        std::fs::write(&staged, b"new").unwrap();
+        place_by_rename(&staged, &target).unwrap();
+        assert_eq!((std::fs::read(&target).unwrap(), staged.exists()), (b"new".to_vec(), false));
+        // a file already there stays, whichever way it is placed
+        std::fs::write(&staged, b"newer").unwrap();
+        assert!(place_by_rename(&staged, &target).is_err());
+        assert!(place(&staged, &target).unwrap_err().to_string().contains("exists"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
