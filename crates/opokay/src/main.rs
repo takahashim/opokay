@@ -65,8 +65,8 @@ enum Cmd {
         #[command(flatten)]
         args: ocr::OcrArgs,
     },
-    /// A Hugging Face checkpoint (Qwen2 / Qwen2.5) as one GGUF file, for llama.cpp, Ollama and
-    /// opokay, without Python.
+    /// A Hugging Face checkpoint (Qwen2 / Qwen2.5, or Llama) as one GGUF file, for llama.cpp,
+    /// Ollama and opokay, without Python.
     Convert {
         #[command(flatten)]
         args: convert::ConvertArgs,

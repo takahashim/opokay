@@ -14,7 +14,7 @@ on an integrated GPU (Radeon 780M, 60 GiB shared memory).
 transformers (see [DESIGN.md](DESIGN.md); the record of how it got there is [HISTORY.md](HISTORY.md)). On a Radeon 780M, Qwen3.8-27B at Q4_K_M decodes at
 4.7 tok/s and prefills at 92 tok/s (llama.cpp: 4.53 and 86.6), with the same greedy output and
 perplexity. Qwen2 / Qwen2.5 models run on Metal and Vulkan from a Hugging Face directory or a GGUF
-file, and `convert` and `--lora` work on them. yaxus's own design notes and measurement log are
+file, and `convert` and `--lora` work on them; Llama 3.x runs from either too, and `convert` writes it (no `--lora`). yaxus's own design notes and measurement log are
 kept, unedited, in [docs/from-yaxus](docs/from-yaxus).
 
 ## Install
@@ -42,7 +42,7 @@ subgroups, matrix cores 16x16)`. A software adapter such as llvmpipe is refused 
 cargo build --release -p opokay
 opokay chat MODEL.gguf [--think] [--greedy] [-n N] ["a question"]   # turns from stdin without a question
 opokay serve MODEL.gguf [--addr 127.0.0.1:8080]                     # OpenAI-compatible /v1/chat/completions
-opokay convert HF_DIR -o MODEL.gguf [--outtype f16|bf16|q8_0|f32]   # a Qwen2 / Qwen2.5 checkpoint as one GGUF file, without Python
+opokay convert HF_DIR -o MODEL.gguf [--outtype f16|bf16|q8_0|f32]   # a Qwen2 / Qwen2.5 or Llama checkpoint as one GGUF file, without Python
 opokay chat HF_DIR --lora ADAPTER_DIR ["a question"]               # a Qwen2 / Qwen2.5 model with a LoRA adapter applied as it loads (no merged copy)
 opokay summarize MODEL.gguf BOOK.epub [-o SUMMARY.md]               # a summary of a PDF, EPUB or text file
 opokay review MODEL.gguf ARTICLE.md [--prompt PROMPT.md] [-o OUT.md] # a reading with a prompt of one's own
