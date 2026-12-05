@@ -9,6 +9,7 @@ use tract_linalg::multithread::{Executor, multithread_tract_scope};
 use tract_onnx::prelude::*;
 
 use crate::image::{Rgb, resize_cv_linear, resize_pil_bicubic};
+use crate::rect::Rect;
 
 type Plan = Arc<TypedRunnableModel>;
 
@@ -30,36 +31,115 @@ fn load(path: &Path, inputs: &[(DatumType, &[usize])]) -> Result<Plan> {
     Ok(plan)
 }
 
-/// What the detector found: the class (an index of [`CLASSES`]), the box in the page's pixels,
-/// the score and the predicted size of the line (1, 2, 3: the recognizer to read it with).
+/// What the detector found: the class, the box in the page's pixels, the score and the
+/// predicted size of the line (1, 2, 3: the recognizer to read it with).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
-    pub class: usize,
-    pub bbox: [i32; 4],
+    pub class: Class,
+    pub bbox: Rect,
     pub score: f32,
     pub chars: f32,
 }
 
-/// The detector's classes (`config/ndl.yaml`), with the names the XML gives them (`ndl_parser.py`).
-pub const CLASSES: [(&str, &str); 17] = [
-    ("text_block", "本文ブロック"),
-    ("line_main", "本文"),
-    ("line_caption", "キャプション"),
-    ("line_ad", "広告文字"),
-    ("line_note", "割注"),
-    ("line_note_tochu", "頭注"),
-    ("block_fig", "図版"),
-    ("block_ad", "広告"),
-    ("block_pillar", "柱"),
-    ("block_folio", "ノンブル"),
-    ("block_rubi", "ルビ"),
-    ("block_chart", "組織図"),
-    ("block_eqn", "数式"),
-    ("block_cfm", "化学式"),
-    ("block_eng", "欧文"),
-    ("block_table", "表組"),
-    ("line_title", "タイトル本文"),
-];
+/// The detector's classes, in the order of its labels (`config/ndl.yaml`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Class {
+    TextBlock,
+    LineMain,
+    LineCaption,
+    LineAd,
+    LineNote,
+    LineNoteTochu,
+    BlockFig,
+    BlockAd,
+    BlockPillar,
+    BlockFolio,
+    BlockRubi,
+    BlockChart,
+    BlockEqn,
+    BlockCfm,
+    BlockEng,
+    BlockTable,
+    LineTitle,
+}
+
+impl Class {
+    pub const ALL: [Class; 17] = [
+        Class::TextBlock,
+        Class::LineMain,
+        Class::LineCaption,
+        Class::LineAd,
+        Class::LineNote,
+        Class::LineNoteTochu,
+        Class::BlockFig,
+        Class::BlockAd,
+        Class::BlockPillar,
+        Class::BlockFolio,
+        Class::BlockRubi,
+        Class::BlockChart,
+        Class::BlockEqn,
+        Class::BlockCfm,
+        Class::BlockEng,
+        Class::BlockTable,
+        Class::LineTitle,
+    ];
+
+    /// The class of the detector's `index`th label.
+    pub fn from_index(index: i64) -> Option<Class> {
+        usize::try_from(index).ok().and_then(|i| Class::ALL.get(i).copied())
+    }
+
+    /// Its name in `config/ndl.yaml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::TextBlock => "text_block",
+            Class::LineMain => "line_main",
+            Class::LineCaption => "line_caption",
+            Class::LineAd => "line_ad",
+            Class::LineNote => "line_note",
+            Class::LineNoteTochu => "line_note_tochu",
+            Class::BlockFig => "block_fig",
+            Class::BlockAd => "block_ad",
+            Class::BlockPillar => "block_pillar",
+            Class::BlockFolio => "block_folio",
+            Class::BlockRubi => "block_rubi",
+            Class::BlockChart => "block_chart",
+            Class::BlockEqn => "block_eqn",
+            Class::BlockCfm => "block_cfm",
+            Class::BlockEng => "block_eng",
+            Class::BlockTable => "block_table",
+            Class::LineTitle => "line_title",
+        }
+    }
+
+    /// The name the XML gives it (`ndl_parser.py`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Class::TextBlock => "本文ブロック",
+            Class::LineMain => "本文",
+            Class::LineCaption => "キャプション",
+            Class::LineAd => "広告文字",
+            Class::LineNote => "割注",
+            Class::LineNoteTochu => "頭注",
+            Class::BlockFig => "図版",
+            Class::BlockAd => "広告",
+            Class::BlockPillar => "柱",
+            Class::BlockFolio => "ノンブル",
+            Class::BlockRubi => "ルビ",
+            Class::BlockChart => "組織図",
+            Class::BlockEqn => "数式",
+            Class::BlockCfm => "化学式",
+            Class::BlockEng => "欧文",
+            Class::BlockTable => "表組",
+            Class::LineTitle => "タイトル本文",
+        }
+    }
+
+    /// Whether it is a line of text (`line_*`), the classes a line is read from.
+    pub fn is_line(self) -> bool {
+        self.name().starts_with("line_")
+    }
+}
 
 /// The layout detector: an 800 x 800 input of the page padded to a square.
 pub struct Detector {
@@ -117,15 +197,15 @@ impl Detector {
                 continue;
             }
             let b = &boxes.as_slice().unwrap()[i * 4..i * 4 + 4];
-            let mut bbox = [0i32; 4];
-            for k in 0..4 {
-                bbox[k] = ((b[k] * scale) as i32).clamp(0, side as i32);
-            }
-            let class = labels.as_slice().unwrap()[i] - 1;
-            if !(0..CLASSES.len() as i64).contains(&class) {
-                bail!("a detection of class {class}");
-            }
-            out.push(Detection { class: class as usize, bbox, score, chars: chars.as_slice().unwrap()[i] });
+            let [x0, y0, x1, y1] = [0, 1, 2, 3].map(|k| i64::from(((b[k] * scale) as i32).clamp(0, side as i32)));
+            let label = labels.as_slice().unwrap()[i] - 1;
+            let Some(class) = Class::from_index(label) else { bail!("a detection of class {label}") };
+            out.push(Detection {
+                class,
+                bbox: Rect::from_xyxy(x0, y0, x1, y1),
+                score,
+                chars: chars.as_slice().unwrap()[i],
+            });
         }
         Ok(out)
     }

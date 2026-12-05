@@ -2,6 +2,8 @@
 
 use super::pysem::median;
 use crate::layout::{Element, Tag};
+use crate::model::Class;
+use crate::rect::Rect;
 
 fn find_parent(root: &Element, id: usize) -> Option<usize> {
     if root.children.iter().any(|c| c.id == id) {
@@ -37,9 +39,9 @@ pub(super) fn group_warichu(page: &mut Element, next_id: &mut usize) {
     let mut list: Vec<W> = page
         .lines()
         .into_iter()
-        .filter(|l| l.kind == "割注")
+        .filter(|l| l.kind == Some(Class::LineNote))
         .map(|l| {
-            let (x0, y0, x1, y1) = (l.x, l.y, l.x + l.w, l.y + l.h);
+            let [x0, y0, x1, y1] = l.rect.xyxy();
             let (w, h) = ((x1 - x0) as f64, (y1 - y0) as f64);
             let bbox = if w < h {
                 let s = w * 0.1;
@@ -94,7 +96,7 @@ pub(super) fn group_warichu(page: &mut Element, next_id: &mut usize) {
         let y1 = g.iter().map(|&i| list[i].orig[3]).max().unwrap();
         *next_id += 1;
         let mut block = Element::new(Tag::Warichu, *next_id);
-        (block.x, block.y, block.w, block.h) = (x0, y0, x1 - x0, y1 - y0);
+        block.rect = Rect::from_xyxy(x0, y0, x1, y1);
         block.order = Some(median(&g.iter().map(|&i| list[i].order).collect::<Vec<_>>()));
         for &i in &g {
             block.children.push(find(page, list[i].id).unwrap().clone());

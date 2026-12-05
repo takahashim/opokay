@@ -28,8 +28,10 @@ fn main() -> anyhow::Result<()> {
         let lines = ocr.page(&img)?;
         let secs = t.elapsed().as_secs_f64();
         let name = std::path::Path::new(f).file_stem().unwrap().to_string_lossy().into_owned();
-        let body: Vec<String> =
-            lines.iter().map(|l| format!("[{},{},{},{},{}]", l.x, l.y, l.w, l.h, esc(&l.text))).collect();
+        let body: Vec<String> = lines
+            .iter()
+            .map(|l| format!("[{},{},{},{},{}]", l.rect.x, l.rect.y, l.rect.w, l.rect.h, esc(&l.text)))
+            .collect();
         std::fs::write(format!("{}/{name}.rs.json", a[1]), format!("[{}]\n", body.join(",")))?;
         eprintln!("{name}: {} lines in {secs:.2} s", lines.len());
     }

@@ -48,7 +48,8 @@ fn ndl_samples_read_as_the_python() {
         let f: Vec<&str> = l.split(' ').collect();
         let img = read_png(&resource.join(f[0]));
         let lines = ocr.page(&img).unwrap();
-        let s: String = lines.iter().map(|l| format!("{},{},{},{},{}\n", l.x, l.y, l.w, l.h, l.text)).collect();
+        let s: String =
+            lines.iter().map(|l| format!("{},{},{},{},{}\n", l.rect.x, l.rect.y, l.rect.w, l.rect.h, l.text)).collect();
         assert_eq!(lines.len(), f[1].parse::<usize>().unwrap(), "{}", f[0]);
         assert_eq!(format!("{:016x}", fnv(&s)), f[2], "{}", f[0]);
         eprintln!("{}: {} lines, the same", f[0], lines.len());

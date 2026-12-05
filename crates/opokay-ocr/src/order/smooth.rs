@@ -15,12 +15,14 @@ pub(super) fn smooth(children: &mut Vec<Element>, diam: f64) {
                 let Some(last) = lines.last() else { continue };
                 let orders: Vec<f64> = lines.iter().map(|l| l.order.unwrap_or(f64::NAN)).collect();
                 // (the Python's beg_pos keeps being set: the last line's, as end_pos)
-                let cx = last.x as f64 + last.w as f64 / 2.0;
-                items.push((k, orders[orders.len() / 2], (cx, last.y as f64), (cx, (last.y + last.h) as f64)));
+                let r = last.rect;
+                let cx = r.x as f64 + r.w as f64 / 2.0;
+                items.push((k, orders[orders.len() / 2], (cx, r.y as f64), (cx, r.y1() as f64)));
             }
             Tag::Line => {
-                let cx = e.x as f64 + e.w as f64 / 2.0;
-                items.push((k, e.order.unwrap_or(f64::NAN), (cx, e.y as f64), (cx, (e.y + e.h) as f64)));
+                let r = e.rect;
+                let cx = r.x as f64 + r.w as f64 / 2.0;
+                items.push((k, e.order.unwrap_or(f64::NAN), (cx, r.y as f64), (cx, r.y1() as f64)));
             }
             Tag::Block => {
                 smooth(&mut e.children, diam);

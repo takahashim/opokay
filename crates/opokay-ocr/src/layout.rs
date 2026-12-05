@@ -1,8 +1,13 @@
 //! The page's layout as NDL OCR-Lite's XML (`ndl_parser.convert_to_xml_string3`): text blocks with
 //! their lines, tables and advertisements with theirs, the lines in no block, in that order. The
 //! XML is a small tree here; the attributes keep what their strings would hold.
+//!
+//! [`page`] is the Python's steps one after another: the detections by class, the text blocks as
+//! rectangles, each line to the block that holds it (`get_relationship_rect`), text blocks inside
+//! text blocks merged (`refine_tb_relationship`), then the tree.
 
-use crate::model::{CLASSES, Detection};
+use crate::model::{Class, Detection};
+use crate::rect::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tag {
@@ -19,12 +24,10 @@ pub struct Element {
     pub tag: Tag,
     /// Unique in a page (for finding an element again after the tree moves).
     pub id: usize,
-    /// (the TYPE attribute)
-    pub kind: &'static str,
-    pub x: i64,
-    pub y: i64,
-    pub w: i64,
-    pub h: i64,
+    /// (the TYPE attribute): the class of a line, "表組" or "広告" of a block, none of a text
+    /// block or the page.
+    pub kind: Option<Class>,
+    pub rect: Rect,
     /// CONF and PRED_CHAR_CNT as the XML's "%0.3f" strings read back; None when absent.
     pub conf: Option<f64>,
     pub chars: Option<f64>,
@@ -37,11 +40,8 @@ impl Element {
         Element {
             tag,
             id,
-            kind: "",
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
+            kind: None,
+            rect: Rect::default(),
             conf: None,
             chars: None,
             order: None,
@@ -84,18 +84,6 @@ impl Element {
 /// "%0.3f" read back as a float.
 fn f3(v: f64) -> f64 {
     format!("{v:.3}").parse().unwrap()
-}
-
-fn class(name: &str) -> usize {
-    CLASSES.iter().position(|(n, _)| *n == name).unwrap()
-}
-
-/// A detection as the lists of `resultobj[1]`: [xmin, ymin, xmax, ymax, conf, pred_char_count].
-#[derive(Clone, Copy, Debug)]
-struct Det {
-    b: [i64; 4],
-    conf: f32,
-    chars: f32,
 }
 
 /// `ndl_parser.point_in_polygon`: 1 inside, -1 outside, 0 on an edge; with `dist`, the distance
@@ -149,86 +137,145 @@ fn point_in_polygon(pt: (i64, i64), poly: &[(i64, i64)], dist: bool) -> f64 {
     }
 }
 
-/// `is_in_block_ad` for a box: whether its center is in the block.
-fn center_in(block: &[i64; 4], b: &[i64; 4]) -> bool {
-    let (cx, cy) = ((b[0] + b[2]).div_euclid(2), (b[1] + b[3]).div_euclid(2));
-    block[0] <= cx && cx <= block[2] && block[1] <= cy && cy <= block[3]
-}
-
 const SCORE_THR: f32 = 0.1;
 const MIN_BBOX: i64 = 5;
+/// Ids of the lines `add_fallback_lines` makes (a page has fewer elements than this).
+const FALLBACK_ID_BASE: usize = 1_000_000;
 
-/// The page of `width` x `height` from the detections (`_run_ocr_on_image_array` up to the XML,
-/// then `convert_to_xml_string3`).
-pub fn page(width: usize, height: usize, dets: &[Detection]) -> Element {
-    let mut next = 0;
-    let mut new = |tag: Tag| {
-        next += 1;
-        Element::new(tag, next)
-    };
-    let mut page = Element::new(Tag::Page, 0);
-    (page.w, page.h) = (width as i64, height as i64);
-    let tb = class("text_block");
-    let ad = class("block_ad");
-    let table = class("block_table");
-    // (resultobj: the text blocks' boxes, and every class's detections)
-    let mut res: Vec<Vec<Det>> = vec![Vec::new(); CLASSES.len()];
-    let mut tb_boxes = Vec::new();
-    for d in dets {
-        let b = d.bbox.map(i64::from);
-        if d.class == tb {
-            tb_boxes.push(b);
+/// A detection as the lists of `resultobj[1]`: its box, conf and pred_char_count.
+#[derive(Clone, Copy, Debug)]
+struct Det {
+    rect: Rect,
+    conf: f32,
+    chars: f32,
+}
+
+/// A detection by its class and its position among that class's. A text block's position is
+/// among the blocks kept (see [`TextBlock`]), as the Python indexes them.
+#[derive(Clone, Copy, Debug)]
+struct DetRef {
+    class: Class,
+    index: usize,
+}
+
+/// The detections of each class, in the model's order (`resultobj`).
+struct Detections {
+    by_class: Vec<Vec<Det>>,
+}
+
+impl Detections {
+    fn new(dets: &[Detection]) -> Detections {
+        let mut by_class = vec![Vec::new(); Class::ALL.len()];
+        for d in dets {
+            by_class[d.class as usize].push(Det { rect: d.bbox, conf: d.score, chars: d.chars });
         }
-        res[d.class].push(Det { b, conf: d.score, chars: d.chars });
+        Detections { by_class }
     }
-    // (textblock_to_rect: the text blocks as rectangles, the tiny ones left out)
-    let polys: Vec<Vec<(i64, i64)>> = tb_boxes
+
+    fn of(&self, class: Class) -> &[Det] {
+        &self.by_class[class as usize]
+    }
+
+    fn get(&self, r: DetRef) -> &Det {
+        &self.of(r.class)[r.index]
+    }
+}
+
+/// What a text block holds once the lines are assigned.
+enum Lines {
+    Own(Vec<DetRef>),
+    /// It lay inside another text block, which holds its lines now.
+    Merged,
+}
+
+/// A text block as a rectangle (`textblock_to_rect`: the tiny ones are left out, so a block's
+/// position is not its detection's; the Python reads the detections by it all the same).
+struct TextBlock {
+    poly: Vec<(i64, i64)>,
+    lines: Lines,
+}
+
+/// Which block holds each line (`get_relationship_rect`).
+struct Assignment {
+    text_blocks: Vec<TextBlock>,
+    ads: Vec<Vec<DetRef>>,
+    tables: Vec<Vec<DetRef>>,
+    /// The lines in no block.
+    independent: Vec<DetRef>,
+}
+
+fn rect_polygon(b: &Rect) -> Vec<(i64, i64)> {
+    let [x0, y0, x1, y1] = b.xyxy();
+    vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+}
+
+/// The bounding box of a polygon.
+fn poly_box(p: &[(i64, i64)]) -> Rect {
+    let (mut x1, mut y1, mut x2, mut y2) = (p[0].0, p[0].1, p[0].0, p[0].1);
+    for &(x, y) in &p[1..] {
+        (x1, y1, x2, y2) = (x1.min(x), y1.min(y), x2.max(x), y2.max(y));
+    }
+    Rect { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+}
+
+/// Each line (of the score to count) into the first text block, advertisement or table holding
+/// its center.
+fn assign_lines(res: &Detections) -> Assignment {
+    let text_blocks: Vec<TextBlock> = res
+        .of(Class::TextBlock)
         .iter()
-        .filter(|b| !(b[2] - b[0] < MIN_BBOX && b[3] - b[1] < MIN_BBOX))
-        .map(|b| vec![(b[0], b[1]), (b[0], b[3]), (b[2], b[3]), (b[2], b[1])])
+        .filter(|d| !(d.rect.w < MIN_BBOX && d.rect.h < MIN_BBOX))
+        .map(|d| TextBlock { poly: rect_polygon(&d.rect), lines: Lines::Own(Vec::new()) })
         .collect();
-    // (get_relationship_rect: each line into the first text block, advertisement or table holding
-    // its center)
-    let mut tb_info: Vec<Option<Vec<(usize, usize)>>> = vec![Some(Vec::new()); polys.len()];
-    let mut ad_info: Vec<Vec<(usize, usize)>> = vec![Vec::new(); res[ad].len()];
-    let mut table_info: Vec<Vec<(usize, usize)>> = vec![Vec::new(); res[table].len()];
-    let mut independent = Vec::new();
-    for (c, (name, _)) in CLASSES.iter().enumerate() {
-        if !name.starts_with("line_") {
-            continue;
-        }
-        for (j, line) in res[c].iter().enumerate() {
+    let mut a = Assignment {
+        text_blocks,
+        ads: vec![Vec::new(); res.of(Class::BlockAd).len()],
+        tables: vec![Vec::new(); res.of(Class::BlockTable).len()],
+        independent: Vec::new(),
+    };
+    for class in Class::ALL.into_iter().filter(|c| c.is_line()) {
+        for (index, line) in res.of(class).iter().enumerate() {
             if line.conf < SCORE_THR {
                 continue;
             }
-            let cx = (line.b[0] + line.b[2]).div_euclid(2);
-            let cy = (line.b[1] + line.b[3]).div_euclid(2);
-            if let Some(i) = polys.iter().position(|p| point_in_polygon((cx, cy), p, false) >= 0.0) {
-                tb_info[i].as_mut().unwrap().push((c, j));
-            } else if let Some(i) = res[ad].iter().position(|a| center_in(&a.b, &line.b)) {
-                ad_info[i].push((c, j));
-            } else if let Some(i) = res[table].iter().position(|t| center_in(&t.b, &line.b)) {
-                table_info[i].push((c, j));
+            let r = DetRef { class, index };
+            let center = line.rect.center();
+            if let Some(i) = a.text_blocks.iter().position(|b| point_in_polygon(center, &b.poly, false) >= 0.0) {
+                match &mut a.text_blocks[i].lines {
+                    Lines::Own(v) => v.push(r),
+                    Lines::Merged => unreachable!("nothing is merged yet"),
+                }
+            } else if let Some(i) = res.of(Class::BlockAd).iter().position(|b| b.rect.contains(center)) {
+                a.ads[i].push(r);
+            } else if let Some(i) = res.of(Class::BlockTable).iter().position(|b| b.rect.contains(center)) {
+                a.tables[i].push(r);
             } else {
-                independent.push((c, j));
+                a.independent.push(r);
             }
         }
     }
-    // (refine_tb_relationship: a text block inside another goes into it)
-    for ci in 0..polys.len() {
-        if tb_info[ci].is_none() {
+    a
+}
+
+/// A text block inside another goes into it, with its lines (or, without any, as a line of its
+/// own); a block of nothing but blocks holds none.
+fn nest_text_blocks(blocks: &mut [TextBlock]) {
+    for ci in 0..blocks.len() {
+        if matches!(blocks[ci].lines, Lines::Merged) {
             continue;
         }
-        for pi in 0..polys.len() {
-            if ci == pi || tb_info[pi].is_none() {
+        for pi in 0..blocks.len() {
+            if ci == pi || matches!(blocks[pi].lines, Lines::Merged) {
                 continue;
             }
-            let inside = polys[ci].iter().all(|&p| point_in_polygon(p, &polys[pi], true) >= -50.0);
+            let inside = blocks[ci].poly.iter().all(|&p| point_in_polygon(p, &blocks[pi].poly, true) >= -50.0);
             if inside {
-                let child = tb_info[ci].take().unwrap();
-                let parent = tb_info[pi].as_mut().unwrap();
+                let Lines::Own(child) = std::mem::replace(&mut blocks[ci].lines, Lines::Merged) else {
+                    unreachable!("checked above")
+                };
+                let Lines::Own(parent) = &mut blocks[pi].lines else { unreachable!("checked above") };
                 if child.is_empty() {
-                    parent.push((tb, ci));
+                    parent.push(DetRef { class: Class::TextBlock, index: ci });
                 } else {
                     parent.extend(child);
                 }
@@ -236,94 +283,138 @@ pub fn page(width: usize, height: usize, dets: &[Detection]) -> Element {
             }
         }
     }
-    for info in tb_info.iter_mut().flatten() {
-        if info.iter().all(|&(c, _)| c == tb) {
-            info.clear();
+    for b in blocks {
+        if let Lines::Own(v) = &mut b.lines
+            && v.iter().all(|r| r.class == Class::TextBlock)
+        {
+            v.clear();
         }
     }
-    let poly_box = |p: &[(i64, i64)]| {
-        let (mut x1, mut y1, mut x2, mut y2) = (p[0].0, p[0].1, p[0].0, p[0].1);
-        for &(x, y) in &p[1..] {
-            (x1, y1, x2, y2) = (x1.min(x), y1.min(y), x2.max(x), y2.max(y));
-        }
-        (x1, y1, x2 - x1, y2 - y1)
-    };
-    let line_of = |new: &mut dyn FnMut(Tag) -> Element, c: usize, d: &Det| {
-        let mut l = new(Tag::Line);
-        l.kind = CLASSES[c].1;
-        (l.x, l.y, l.w, l.h) = (d.b[0], d.b[1], d.b[2] - d.b[0], d.b[3] - d.b[1]);
+}
+
+/// The tree's elements, numbered in the order they are made.
+struct Builder<'a> {
+    next: usize,
+    res: &'a Detections,
+}
+
+impl Builder<'_> {
+    fn element(&mut self, tag: Tag) -> Element {
+        self.next += 1;
+        Element::new(tag, self.next)
+    }
+
+    fn line(&mut self, class: Class, d: &Det) -> Element {
+        let mut l = self.element(Tag::Line);
+        l.kind = Some(class);
+        l.rect = d.rect;
         l.conf = Some(f3(d.conf as f64));
         l.chars = Some(f3(d.chars as f64));
         l
-    };
-    let block_of = |new: &mut dyn FnMut(Tag) -> Element, kind: &'static str, d: &Det| {
-        let mut b = new(Tag::Block);
-        b.kind = kind;
-        (b.x, b.y, b.w, b.h) = (d.b[0], d.b[1], d.b[2] - d.b[0], d.b[3] - d.b[1]);
+    }
+
+    fn block(&mut self, kind: Class, d: &Det) -> Element {
+        let mut b = self.element(Tag::Block);
+        b.kind = Some(kind);
+        b.rect = d.rect;
         b.conf = Some(f3(d.conf as f64));
         b
-    };
-    for (i, t) in res[table].iter().enumerate() {
-        let mut b = block_of(&mut new, "表組", t);
-        for &(c, j) in &table_info[i] {
-            let l = &res[c][j];
+    }
+
+    /// A table or advertisement with the lines assigned to it.
+    fn block_of_lines(&mut self, kind: Class, d: &Det, lines: &[DetRef]) -> Element {
+        let mut b = self.block(kind, d);
+        for &r in lines {
+            let l = self.res.get(r);
             if l.conf >= SCORE_THR {
-                b.children.push(line_of(&mut new, c, l));
+                b.children.push(self.line(r.class, l));
             }
         }
-        page.children.push(b);
+        b
     }
-    for (i, a) in res[ad].iter().enumerate() {
-        let mut b = block_of(&mut new, "広告", a);
-        for &(c, j) in &ad_info[i] {
-            let l = &res[c][j];
-            if l.conf >= SCORE_THR {
-                b.children.push(line_of(&mut new, c, l));
-            }
-        }
-        page.children.push(b);
-    }
-    for (j, info) in tb_info.iter().enumerate() {
-        let Some(info) = info else { continue };
-        let mut t = new(Tag::TextBlock);
+
+    fn text_block(&mut self, j: usize, blocks: &[TextBlock], lines: &[DetRef]) -> Element {
+        let mut t = self.element(Tag::TextBlock);
         // (the conf of the j-th text block detection, as the Python indexes it)
-        t.conf = Some(f3(res[tb][j].conf as f64));
-        if info.is_empty() {
-            let (x, y, w, h) = poly_box(&polys[j]);
-            if w >= MIN_BBOX && h >= MIN_BBOX {
-                let mut l = new(Tag::Line);
-                l.kind = CLASSES[1].1;
-                (l.x, l.y, l.w, l.h) = (x, y, w, h);
+        t.conf = Some(f3(self.res.of(Class::TextBlock)[j].conf as f64));
+        if lines.is_empty() {
+            let rect = poly_box(&blocks[j].poly);
+            if rect.w >= MIN_BBOX && rect.h >= MIN_BBOX {
+                let mut l = self.element(Tag::Line);
+                l.kind = Some(Class::LineMain);
+                l.rect = rect;
                 t.children.push(l);
             }
-        } else {
-            for &(c, i) in info {
-                let d = &res[c][i];
-                if d.conf < SCORE_THR {
-                    continue;
+            return t;
+        }
+        for &r in lines {
+            let d = self.res.get(r);
+            if d.conf < SCORE_THR {
+                continue;
+            }
+            if r.class == Class::TextBlock {
+                let rect = poly_box(&blocks[r.index].poly);
+                if rect.w >= MIN_BBOX && rect.h >= MIN_BBOX {
+                    let mut l = self.line(Class::LineMain, d);
+                    l.rect = rect;
+                    t.children.push(l);
                 }
-                if c == tb {
-                    let (x, y, w, h) = poly_box(&polys[i]);
-                    if w >= MIN_BBOX && h >= MIN_BBOX {
-                        let mut l = line_of(&mut new, 1, d);
-                        (l.x, l.y, l.w, l.h) = (x, y, w, h);
-                        t.children.push(l);
-                    }
-                } else {
-                    t.children.push(line_of(&mut new, c, d));
-                }
+            } else {
+                t.children.push(self.line(r.class, d));
             }
         }
-        page.children.push(t);
+        t
     }
-    for &(c, j) in &independent {
-        let d = &res[c][j];
+}
+
+/// The page of `width` x `height` from the detections (`_run_ocr_on_image_array` up to the XML,
+/// then `convert_to_xml_string3`).
+pub fn page(width: usize, height: usize, dets: &[Detection]) -> Element {
+    let res = Detections::new(dets);
+    let mut a = assign_lines(&res);
+    nest_text_blocks(&mut a.text_blocks);
+    let mut page = Element::new(Tag::Page, 0);
+    page.rect = Rect { x: 0, y: 0, w: width as i64, h: height as i64 };
+    let mut b = Builder { next: 0, res: &res };
+    for (d, lines) in res.of(Class::BlockTable).iter().zip(&a.tables) {
+        page.children.push(b.block_of_lines(Class::BlockTable, d, lines));
+    }
+    for (d, lines) in res.of(Class::BlockAd).iter().zip(&a.ads) {
+        page.children.push(b.block_of_lines(Class::BlockAd, d, lines));
+    }
+    for (j, block) in a.text_blocks.iter().enumerate() {
+        if let Lines::Own(lines) = &block.lines {
+            page.children.push(b.text_block(j, &a.text_blocks, lines));
+        }
+    }
+    for &r in &a.independent {
+        let d = res.get(r);
         if d.conf >= SCORE_THR {
-            page.children.push(line_of(&mut new, c, d));
+            page.children.push(b.line(r.class, d));
         }
     }
     // (the other blocks hold no lines and change no order: left out)
     page
+}
+
+/// A page the layout gave no line, though the detector found something: every detection as a
+/// line, as the Python falls back to. They come after the others, unordered.
+pub fn add_fallback_lines(page: &mut Element, dets: &[Detection]) {
+    if !page.lines().is_empty() {
+        return;
+    }
+    let mut id = FALLBACK_ID_BASE;
+    for d in dets {
+        if d.bbox.w <= 0 || d.bbox.h <= 0 {
+            continue;
+        }
+        id += 1;
+        let mut l = Element::new(Tag::Line, id);
+        l.kind = Some(Class::LineMain);
+        l.rect = d.bbox;
+        l.chars = Some(f3(d.chars as f64));
+        page.children.push(l);
+    }
 }
 
 #[cfg(test)]
@@ -338,5 +429,28 @@ mod tests {
         assert_eq!(point_in_polygon((0, 5), &sq, false), 0.0);
         assert_eq!(point_in_polygon((5, 3), &sq, true), 3.0);
         assert_eq!(point_in_polygon((13, 5), &sq, true), -3.0);
+    }
+
+    #[test]
+    fn a_page_without_lines_takes_every_detection_as_one() {
+        let det = |class, rect: Rect, chars| Detection { class, bbox: rect, score: 0.9, chars };
+        let dets = [
+            det(Class::BlockFig, Rect::from_xyxy(10, 10, 110, 60), 2.0004),
+            // (an empty box is skipped, and takes no id)
+            det(Class::BlockFig, Rect::from_xyxy(5, 5, 5, 40), 1.0),
+            det(Class::BlockFolio, Rect::from_xyxy(0, 70, 30, 80), 3.0),
+        ];
+        let mut p = page(200, 100, &dets);
+        assert!(p.lines().is_empty());
+        add_fallback_lines(&mut p, &dets);
+        let lines = p.lines();
+        assert_eq!(lines.iter().map(|l| l.id).collect::<Vec<_>>(), [1_000_001, 1_000_002]);
+        assert_eq!(lines[0].rect, Rect { x: 10, y: 10, w: 100, h: 50 });
+        assert_eq!((lines[0].kind, lines[0].chars, lines[0].conf), (Some(Class::LineMain), Some(2.0), None));
+        // a page that has lines is left as it is
+        let with_line = [det(Class::LineMain, Rect::from_xyxy(0, 0, 100, 20), 2.0), dets[0].clone()];
+        let mut p = page(200, 100, &with_line);
+        add_fallback_lines(&mut p, &with_line);
+        assert_eq!(p.lines().len(), 1);
     }
 }

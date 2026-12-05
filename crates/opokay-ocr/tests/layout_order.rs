@@ -5,8 +5,9 @@
 //! change to how the code is arranged shows if it changes a result.
 
 use opokay_ocr::layout::{self, Element};
-use opokay_ocr::model::Detection;
+use opokay_ocr::model::{Class, Detection};
 use opokay_ocr::order;
+use opokay_ocr::rect::Rect;
 
 struct Lcg(u64);
 
@@ -30,7 +31,16 @@ fn fnv(h: &mut u64, s: &str) {
 fn dump(e: &Element, out: &mut String) {
     out.push_str(&format!(
         "{:?}#{} {} {},{},{},{} {:?} {:?} {:?}[",
-        e.tag, e.id, e.kind, e.x, e.y, e.w, e.h, e.conf, e.chars, e.order
+        e.tag,
+        e.id,
+        e.kind.map_or("", Class::label),
+        e.rect.x,
+        e.rect.y,
+        e.rect.w,
+        e.rect.h,
+        e.conf,
+        e.chars,
+        e.order
     ));
     for c in &e.children {
         dump(c, out);
@@ -48,7 +58,12 @@ fn page(rng: &mut Lcg) -> (usize, usize, Vec<Detection>) {
         let chars = [1.0f32, 2.0, 3.0, 2.4][rng.below(4) as usize];
         // (a detection under the detector's own threshold never gets here)
         if score > 0.25 || rng.below(5) == 0 {
-            dets.push(Detection { class, bbox: [x, y, x + bw, y + bh], score, chars });
+            dets.push(Detection {
+                class: Class::ALL[class],
+                bbox: Rect::from_xyxy(x as i64, y as i64, (x + bw) as i64, (y + bh) as i64),
+                score,
+                chars,
+            });
         }
     };
     for _ in 0..rng.below(4) {

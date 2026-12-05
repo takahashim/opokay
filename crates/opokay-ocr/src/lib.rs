@@ -7,6 +7,7 @@ pub mod image;
 pub mod layout;
 pub mod model;
 pub mod order;
+pub mod rect;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, ensure};
 
 use crate::image::Rgb;
-use crate::layout::{Element, Tag};
-use crate::model::{Detector, Recognizer};
+use crate::model::{Class, Detector, Recognizer};
+use crate::rect::Rect;
 
 /// NDL OCR-Lite's directory of models and settings: `$OPOKAY_NDLOCR`, else
 /// `~/.cache/opokay/ocr/ndlocr-lite/src` (a checkout of the repository, its `src`).
@@ -38,11 +39,8 @@ pub struct Ocr {
 /// A recognized line: where it is and what it says.
 #[derive(Clone, Debug)]
 pub struct Line {
-    pub x: i64,
-    pub y: i64,
-    pub w: i64,
-    pub h: i64,
-    pub kind: &'static str,
+    pub rect: Rect,
+    pub kind: Class,
     pub text: String,
 }
 
@@ -97,30 +95,15 @@ impl Ocr {
         }
         let mut page = layout::page(img.width, img.height, &dets);
         order::reading_order(&mut page);
-        if page.lines().is_empty() && !dets.is_empty() {
-            // (no line in the layout: every detection as a line, as the Python falls back to)
-            let mut id = 1_000_000;
-            for d in &dets {
-                let [x0, y0, x1, y1] = d.bbox.map(i64::from);
-                if x1 - x0 <= 0 || y1 - y0 <= 0 {
-                    continue;
-                }
-                id += 1;
-                let mut l = Element::new(Tag::Line, id);
-                l.kind = "本文";
-                (l.x, l.y, l.w, l.h) = (x0, y0, x1 - x0, y1 - y0);
-                l.chars = Some(format!("{:.3}", d.chars as f64).parse()?);
-                page.children.push(l);
-            }
-        }
+        layout::add_fallback_lines(&mut page, &dets);
         let lines = page.lines();
-        let crops: Vec<Rgb> = lines.iter().map(|l| img.crop(l.x, l.y, l.w, l.h)).collect();
+        let crops: Vec<Rgb> = lines.iter().map(|l| img.crop(l.rect.x, l.rect.y, l.rect.w, l.rect.h)).collect();
         let chars: Vec<f64> = lines.iter().map(|l| l.chars.unwrap_or(100.0)).collect();
         let texts = self.cascade(&crops, &chars)?;
         Ok(lines
             .iter()
             .zip(texts)
-            .map(|(l, text)| Line { x: l.x, y: l.y, w: l.w, h: l.h, kind: l.kind, text })
+            .map(|(l, text)| Line { rect: l.rect, kind: l.kind.expect("a line has a class"), text })
             .collect())
     }
 

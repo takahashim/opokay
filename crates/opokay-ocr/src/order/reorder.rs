@@ -19,7 +19,8 @@ fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
 }
 
 fn fbox(e: &Element) -> ([f64; 4], f64) {
-    let (x, y, w, h) = (e.x as f64, e.y as f64, e.w as f64, e.h as f64);
+    let r = e.rect;
+    let (x, y, w, h) = (r.x as f64, r.y as f64, r.w as f64, r.h as f64);
     ([x, y, x + w, y + h], e.conf.unwrap_or(-1.0))
 }
 
@@ -66,11 +67,11 @@ fn sort_local(el: &mut Element) -> f64 {
     let mut vertical = 0;
     for e in std::mem::take(&mut el.children) {
         if is_line(&e) {
-            let (w, h) = (e.w as f64, e.h as f64);
+            let (w, h) = (e.rect.w as f64, e.rect.h as f64);
             vertical += usize::from(w < h);
             widths.push(w);
             heights.push(h);
-            let (cx, cy) = (e.x as f64 + w / 2.0, e.y as f64 + h / 2.0);
+            let (cx, cy) = (e.rect.x as f64 + w / 2.0, e.rect.y as f64 + h / 2.0);
             lines.push((cx, cy, e.order.unwrap_or(f64::NAN), e));
         } else {
             others.push(e);

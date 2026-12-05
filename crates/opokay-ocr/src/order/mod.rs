@@ -18,7 +18,7 @@ use warichu::{group_warichu, ungroup_warichu};
 
 /// `eval_xml` of one page: the ranks set on the lines, then sorted and smoothed.
 pub fn reading_order(page: &mut Element) {
-    let boxes: Vec<[i64; 4]> = page.lines().iter().map(|l| [l.x, l.y, l.x + l.w, l.y + l.h]).collect();
+    let boxes: Vec<[i64; 4]> = page.lines().iter().map(|l| l.rect.xyxy()).collect();
     let ranks = solve(&boxes);
     for (l, r) in page.lines_mut().into_iter().zip(ranks) {
         l.order = Some(r as f64);
@@ -27,7 +27,7 @@ pub fn reading_order(page: &mut Element) {
     group_warichu(page, &mut next_id);
     traverse_sort(&mut page.children);
     ungroup_warichu(page);
-    let diam = ((page.w * page.w + page.h * page.h) as f64).sqrt();
+    let diam = ((page.rect.w * page.rect.w + page.rect.h * page.rect.h) as f64).sqrt();
     smooth(&mut page.children, diam);
 }
 
