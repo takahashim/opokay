@@ -36,7 +36,8 @@ pub fn threads() -> usize {
 pub fn models(threads: usize) -> Result<opokay_ocr::Ocr> {
     let dir = opokay_ocr::default_dir();
     let t = Instant::now();
-    let ocr = opokay_ocr::Ocr::new(&dir, threads).with_context(|| {
+    let options = opokay_ocr::Options { threads, timing: std::env::var_os("OPOKAY_OCR_TIMING").is_some() };
+    let ocr = opokay_ocr::Ocr::new(&dir, &options).with_context(|| {
         format!(
             "loading NDL OCR-Lite's models from {} (git clone https://github.com/ndl-lab/ndlocr-lite \
              ~/.cache/opokay/ocr/ndlocr-lite, or set OPOKAY_NDLOCR to its src)",

@@ -408,9 +408,9 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   ページを `pdftoppm` で画像にし、NDL OCR-Lite のモデル (`~/.cache/opokay/ocr/ndlocr-lite/src` の `model/` と `config/`、
   `OPOKAY_NDLOCR` で変えられる) で読んで `ocr/STEM.txt` に書く。手順は `ocr.py` の 1 ページ分と同じ: 正方形に埋めて
   Pillow の bicubic で 800×800 (整数の計算まで同じ) → DEIM (検出、`GridSample` は自前の op) → `convert_to_xml_string3` の
-  木 (`layout.rs`) → 読む順番 (`order.rs`: XY-cut の順位、`sort_lines` を CPython のソートの順で、割注のまとめ、
-  `smooth_order` の最短の経路) → 行ごとに OpenCV の bilinear で高さ 24 に (同じく整数まで) → PARSeq (30 / 50 / 100 字、
-  予測の字数で選び、溢れたら次へ)。同じ画像なら Python 版と行の枠、順番、文字が一致する。読み込みは約 20 秒 (100 字の
+  木 (`layout.rs`: 検出を class ごとに、行を持ち主のブロックへ、入れ子のブロックの併合、の順の関数) → 読む順番 (`order/`: XY-cut の
+  順位、`sort_lines` を CPython のソートの順で、割注のまとめ、`smooth_order` の最短の経路。移植元の Python のモジュールごとに 1 ファイル) → 行ごとに OpenCV の bilinear で高さ 24 に (同じく整数まで) → PARSeq (30 / 50 / 100 字、
+  予測の字数で選び、溢れたら次へ。段は `cascade.rs` の `TIERS`)。同じ画像なら Python 版と行の枠、順番、文字が一致する。読み込みは約 20 秒 (100 字の
   認識器の最適化、4 つを並べて読む)、1 ページ 1〜2 秒の検出と行の認識。`OPOKAY_OCR_TIMING=1` で内訳。
 - `scripts/docs.sh ocr DIR` (`run` も先に行う): `DIR/pdf` のスキャンの PDF を `opokay ocr` で (bwrap でネットワークなし)。
 - `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [--file BOOK] [PROMPT]` (`--file`: 文書を summarize と同じに開いて
