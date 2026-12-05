@@ -1,16 +1,17 @@
-//! `opokay convert MODEL_DIR -o OUT.gguf`: a Hugging Face checkpoint (Qwen2 / Qwen2.5) as one
-//! GGUF file for llama.cpp, Ollama and opokay itself, without Python.
+//! `opokay convert MODEL_DIR -o OUT.gguf`: a Hugging Face checkpoint (Qwen2 / Qwen2.5, or
+//! Llama) as one GGUF file for llama.cpp, Ollama and opokay itself, without Python.
 //!
 //! What llama.cpp's `convert_hf_to_gguf.py` writes for these models, written the same way: the
-//! hyperparameters under `qwen2.*`, the tensors under the names llama.cpp reads, 1-d tensors
-//! and norms in f32 and the rest as the output type, and the tokenizer (`gpt2` BPE with the
-//! `qwen2` pre-tokenizer, the vocabulary padded to the model's size, the merges, the special
-//! tokens and the chat template). The bytes of f16, bf16 and Q8_0 are gguf-py's
-//! (`opokay-core::gguf_write`).
+//! hyperparameters under `qwen2.*` (or `llama.*`), the tensors under the names llama.cpp reads,
+//! 1-d tensors and norms in f32 and the rest as the output type, and the tokenizer (`gpt2` BPE
+//! with the `qwen2` or `llama-bpe` pre-tokenizer, the vocabulary padded to the model's size, the
+//! merges, the special tokens and the chat template). A Llama `llama3` rope scaling rides as
+//! the `rope_freqs.weight` tensor, as the converter writes it. The bytes of f16, bf16 and Q8_0
+//! are gguf-py's (`opokay-core::gguf_write`).
 //!
 //! **It refuses what it does not know** rather than writing a file that loads and answers
-//! wrongly: another architecture, a rope scaling, a pre-tokenizer other than Qwen2's, a sliding
-//! window, a tensor it has no name for.
+//! wrongly: another architecture, a rope scaling it has no writing for, a pre-tokenizer other
+//! than the architecture's, a sliding window, a tensor it has no name for.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -62,21 +63,56 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
     let mut w = GgufWriter::new();
     let total: usize = plan.iter().map(|t| t.shape.iter().product::<usize>()).sum();
     let model_name = name.map(str::to_string).unwrap_or_else(|| dir_name(dir));
-    w.add("general.architecture", Meta::Str("qwen2".into()));
+    w.add("general.architecture", Meta::Str(hp.arch.into()));
     w.add("general.type", Meta::Str("model".into()));
     w.add("general.name", Meta::Str(model_name));
     w.add("general.size_label", Meta::Str(size_label(total)));
     hp.add_to(&mut w, ty);
     w.add("general.quantization_version", Meta::U32(QUANT_VERSION));
-    Tokenizer::read(dir, &config, hp.vocab_size, chat_template)?.add_to(&mut w);
+    Tokenizer::read(dir, &config, hp.vocab_size, chat_template, hp.arch)?.add_to(&mut w);
 
     for t in plan {
         let (name, shape, dtype) = (t.gguf_name.clone(), t.shape.clone(), t.ty(ty));
         let tensor = weights.get(&t.hf_name)?;
-        w.add_tensor(&name, &shape, dtype, move || encode(dtype, &tensor.to_f32_vec()))?;
+        let mut values = tensor.to_f32_vec();
+        // (llama.cpp permutes a Llama's q and k rows for its rope; Qwen2's it leaves alone)
+        if hp.arch == "llama" {
+            let heads = if name.ends_with("attn_q.weight") {
+                Some(hp.heads)
+            } else if name.ends_with("attn_k.weight") {
+                Some(hp.kv_heads)
+            } else {
+                None
+            };
+            if let Some(heads) = heads {
+                permute_rows(&mut values, shape[0], shape[1], heads);
+            }
+        }
+        w.add_tensor(&name, &shape, dtype, move || encode(dtype, &values))?;
+    }
+    if let Some(factors) = &hp.rope_factors {
+        let factors = factors.clone();
+        w.add_tensor("rope_freqs.weight", &[factors.len()], OutType::F32, move || encode(OutType::F32, &factors))?;
     }
     w.write(out)?;
     Ok(std::fs::metadata(out)?.len())
+}
+
+/// llama.cpp's row order for a q or k projection (its `LlamaModel.permute`): within a head
+/// of `rows / heads` rows, the checkpoint's rows `(2, head_dim / 2)` are transposed, so the
+/// halves its NeoX rope pairs are interleaved in the file.
+fn permute_rows(values: &mut [f32], rows: usize, cols: usize, heads: usize) {
+    let hd = rows / heads;
+    let src = values.to_vec();
+    for h in 0..heads {
+        for b in 0..hd / 2 {
+            for a in 0..2 {
+                let from = (h * hd + a * (hd / 2) + b) * cols;
+                let to = (h * hd + b * 2 + a) * cols;
+                values[to..to + cols].copy_from_slice(&src[from..from + cols]);
+            }
+        }
+    }
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -105,9 +141,11 @@ fn size_label(params: usize) -> String {
     format!("{:.*}{suffix}", 2usize.saturating_sub(digits), scaled)
 }
 
-/// The hyperparameters of a Qwen2 `config.json`.
+/// The hyperparameters of a Qwen2 or Llama `config.json`.
 #[derive(Debug)]
 struct Hyper {
+    /// The GGUF architecture (`qwen2` or `llama`), which is also its metadata prefix.
+    arch: &'static str,
     layers: usize,
     context: u64,
     hidden: usize,
@@ -119,20 +157,34 @@ struct Hyper {
     rms_eps: f64,
     vocab_size: usize,
     tied: bool,
+    /// A Llama `llama3` rope scaling's frequency divisors, written as `rope_freqs.weight`.
+    rope_factors: Option<Vec<f32>>,
+    /// A Llama `linear` rope scaling's factor, written as metadata, as llama.cpp writes it.
+    rope_linear: Option<f64>,
 }
 
 impl Hyper {
     fn read(c: &Value) -> Result<Self> {
         let model_type = c["model_type"].as_str().unwrap_or("");
+        let arch = match model_type {
+            "qwen2" => "qwen2",
+            "llama" => "llama",
+            _ => bail!(
+                "this converts Qwen2 / Qwen2.5 and Llama checkpoints (model_type qwen2 or llama); this one is {model_type:?} {}",
+                c["architectures"]
+            ),
+        };
+        let class = if arch == "qwen2" { "Qwen2ForCausalLM" } else { "LlamaForCausalLM" };
         ensure!(
-            model_type == "qwen2"
-                && c["architectures"]
-                    .as_array()
-                    .is_none_or(|a| a.iter().any(|x| x.as_str() == Some("Qwen2ForCausalLM"))),
-            "this converts Qwen2 / Qwen2.5 checkpoints (model_type qwen2, Qwen2ForCausalLM); this one is {model_type:?} {}",
+            c["architectures"].as_array().is_none_or(|a| a.iter().any(|x| x.as_str() == Some(class))),
+            "this converts {class} checkpoints; this one is {}",
             c["architectures"]
         );
         ensure!(c["use_sliding_window"].as_bool() != Some(true), "use_sliding_window is true: a window is not written");
+        if arch == "llama" {
+            ensure!(c["attention_bias"].as_bool() != Some(true), "attention_bias is true: a bias is not written");
+            ensure!(c["mlp_bias"].as_bool() != Some(true), "mlp_bias is true: a bias is not written");
+        }
         let uint = |keys: &[&str]| -> Result<usize> {
             keys.iter()
                 .find_map(|k| c[*k].as_u64())
@@ -140,25 +192,59 @@ impl Hyper {
                 .with_context(|| format!("config.json has none of {keys:?}"))
         };
         let heads = uint(&["num_attention_heads"])?;
+        let head_dim = c["head_dim"].as_u64().map(|v| v as usize);
         // (rope: `rope_parameters` in new configs, the top level and `rope_scaling` in older ones)
         let rope = c.get("rope_parameters").filter(|v| v.is_object());
         let scaling = rope.or_else(|| c.get("rope_scaling").filter(|v| v.is_object()));
-        if let Some(kind) = scaling.and_then(|s| s.get("rope_type").or_else(|| s.get("type"))).and_then(Value::as_str) {
-            ensure!(kind == "default", "rope scaling {kind:?} is not written: llama.cpp would need its parameters");
-        }
+        let kind = scaling.and_then(|s| s.get("rope_type").or_else(|| s.get("type"))).and_then(Value::as_str);
         let rope_theta = rope.and_then(|r| r["rope_theta"].as_f64()).or_else(|| c["rope_theta"].as_f64());
+        let mut rope_linear = None;
+        let rope_factors = match (arch, kind) {
+            (_, None) | (_, Some("default")) => None,
+            ("llama", Some("llama3")) => {
+                let s = scaling.expect("a scaling with a kind");
+                let num = |k: &str| -> Result<f64> {
+                    s.get(k).and_then(Value::as_f64).with_context(|| format!("rope_scaling has no {k}"))
+                };
+                let theta = rope_theta.context("config.json has no rope_theta for its rope scaling")?;
+                let hd = head_dim.unwrap_or(uint(&["hidden_size"])? / heads);
+                Some(opokay_model::config::llama3_rope_factors(
+                    hd,
+                    theta,
+                    num("factor")?,
+                    num("low_freq_factor")?,
+                    num("high_freq_factor")?,
+                    num("original_max_position_embeddings")?,
+                ))
+            }
+            ("llama", Some("linear")) => {
+                rope_linear = Some(
+                    scaling
+                        .and_then(|s| s.get("factor"))
+                        .and_then(Value::as_f64)
+                        .context("rope_scaling has no factor")?,
+                );
+                None
+            }
+            (_, Some(kind)) => {
+                bail!("rope scaling {kind:?} is not written: llama.cpp would need its parameters")
+            }
+        };
         Ok(Hyper {
+            arch,
             layers: uint(&["num_hidden_layers"])?,
             context: uint(&["max_position_embeddings"])? as u64,
             hidden: uint(&["hidden_size"])?,
             ffn: uint(&["intermediate_size"])?,
             heads,
             kv_heads: c["num_key_value_heads"].as_u64().map_or(heads, |v| v as usize),
-            head_dim: c["head_dim"].as_u64().map(|v| v as usize),
+            head_dim,
             rope_theta,
             rms_eps: c["rms_norm_eps"].as_f64().context("config.json has no rms_norm_eps")?,
             vocab_size: c["vocab_size"].as_u64().context("config.json has no vocab_size")? as usize,
             tied: c["tie_word_embeddings"].as_bool().unwrap_or(false),
+            rope_factors,
+            rope_linear,
         })
     }
 
@@ -167,19 +253,27 @@ impl Hyper {
     }
 
     fn add_to(&self, w: &mut GgufWriter, ty: OutType) {
-        w.add("qwen2.block_count", Meta::U32(self.layers as u32));
-        w.add("qwen2.context_length", Meta::U32(self.context as u32));
-        w.add("qwen2.embedding_length", Meta::U32(self.hidden as u32));
-        w.add("qwen2.feed_forward_length", Meta::U32(self.ffn as u32));
-        w.add("qwen2.attention.head_count", Meta::U32(self.heads as u32));
-        w.add("qwen2.attention.head_count_kv", Meta::U32(self.kv_heads as u32));
+        let a = self.arch;
+        w.add(&format!("{a}.block_count"), Meta::U32(self.layers as u32));
+        w.add(&format!("{a}.context_length"), Meta::U32(self.context as u32));
+        w.add(&format!("{a}.embedding_length"), Meta::U32(self.hidden as u32));
+        w.add(&format!("{a}.feed_forward_length"), Meta::U32(self.ffn as u32));
+        w.add(&format!("{a}.attention.head_count"), Meta::U32(self.heads as u32));
+        w.add(&format!("{a}.attention.head_count_kv"), Meta::U32(self.kv_heads as u32));
         if let Some(theta) = self.rope_theta {
-            w.add("qwen2.rope.freq_base", Meta::F32(theta as f32));
+            w.add(&format!("{a}.rope.freq_base"), Meta::F32(theta as f32));
         }
-        w.add("qwen2.attention.layer_norm_rms_epsilon", Meta::F32(self.rms_eps as f32));
+        w.add(&format!("{a}.attention.layer_norm_rms_epsilon"), Meta::F32(self.rms_eps as f32));
+        if a == "llama" {
+            w.add(&format!("{a}.rope.dimension_count"), Meta::U32(self.head_dim() as u32));
+        }
+        if let Some(factor) = self.rope_linear {
+            w.add(&format!("{a}.rope.scaling.type"), Meta::Str("linear".into()));
+            w.add(&format!("{a}.rope.scaling.factor"), Meta::F32(factor as f32));
+        }
         if let Some(d) = self.head_dim {
-            w.add("qwen2.attention.key_length", Meta::U32(d as u32));
-            w.add("qwen2.attention.value_length", Meta::U32(d as u32));
+            w.add(&format!("{a}.attention.key_length"), Meta::U32(d as u32));
+            w.add(&format!("{a}.attention.value_length"), Meta::U32(d as u32));
         }
         w.add("general.file_type", Meta::U32(ty.file_type()));
     }
@@ -246,17 +340,18 @@ fn gguf_name(hf: &str) -> Result<Option<String>> {
 /// output), checked against what the config says the model is.
 fn plan_tensors(weights: &Weights, hp: &Hyper) -> Result<Vec<Planned>> {
     let (hd, h) = (hp.head_dim(), hp.hidden);
+    let biases = hp.arch == "qwen2";
     let mut expected: Vec<(String, Vec<usize>)> = vec![("model.embed_tokens.weight".into(), vec![hp.vocab_size, h])];
     for i in 0..hp.layers {
         let l = |n: &str| format!("model.layers.{i}.{n}");
+        expected.push((l("input_layernorm.weight"), vec![h]));
+        for (proj, rows) in [("q_proj", hp.heads * hd), ("k_proj", hp.kv_heads * hd), ("v_proj", hp.kv_heads * hd)] {
+            expected.push((l(&format!("self_attn.{proj}.weight")), vec![rows, h]));
+            if biases {
+                expected.push((l(&format!("self_attn.{proj}.bias")), vec![rows]));
+            }
+        }
         expected.extend([
-            (l("input_layernorm.weight"), vec![h]),
-            (l("self_attn.q_proj.weight"), vec![hp.heads * hd, h]),
-            (l("self_attn.q_proj.bias"), vec![hp.heads * hd]),
-            (l("self_attn.k_proj.weight"), vec![hp.kv_heads * hd, h]),
-            (l("self_attn.k_proj.bias"), vec![hp.kv_heads * hd]),
-            (l("self_attn.v_proj.weight"), vec![hp.kv_heads * hd, h]),
-            (l("self_attn.v_proj.bias"), vec![hp.kv_heads * hd]),
             (l("self_attn.o_proj.weight"), vec![h, hp.heads * hd]),
             (l("post_attention_layernorm.weight"), vec![h]),
             (l("mlp.gate_proj.weight"), vec![hp.ffn, h]),
@@ -306,21 +401,30 @@ struct Tokenizer {
     chat_template: Option<String>,
     nfc: bool,
     clean_spaces: Option<bool>,
+    /// The `tokenizer.ggml.pre` name of the architecture's pre-tokenizer.
+    pre_name: &'static str,
 }
 
 /// Qwen2's pre-tokenizer regex. llama.cpp picks its splitting by a name (`pre`), so a
 /// tokenizer that splits otherwise must not be given the name.
 const QWEN2_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*";
 
+/// Llama 3's pre-tokenizer regex: Qwen2's, except that a number is one to three digits.
+const LLAMA_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*";
+
 impl Tokenizer {
-    fn read(dir: &Path, config: &Value, vocab_size: usize, chat_template: bool) -> Result<Self> {
+    fn read(dir: &Path, config: &Value, vocab_size: usize, chat_template: bool, arch: &str) -> Result<Self> {
         let tj = read_json(&dir.join("tokenizer.json"))?;
         ensure!(tj["model"]["type"].as_str() == Some("BPE"), "tokenizer.json is not a BPE tokenizer");
+        let (split_re, pre_name) = match arch {
+            "llama" => (LLAMA_SPLIT, "llama-bpe"),
+            _ => (QWEN2_SPLIT, "qwen2"),
+        };
         let pre = serde_json::to_string(&tj["pre_tokenizer"])?;
-        let split = QWEN2_SPLIT.replace('\\', "\\\\");
+        let split = split_re.replace('\\', "\\\\");
         ensure!(
             pre.contains(&split) && pre.contains("ByteLevel"),
-            "the pre-tokenizer is not Qwen2's, so `tokenizer.ggml.pre = qwen2` would make llama.cpp split text differently"
+            "the pre-tokenizer is not {arch}'s, so `tokenizer.ggml.pre = {pre_name}` would make llama.cpp split text differently"
         );
         let tc = if dir.join("tokenizer_config.json").is_file() {
             read_json(&dir.join("tokenizer_config.json"))?
@@ -400,13 +504,25 @@ impl Tokenizer {
 
         let mut add_special: BTreeMap<&'static str, bool> = BTreeMap::new();
         if let Some(pp) = tj.get("post_processor").filter(|v| !v.is_null()) {
-            ensure!(
-                pp["type"].as_str() == Some("ByteLevel"),
-                "post_processor {} is not read (only ByteLevel, which adds no special tokens)",
-                pp["type"]
-            );
-            add_special.insert("bos", false);
-            add_special.insert("eos", false);
+            match pp["type"].as_str() {
+                // (adds no special tokens)
+                Some("ByteLevel") => {
+                    add_special.insert("bos", false);
+                    add_special.insert("eos", false);
+                }
+                // (Llama 3's: the beginning-of-text token before the sequence, nothing after)
+                Some("TemplateProcessing") => {
+                    let bos = tc["bos_token"].as_str().unwrap_or("<|begin_of_text|>");
+                    let held = pp["special_tokens"][bos]["id"].as_u64();
+                    ensure!(
+                        held == special_ids.get("bos").map(|&i| i as u64),
+                        "the post-processor's beginning-of-text token is not the bos token"
+                    );
+                    add_special.insert("bos", true);
+                    add_special.insert("eos", false);
+                }
+                other => bail!("post_processor {other:?} is not read"),
+            }
         }
         for typ in ["bos", "eos", "sep"] {
             if let Some(v) = tc[format!("add_{typ}_token")].as_bool() {
@@ -437,12 +553,13 @@ impl Tokenizer {
             chat_template: template,
             nfc: tj["normalizer"]["type"].as_str() == Some("NFC"),
             clean_spaces: tc["clean_up_tokenization_spaces"].as_bool(),
+            pre_name,
         })
     }
 
     fn add_to(&self, w: &mut GgufWriter) {
         w.add("tokenizer.ggml.model", Meta::Str("gpt2".into()));
-        w.add("tokenizer.ggml.pre", Meta::Str("qwen2".into()));
+        w.add("tokenizer.ggml.pre", Meta::Str(self.pre_name.into()));
         w.add("tokenizer.ggml.tokens", Meta::StrArray(self.tokens.clone()));
         w.add("tokenizer.ggml.token_type", Meta::I32Array(self.types.clone()));
         w.add("tokenizer.ggml.merges", Meta::StrArray(self.merges.clone()));
@@ -567,7 +684,7 @@ mod tests {
         let base = r#"{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"num_hidden_layers":2,"max_position_embeddings":64,
             "hidden_size":8,"intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,"rms_norm_eps":1e-6,"vocab_size":10}"#;
         assert!(Hyper::read(&cfg(base)).is_ok());
-        assert!(Hyper::read(&cfg(&base.replace("qwen2\"", "llama\""))).is_err());
+        assert!(Hyper::read(&cfg(&base.replace("qwen2\"", "gemma3\""))).is_err());
         assert!(
             Hyper::read(&cfg(&base.replace("\"vocab_size\":10", "\"vocab_size\":10,\"use_sliding_window\":true")))
                 .is_err()
@@ -667,6 +784,176 @@ mod tests {
         file.extend_from_slice(header.as_bytes());
         file.extend_from_slice(&data);
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+
+    /// A Llama of one layer, as files: no biases, tied embeddings, a `llama3` rope scaling
+    /// whose band the tiny head spans (theta 10000, an original context of 64: the first pair
+    /// is left alone, the last is divided by 8).
+    fn tiny_llama_model(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let (h, heads, kv, hd, ffn, vocab) = (32usize, 2usize, 1usize, 16usize, 64usize, 20usize);
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "architectures": ["LlamaForCausalLM"], "model_type": "llama", "num_hidden_layers": 1,
+                "max_position_embeddings": 128, "hidden_size": h, "intermediate_size": ffn,
+                "num_attention_heads": heads, "num_key_value_heads": kv, "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0, "vocab_size": vocab, "tie_word_embeddings": true,
+                "rope_scaling": { "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+                    "high_freq_factor": 4.0, "original_max_position_embeddings": 64 },
+                "bos_token_id": 6, "eos_token_id": 7
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut vocab_map = serde_json::Map::new();
+        for (i, t) in ["a", "b", "c", "\u{120}a", "ab", "\u{120}ab"].iter().enumerate() {
+            vocab_map.insert(t.to_string(), (i as u64).into());
+        }
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::json!({
+                "model": { "type": "BPE", "vocab": vocab_map, "merges": ["a b", "\u{120} ab"] },
+                "pre_tokenizer": { "type": "Sequence", "pretokenizers": [
+                    { "type": "Split", "pattern": { "Regex": LLAMA_SPLIT.to_string() + r"|\s*[\r\n]+|\s+(?!\S)|\s+" } },
+                    { "type": "ByteLevel", "add_prefix_space": false } ] },
+                "post_processor": { "type": "TemplateProcessing",
+                    "single": [{ "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 0 } },
+                               { "Sequence": { "sequence": { "type": "A" } } }],
+                    "pair": [{ "SpecialToken": { "id": "<|begin_of_text|>", "type_id": 0 } },
+                             { "Sequence": { "sequence": { "type": "A" } } }],
+                    "special_tokens": { "<|begin_of_text|>": { "id": 6, "ids": [6],
+                        "tokens": ["<|begin_of_text|>"] } } },
+                "added_tokens": [
+                    { "id": 6, "content": "<|begin_of_text|>", "special": true },
+                    { "id": 7, "content": "<|end_of_text|>", "special": true },
+                    { "id": 8, "content": "<|eot_id|>", "special": true } ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"bos_token":"<|begin_of_text|>","eos_token":"<|end_of_text|>","add_bos_token":true,"clean_up_tokenization_spaces":false,"chat_template":"{{ messages }}"}"#,
+        )
+        .unwrap();
+
+        let mut tensors: Vec<(String, Vec<usize>)> = vec![("model.embed_tokens.weight".into(), vec![vocab, h])];
+        for (n, shape) in [
+            ("input_layernorm.weight", vec![h]),
+            ("self_attn.q_proj.weight", vec![heads * hd, h]),
+            ("self_attn.k_proj.weight", vec![kv * hd, h]),
+            ("self_attn.v_proj.weight", vec![kv * hd, h]),
+            ("self_attn.o_proj.weight", vec![h, heads * hd]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("mlp.gate_proj.weight", vec![ffn, h]),
+            ("mlp.up_proj.weight", vec![ffn, h]),
+            ("mlp.down_proj.weight", vec![h, ffn]),
+        ] {
+            tensors.push((format!("model.layers.0.{n}"), shape));
+        }
+        tensors.push(("model.norm.weight".into(), vec![h]));
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (i, (name, shape)) in tensors.iter().enumerate() {
+            let n: usize = shape.iter().product();
+            let start = data.len();
+            for j in 0..n {
+                // (a step of 1/1024 over a range that tells the rows apart)
+                data.extend_from_slice(&(((i * 131 + j) % 1024) as f32 / 1024.0).to_le_bytes());
+            }
+            header.insert(
+                name.clone(),
+                serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, data.len()] }),
+            );
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+
+    #[test]
+    fn a_tiny_llama_converts_and_runs_as_its_checkpoint_does() {
+        use opokay_core::gguf::Gguf;
+        use opokay_model::{Config, Model};
+        let dir = scratch("llama");
+        let m = dir.join("m");
+        tiny_llama_model(&m);
+        let out = dir.join("m.gguf");
+        convert(&m, &out, OutType::F32, Some("tiny llama"), true).unwrap();
+
+        let g = Gguf::open(&out).unwrap();
+        let s = |k: &str| g.meta[k].as_str().map(str::to_string);
+        assert_eq!(s("general.architecture").as_deref(), Some("llama"));
+        assert_eq!(g.meta["llama.attention.head_count"].as_u64(), Some(2));
+        assert_eq!(g.meta["llama.rope.dimension_count"].as_u64(), Some(16));
+        assert_eq!(s("tokenizer.ggml.pre").as_deref(), Some("llama-bpe"));
+        assert_eq!(g.meta["tokenizer.ggml.bos_token_id"].as_u64(), Some(6));
+        assert_eq!(g.meta["tokenizer.ggml.eos_token_id"].as_u64(), Some(7));
+        assert!(matches!(g.meta["tokenizer.ggml.add_bos_token"], opokay_core::gguf::Value::Bool(true)));
+        // the scaling rides as rope_freqs.weight: 8 divisors, the first 1, the last 8
+        let by: BTreeMap<&str, _> = g.tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let freqs = by["rope_freqs.weight"].to_f32_vec();
+        assert_eq!(freqs.len(), 8);
+        assert_eq!((freqs[0], freqs[7]), (1.0, 8.0));
+        // tied, and no biases anywhere: embeddings, 9 to a layer, the final norm, the freqs
+        assert_eq!(g.tensors.len(), 12);
+        assert!(!by.contains_key("output.weight"));
+        assert!(!by.keys().any(|n| n.ends_with(".bias")));
+        // the file's q rows are the checkpoint's permuted (llama.cpp's order): within a head
+        // of 16, file row r holds checkpoint row (r % 2) * 8 + r / 2 of tensor 2
+        let q = by["blk.0.attn_q.weight"].to_f32_vec();
+        let hf = |row: usize, col: usize| ((2 * 131 + row * 32 + col) % 1024) as f32 / 1024.0;
+        for (head, r) in [(0, 1), (0, 2), (1, 5), (1, 15)] {
+            let src = head * 16 + (r % 2) * 8 + r / 2;
+            let got: Vec<f32> = q[(head * 16 + r) * 32..(head * 16 + r + 1) * 32].to_vec();
+            let want: Vec<f32> = (0..32).map(|c| hf(src, c)).collect();
+            assert_eq!(got, want, "q row {r} of head {head}");
+        }
+
+        let hf = Config::from_hf_dir(&m).unwrap();
+        let gg = Config::from_gguf(&g).unwrap();
+        assert!(gg.is_llama() && gg.tie_embeddings);
+        assert_eq!(gg.inv_freq(), hf.inv_freq());
+        assert_eq!(
+            (gg.hidden_size, gg.num_layers(), gg.num_heads, gg.num_kv_heads, gg.head_dim),
+            (hf.hidden_size, hf.num_layers(), hf.num_heads, hf.num_kv_heads, hf.head_dim)
+        );
+
+        let ids = [6, 0, 5, 3, 1, 4];
+        let logits = |path: &Path| {
+            let mut model = Model::open(path).unwrap();
+            let mut st = model.new_state().unwrap();
+            model.forward(&mut st, &ids, true, false).unwrap().logits
+        };
+        let (want, got) = (logits(&m), logits(&out));
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let err = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs())) / scale;
+        assert!(err < 1e-5, "logits differ by {err:.2e} of {scale}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_llama_with_a_bias_or_an_unknown_scaling_is_refused() {
+        let cfg = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let base = r#"{"model_type":"llama","architectures":["LlamaForCausalLM"],"num_hidden_layers":2,"max_position_embeddings":64,
+            "hidden_size":8,"intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,"rms_norm_eps":1e-5,"vocab_size":10}"#;
+        assert!(Hyper::read(&cfg(base)).is_ok());
+        let biased = base.replace("\"vocab_size\":10", "\"vocab_size\":10,\"attention_bias\":true");
+        assert!(Hyper::read(&cfg(&biased)).is_err());
+        let yarn = base
+            .replace("\"vocab_size\":10", "\"vocab_size\":10,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0}");
+        assert!(Hyper::read(&cfg(&yarn)).unwrap_err().to_string().contains("yarn"));
+        let scaled = base.replace(
+            "\"vocab_size\":10",
+            "\"vocab_size\":10,\"rope_theta\":10000.0,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\
+             \"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}",
+        );
+        let hp = Hyper::read(&cfg(&scaled)).unwrap();
+        let factors = hp.rope_factors.expect("llama3 factors");
+        assert_eq!((factors.len(), factors[0]), (2, 1.0));
     }
 
     fn scratch(name: &str) -> PathBuf {

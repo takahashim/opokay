@@ -74,6 +74,9 @@ pub enum Format {
     /// when the conversation has none (`None`: no system turn); it is read from the checkpoint's
     /// template once and kept for the life of the process (`Config::from_hf_dir`).
     Qwen2 { system: Option<&'static str> },
+    /// Llama 3 (`<|begin_of_text|>`, a header per turn, `<|eot_id|>`): no default system turn
+    /// and no thinking.
+    Llama,
 }
 
 impl Format {
@@ -83,6 +86,7 @@ impl Format {
             crate::Family::Gemma4(g) => Format::Gemma4 { empty_thought: g.empty_thought },
             crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
             crate::Family::Qwen35(_) => Format::Qwen,
+            crate::Family::Llama { .. } => Format::Llama,
         }
     }
 
@@ -92,6 +96,7 @@ impl Format {
             Format::Qwen => "qwen",
             Format::Gemma4 { .. } => "gemma4",
             Format::Qwen2 { .. } => "qwen2",
+            Format::Llama => "llama",
         }
     }
 
@@ -100,6 +105,7 @@ impl Format {
         match self {
             Format::Qwen | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
             Format::Gemma4 { .. } => &["<turn|>", "<eos>"],
+            Format::Llama => &["<|eot_id|>", "<|end_of_text|>"],
         }
     }
 
@@ -108,7 +114,7 @@ impl Format {
         // (the markers the thinking may open with, in order, and the one it ends with)
         let (open, end): (&[&str], _) = match self {
             // (no thinking: a `</think>` in the text is the text's)
-            Format::Qwen2 { .. } => return (None, text.trim().to_string()),
+            Format::Qwen2 { .. } | Format::Llama => return (None, text.trim().to_string()),
             // (the prompt ends with `<think>`)
             Format::Qwen => (&[], "</think>"),
             Format::Gemma4 { .. } => (&["<|channel>", "thought"], "<channel|>"),
@@ -163,6 +169,7 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     match opts.format {
         Format::Gemma4 { empty_thought } => return render_gemma4(messages, opts, empty_thought),
         Format::Qwen2 { system } => return Ok(render_qwen2(messages, opts, system)),
+        Format::Llama => return Ok(render_llama(messages, opts)),
         Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
@@ -287,6 +294,25 @@ fn render_qwen2(messages: &[Message], opts: &ChatOptions, default: Option<&str>)
     out
 }
 
+/// Llama 3's template (its `chat_template` without tools and dates): `<|begin_of_text|>`,
+/// then a header per turn, every message as it is (not trimmed), and no system turn the
+/// conversation does not have.
+fn render_llama(messages: &[Message], opts: &ChatOptions) -> String {
+    let mut out = String::from("<|begin_of_text|>");
+    for m in messages {
+        let role = match m.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        out += &format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", m.content);
+    }
+    if opts.add_generation_prompt {
+        out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    }
+    out
+}
+
 /// Gemma 4's template (its `chat_template` without tools and media): `<bos>`, a system turn
 /// when there is a system message or thinking (`<|think|>` first), the turns, and the model's
 /// turn to come, with an empty thought channel when not thinking and `empty_thought`. A model
@@ -395,6 +421,28 @@ mod tests {
             "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
              <|im_start|>assistant\nHello<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n"
         );
+    }
+
+    #[test]
+    fn llama_turns() {
+        let opts = ChatOptions { format: Format::Llama, ..Default::default() };
+        let m = [Message::system("Be brief."), Message::user("Hi"), Message::assistant("Hello"), Message::user("Bye")];
+        assert_eq!(
+            render(&m, &opts).unwrap(),
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\nHello<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        // (no system turn is made up, and the content is not trimmed)
+        assert_eq!(
+            render(&[Message::user("Hi ")], &opts).unwrap(),
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi <|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        assert_eq!(opts.format.split_reasoning("a </think> b"), (None, "a </think> b".to_string()));
+        assert_eq!(opts.format.stop_tokens(), ["<|eot_id|>", "<|end_of_text|>"]);
     }
 
     #[test]

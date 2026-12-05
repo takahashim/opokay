@@ -36,6 +36,32 @@ impl TensorRef {
         Ok((part(0..left, at), part(left..row, k - at)))
     }
 
+    /// A q or k projection of a llama GGUF file with its rows put back in the checkpoint's
+    /// order. llama.cpp's converter permutes those rows (its `LlamaModel.permute`: a head's
+    /// rows reshaped as `(2, head_dim / 2)` and transposed) for GGML's interleaved rope;
+    /// opokay's rope is NeoX (rotate-half), which pairs a head's first half with its second,
+    /// so a file's rows are un-permuted as they are read. A row is whole blocks in every
+    /// format, so the permutation moves row bytes as they are. `heads` is the projection's
+    /// own head count (the KV heads for k).
+    pub fn llama_unpermute(&self, heads: usize) -> Result<TensorRef> {
+        let &[n, k] = &self.shape[..] else { bail!("un-permuting needs a matrix") };
+        ensure!(heads >= 1 && n.is_multiple_of(heads), "rows {n} are not a whole number of heads {heads}");
+        let hd = n / heads;
+        ensure!(hd >= 2 && hd.is_multiple_of(2), "a head of {hd} rows does not split in two halves");
+        let row = self.dtype.bytes_for(k);
+        let b = self.bytes();
+        let mut bytes = vec![0u8; b.len()];
+        for h in 0..heads {
+            for r in 0..hd {
+                // (the file's row r of a head is the checkpoint's row (r % 2) * hd / 2 + r / 2)
+                let src = (h * hd + r) * row;
+                let dst = (h * hd + (r % 2) * (hd / 2) + r / 2) * row;
+                bytes[dst..dst + row].copy_from_slice(&b[src..src + row]);
+            }
+        }
+        Ok(Self::from_bytes(self.shape.clone(), self.dtype, bytes))
+    }
+
     /// The matrix quantized again to `to` (Q2_K or Q4_K), a few thousand rows at a time (the
     /// whole of a large one as f32 would take gigabytes).
     pub fn requantize(&self, to: GgmlType) -> Result<TensorRef> {
@@ -103,6 +129,19 @@ impl TensorRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_unpermute_restores_the_checkpoint_rows() {
+        // (one head of 4 rows: the file's order is the checkpoint's (2, 2) transposed)
+        let t = TensorRef::from_f32(vec![4, 1], &[10.0, 11.0, 12.0, 13.0]);
+        let back = t.llama_unpermute(1).unwrap();
+        assert_eq!(back.to_f32_vec(), [10.0, 12.0, 11.0, 13.0]);
+        // (two heads of 4: each head is un-permuted within itself)
+        let t = TensorRef::from_f32(vec![8, 1], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let back = t.llama_unpermute(2).unwrap();
+        assert_eq!(back.to_f32_vec(), [0.0, 2.0, 1.0, 3.0, 4.0, 6.0, 5.0, 7.0]);
+        assert!(t.llama_unpermute(3).is_err());
+    }
 
     #[test]
     fn experts_stack_per_expert() {

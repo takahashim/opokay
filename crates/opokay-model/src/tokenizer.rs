@@ -27,6 +27,10 @@ const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{
 const QWEN2_PATTERN: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Llama 3's (`tokenizer.json`, and llama.cpp's `llama-bpe`): Qwen2's, except that a number is
+/// one to three digits, not one.
+const LLAMA_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// A token that is matched in the text as it is, before anything else.
 #[derive(Debug, Clone)]
 pub struct AddedToken {
@@ -266,8 +270,8 @@ impl Tokenizer {
     }
 
     /// From the `tokenizer.ggml.*` metadata of a GGUF file (llama.cpp's `gpt2` model with the
-    /// `qwen35` or `qwen2` pre-tokenizer). Token types: 1 normal, 3 control and 4 user-defined
-    /// (both added tokens), 5 unused padding.
+    /// `qwen35`, `qwen2` or `llama-bpe` pre-tokenizer). Token types: 1 normal, 3 control and 4
+    /// user-defined (both added tokens), 5 unused padding.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.meta.get("tokenizer.ggml.model").and_then(Meta::as_str).unwrap_or("");
         if model == "gemma4" {
@@ -279,10 +283,11 @@ impl Tokenizer {
         let pattern = match pre {
             "qwen35" => PATTERN,
             "qwen2" => QWEN2_PATTERN,
+            "llama-bpe" => LLAMA_PATTERN,
             // (a file from before llama.cpp wrote `pre`, spring 2024: Qwen1.5's. llama.cpp then
             // splits as GPT-2 does and warns; this splits as the model's own tokenizer does)
             "" if arch == Some("qwen2") => QWEN2_PATTERN,
-            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35 or qwen2)"),
+            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35, qwen2 or llama-bpe)"),
         };
         let GgufVocab { vocab, added, .. } = GgufVocab::read(g)?;
         let merges = gguf_array(g, "tokenizer.ggml.merges")?
@@ -689,7 +694,10 @@ mod tests {
         assert_eq!(pieces(&gguf("qwen35", Some("qwen35")).unwrap(), text), [text]);
         assert_eq!(pieces(&gguf("qwen2", None).unwrap(), text), qwen2_pieces);
         assert!(gguf("qwen35", None).is_err());
-        assert!(gguf("qwen2", Some("llama-bpe")).is_err());
+        assert!(gguf("qwen2", Some("gpt2")).is_err());
+        // (llama-bpe: a number is one to three digits, where qwen2's is one)
+        assert_eq!(pieces(&gguf("llama", Some("llama-bpe")).unwrap(), "1234"), ["123", "4"]);
+        assert_eq!(pieces(&gguf("qwen2", Some("qwen2")).unwrap(), "1234"), ["1", "2", "3", "4"]);
     }
 
     #[test]
