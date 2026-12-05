@@ -39,6 +39,19 @@ fn tuned() -> bool {
     std::env::var("OPOKAY_GPU_TUNED").is_ok_and(|v| v == "1")
 }
 
+/// Whether the GPU holds the output matrix in another format than the file's, as `Quant::Auto`
+/// does for a type it has no layout for (Q8 for bf16, f16 and f32): a checkpoint's bf16 when
+/// `OPOKAY_GPU_TUNED=1`, a GGUF file's when it stores the matrix so.
+fn head_is_converted(path: &std::path::Path) -> bool {
+    use opokay_core::ggml::GgmlType;
+    if path.is_dir() {
+        return tuned();
+    }
+    let g = opokay_core::gguf::Gguf::open(path).unwrap();
+    let head = ["output.weight", "token_embd.weight"].into_iter().find_map(|n| g.tensors.iter().find(|(t, _)| t == n));
+    head.is_some_and(|(_, t)| matches!(t.dtype, GgmlType::Bf16 | GgmlType::F16 | GgmlType::F32))
+}
+
 /// The two models, and whether the GPU's output is only close (lossy).
 fn models() -> Option<(Model<QwenGpu>, Model<Cpu>, bool)> {
     let path = model_path()?;
@@ -550,6 +563,12 @@ const MTP_FLOOR: f64 = 0.5;
 /// The two-stage head (a coarse copy picks the candidates, whose logits are exact): the top 20 of
 /// every row are candidates, even for a prompt of random tokens (a flat distribution, harder for
 /// the coarse copy than text), and greedy decoding gives the same tokens.
+///
+/// The candidates' logits are the file's rows against the hidden state, so they are compared
+/// with the full head's within 1e-3 only where the GPU holds the head as the file has it. Where
+/// it holds it as Q8 (`head_is_converted`: a bf16 head under `Quant::Auto`) the full head carries
+/// the Q8 rounding the exact logits do not: 3.3e-3 measured on the 0.8B, from a checkpoint or its
+/// BF16 GGUF alike (7e-8 and 2e-7 where the head is kept: HF bf16, Q4_K_S, Q8_0).
 #[test]
 #[ignore]
 fn two_stage_head_keeps_the_top() {
@@ -557,6 +576,7 @@ fn two_stage_head_keeps_the_top() {
         eprintln!("no model; skipping");
         return;
     };
+    let tol = if head_is_converted(&model_path().unwrap()) { 1e-2 } else { 1e-3 };
     let vocab = g.cfg.vocab_size;
     let ids = prompt(40);
     let run = |g: &mut Model<QwenGpu>| {
@@ -578,8 +598,8 @@ fn two_stage_head_keeps_the_top() {
         }
         assert_eq!(argmax(a), argmax(b));
     }
-    eprintln!("two-stage head: top 20 of 40 rows are candidates, logits within {worst:.1e}");
-    assert!(worst < 1e-3, "{worst:.1e}");
+    eprintln!("two-stage head: top 20 of 40 rows are candidates, logits within {worst:.1e} (of {tol:.0e})");
+    assert!(worst < tol, "{worst:.1e} against {tol:.0e}");
     let short = prompt(20);
     let a = g.generate(&short, 16).unwrap();
     g.set_two_stage_head(false);
