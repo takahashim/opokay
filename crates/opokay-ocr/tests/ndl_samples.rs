@@ -42,7 +42,7 @@ fn ndl_samples_read_as_the_python() {
         eprintln!("skipped: no models in {}", dir.display());
         return;
     }
-    let ocr = opokay_ocr::Ocr::new(&dir, 8).unwrap();
+    let ocr = opokay_ocr::Ocr::new(&dir, &opokay_ocr::Options { threads: 8, timing: false }).unwrap();
     let golden = include_str!("ndl_samples.txt");
     for l in golden.lines().filter(|l| !l.starts_with('#')) {
         let f: Vec<&str> = l.split(' ').collect();

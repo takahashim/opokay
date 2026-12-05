@@ -1,7 +1,7 @@
 //! The models on tract: the layout detector (DEIM, `deim.py`) and the line recognizers (PARSeq,
 //! `parseq.py`), with their inputs made and outputs read as NDL OCR-Lite's Python does.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +13,7 @@ use crate::rect::Rect;
 
 type Plan = Arc<TypedRunnableModel>;
 
-fn load(path: &Path, inputs: &[(DatumType, &[usize])]) -> Result<Plan> {
+fn load(path: &Path, inputs: &[(DatumType, &[usize])], timing: bool) -> Result<Plan> {
     let t = std::time::Instant::now();
     let mut model =
         tract_onnx::onnx().model_for_path(path).with_context(|| format!("reading the model {}", path.display()))?;
@@ -24,7 +24,7 @@ fn load(path: &Path, inputs: &[(DatumType, &[usize])]) -> Result<Plan> {
     crate::grid_sample::patch(&mut typed);
     // (most of a load: the largest recognizer, its 100 steps unrolled, takes about 20 s here)
     let plan = typed.into_optimized()?.into_runnable()?;
-    if std::env::var_os("OPOKAY_OCR_TIMING").is_some() {
+    if timing {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         eprintln!("[ocr] {name} loaded in {:.1} s", t.elapsed().as_secs_f64());
     }
@@ -152,8 +152,9 @@ pub struct Detector {
 const DET_SIZE: usize = 800;
 
 impl Detector {
-    pub fn new(path: &Path, threads: usize) -> Result<Detector> {
-        let plan = load(path, &[(f32::datum_type(), &[1, 3, DET_SIZE, DET_SIZE]), (i64::datum_type(), &[1, 2])])?;
+    pub fn new(path: &Path, threads: usize, timing: bool) -> Result<Detector> {
+        let plan =
+            load(path, &[(f32::datum_type(), &[1, 3, DET_SIZE, DET_SIZE]), (i64::datum_type(), &[1, 2])], timing)?;
         let executor = if threads > 1 { Executor::multithread(threads) } else { Executor::SingleThread };
         Ok(Detector { plan, executor, conf_threshold: 0.25 })
     }
@@ -221,8 +222,8 @@ pub struct Recognizer {
 const REC_HEIGHT: usize = 24;
 
 impl Recognizer {
-    pub fn new(path: &Path, width: usize, charset: Arc<Vec<char>>) -> Result<Recognizer> {
-        let plan = load(path, &[(f32::datum_type(), &[1, 3, REC_HEIGHT, width])])?;
+    pub fn new(path: &Path, width: usize, charset: Arc<Vec<char>>, timing: bool) -> Result<Recognizer> {
+        let plan = load(path, &[(f32::datum_type(), &[1, 3, REC_HEIGHT, width])], timing)?;
         Ok(Recognizer { plan, width, charset })
     }
 
@@ -273,6 +274,25 @@ impl Recognizer {
         }
         Ok(s)
     }
+}
+
+/// The newest model file of `dir` named `prefix*.onnx`.
+pub fn find_model(dir: &Path, prefix: &str) -> Result<PathBuf> {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {} (NDL OCR-Lite's models)", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(".onnx"))
+        })
+        .collect();
+    names.sort();
+    names.pop().with_context(|| format!("no {prefix}*.onnx in {}", dir.display()))
+}
+
+/// The recognizers' characters, from NDL OCR-Lite's `config/NDLmoji.yaml`.
+pub fn load_charset(file: &Path) -> Result<Vec<char>> {
+    let yaml = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    charset(&yaml)
 }
 
 /// The recognizers' characters: `charset_train` of `config/NDLmoji.yaml`, a YAML string in

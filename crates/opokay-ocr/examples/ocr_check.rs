@@ -20,7 +20,10 @@ fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let threads = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
     let t = Instant::now();
-    let ocr = opokay_ocr::Ocr::new(&opokay_ocr::default_dir(), threads)?;
+    let ocr = opokay_ocr::Ocr::new(
+        &opokay_ocr::default_dir(),
+        &opokay_ocr::Options { threads, timing: std::env::var_os("OPOKAY_OCR_TIMING").is_some() },
+    )?;
     eprintln!("models loaded in {:.1} s", t.elapsed().as_secs_f64());
     for f in &a[2..] {
         let img = opokay_ocr::image::Rgb::from_ppm(&std::fs::read(f)?)?;
