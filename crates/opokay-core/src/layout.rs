@@ -22,6 +22,19 @@ pub struct Q6Data {
     pub scales16: Vec<f16>,
 }
 
+/// How many whole blocks of `bsz` bytes `bytes` holds. These functions repack what a GGUF file
+/// holds, whose tensors `gguf.rs` has already checked to be whole blocks: a length that is not
+/// is a caller's mistake, which would otherwise lose the last bytes without a word.
+fn whole_blocks(bytes: &[u8], bsz: usize) -> usize {
+    assert!(bytes.len().is_multiple_of(bsz), "{} bytes are not whole blocks of {bsz}", bytes.len());
+    bytes.len() / bsz
+}
+
+/// As [`whole_blocks`], for an `[n, k]` matrix of blocks of 256 values: `bytes` is all of it.
+fn whole_rows(bytes: &[u8], n: usize, k: usize, bsz: usize) {
+    assert_eq!(bytes.len(), n * (k / 256) * bsz, "{} bytes for {n} rows of {k} values in blocks of {bsz}", bytes.len());
+}
+
 /// Bytes per row of the `meta` of [`Q6Data`] and [`Q3Data`]: `18 * K / 256` rounded up to 4, plus 16 when that
 /// is a multiple of 512 (power-of-two strides slow the GPU GEMMs; `q6row` in the shaders).
 pub fn meta_stride(k: usize) -> usize {
@@ -67,7 +80,7 @@ pub fn iq3x_from_iq3_xxs(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Blocks of `bsz` bytes that start with an f16 `d` (IQ3_XXS, IQ3_S, IQ2_S): the rest of each
 /// block as in the file, and the `d` apart, padded to whole u32.
 pub fn split_d(bytes: &[u8], bsz: usize) -> (Vec<u8>, Vec<u8>) {
-    let blocks = bytes.len() / bsz;
+    let blocks = whole_blocks(bytes, bsz);
     let mut q = Vec::with_capacity(blocks * (bsz - 2));
     let mut d = Vec::with_capacity(blocks * 2 + 2);
     for b in bytes.chunks(bsz) {
@@ -83,7 +96,7 @@ pub fn split_d(bytes: &[u8], bsz: usize) -> (Vec<u8>, Vec<u8>) {
 /// apart (8 bytes per block: `d` as f16, the high scale bits `scales_h` as u16, then the
 /// four bytes of low bits `scales_l`, as in the file).
 pub fn iq4_from_iq4_xs(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let blocks = bytes.len() / 136;
+    let blocks = whole_blocks(bytes, 136);
     let (mut q, mut s) = (vec![0u8; blocks * 128], vec![0u8; blocks * 8]);
     q.par_chunks_mut(128).zip(s.par_chunks_mut(8)).zip(bytes.par_chunks(136)).for_each(|((q, s), b)| {
         s.copy_from_slice(&b[0..8]);
@@ -100,7 +113,7 @@ pub fn iq4_from_iq4_xs(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 /// Q8_0 as [`Q8Data`] (identical values: 32 int8 and one f16 scale per block).
 pub fn q8_from_q8_0(bytes: &[u8]) -> Q8Data {
-    let nb = bytes.len() / 34;
+    let nb = whole_blocks(bytes, 34);
     let mut qs = vec![0i8; nb * 32];
     let mut scales = vec![f16::ZERO; nb];
     qs.par_chunks_mut(32).zip(scales.par_iter_mut()).zip(bytes.par_chunks(34)).for_each(|((q, s), b)| {
@@ -115,7 +128,7 @@ pub fn q8_from_q8_0(bytes: &[u8]) -> Q8Data {
 /// Q4_0 as [`Q4Data`] (identical values; ggml keeps elements `j` and `j + 16` in one
 /// byte, `Q4Data` keeps `2i` and `2i + 1`).
 pub fn q4_from_q4_0(bytes: &[u8]) -> Q4Data {
-    let nb = bytes.len() / 18;
+    let nb = whole_blocks(bytes, 18);
     let mut qs = vec![0u8; nb * 16];
     let mut scales = vec![f16::ZERO; nb];
     qs.par_chunks_mut(16).zip(scales.par_iter_mut()).zip(bytes.par_chunks(18)).for_each(|((q, s), b)| {
@@ -130,6 +143,7 @@ pub fn q4_from_q4_0(bytes: &[u8]) -> Q4Data {
 
 /// Q4_K as [`Q4KData`]: the same bytes with the nibbles of each block reordered.
 pub fn q4k_from_q4_k(bytes: &[u8]) -> Q4KData {
+    whole_blocks(bytes, 144);
     let mut data = vec![0u8; bytes.len()];
     data.par_chunks_mut(144).zip(bytes.par_chunks(144)).for_each(|(o, b)| {
         o[0..16].copy_from_slice(&b[0..16]);
@@ -153,6 +167,7 @@ pub fn q4k_from_q4_k(bytes: &[u8]) -> Q4KData {
 /// order as [`q4k_from_q4_k`] puts them, then the fifth bits in element order (bit `e % 32`
 /// of u32 `e / 32`).
 pub fn q5k_from_q5_k(bytes: &[u8]) -> Vec<u8> {
+    whole_blocks(bytes, 176);
     let mut data = vec![0u8; bytes.len()];
     data.par_chunks_mut(176).zip(bytes.par_chunks(176)).for_each(|(o, b)| {
         o[0..16].copy_from_slice(&b[0..16]);
@@ -171,6 +186,7 @@ pub fn q5k_from_q5_k(bytes: &[u8]) -> Vec<u8> {
 
 /// Q6_K as [`Q6Data`] for an `[n, k]` matrix: the same values, scales and `d`.
 pub fn q6_from_q6_k(bytes: &[u8], n: usize, k: usize) -> Q6Data {
+    whole_rows(bytes, n, k, 210);
     let bpr = k / 256;
     let row_bytes = 3 * k / 4;
     let ms = meta_stride(k);
@@ -198,6 +214,7 @@ pub fn q6_from_q6_k(bytes: &[u8], n: usize, k: usize) -> Q6Data {
 
 /// Q2_K as [`Q2Data`] for an `[n, k]` matrix: the same values.
 pub fn q2_from_q2_k(bytes: &[u8], n: usize, k: usize) -> Q2Data {
+    whole_rows(bytes, n, k, 84);
     let bpr = k / 256;
     let (row_bytes, ms) = (k / 4, 20 * bpr);
     let mut qs = vec![0u8; n * row_bytes];
@@ -226,6 +243,7 @@ pub fn q2_from_q2_k(bytes: &[u8], n: usize, k: usize) -> Q2Data {
 
 /// Q3_K as [`Q3Data`] for an `[n, k]` matrix: the same values.
 pub fn q3_from_q3_k(bytes: &[u8], n: usize, k: usize) -> Q3Data {
+    whole_rows(bytes, n, k, 110);
     let bpr = k / 256;
     let row_bytes = 3 * k / 8;
     let ms = meta_stride(k);
@@ -413,5 +431,17 @@ mod tests {
             let q = if e % 2 == 0 { byte & 0xF } else { byte >> 4 } as f32 - 8.0;
             assert_eq!(q * p.scales[e / 32].to_f32(), w);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "not whole blocks")]
+    fn bytes_that_are_not_whole_blocks_are_refused() {
+        q4k_from_q4_k(&[0; 145]);
+    }
+
+    #[test]
+    #[should_panic(expected = "rows of 256 values")]
+    fn a_matrix_of_the_wrong_size_is_refused() {
+        q6_from_q6_k(&[0; 210], 2, 256);
     }
 }
