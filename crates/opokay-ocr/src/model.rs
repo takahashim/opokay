@@ -145,7 +145,9 @@ impl Class {
 pub struct Detector {
     plan: Plan,
     executor: Executor,
-    /// (`--det-conf-threshold`)
+    /// Detections of this score or less are dropped (`--det-conf-threshold`, 0.25 by default there
+    /// too). It is above the layout's own 0.1 (`layout::SCORE_THR`, `get_relationship_rect`'s
+    /// `score_thr`), which only acts if this is lowered.
     pub conf_threshold: f32,
 }
 
@@ -187,26 +189,31 @@ impl Detector {
         let scores = outs[2].to_plain_array_view::<f32>()?;
         let chars = outs[3].cast_to::<f32>()?;
         let chars = chars.to_plain_array_view::<f32>()?;
+        let (labels, boxes, scores, chars) = (
+            labels.as_slice().context("the detector's labels")?,
+            boxes.as_slice().context("the detector's boxes")?,
+            scores.as_slice().context("the detector's scores")?,
+            chars.as_slice().context("the detector's character counts")?,
+        );
+        ensure!(
+            boxes.len() >= scores.len() * 4 && labels.len() >= scores.len() && chars.len() >= scores.len(),
+            "the detector's outputs differ in length"
+        );
         let n = scores.len();
         let side = img.width.max(img.height);
         // (float32 as numpy: the scale of the padded square over the input's side)
         let scale = side as f32 / DET_SIZE as f32;
         let mut out = Vec::new();
         for i in 0..n {
-            let score = scores.as_slice().unwrap()[i];
+            let score = scores[i];
             if score <= self.conf_threshold {
                 continue;
             }
-            let b = &boxes.as_slice().unwrap()[i * 4..i * 4 + 4];
+            let b = &boxes[i * 4..i * 4 + 4];
             let [x0, y0, x1, y1] = [0, 1, 2, 3].map(|k| i64::from(((b[k] * scale) as i32).clamp(0, side as i32)));
-            let label = labels.as_slice().unwrap()[i] - 1;
+            let label = labels[i] - 1;
             let Some(class) = Class::from_index(label) else { bail!("a detection of class {label}") };
-            out.push(Detection {
-                class,
-                bbox: Rect::from_xyxy(x0, y0, x1, y1),
-                score,
-                chars: chars.as_slice().unwrap()[i],
-            });
+            out.push(Detection { class, bbox: Rect::from_xyxy(x0, y0, x1, y1), score, chars: chars[i] });
         }
         Ok(out)
     }

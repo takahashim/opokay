@@ -137,6 +137,9 @@ fn point_in_polygon(pt: (i64, i64), poly: &[(i64, i64)], dist: bool) -> f64 {
     }
 }
 
+/// Detections under this score hold no line (`get_relationship_rect`'s `score_thr`). The
+/// detector's own threshold (`Detector::conf_threshold`) is higher, so it acts only if that is
+/// lowered.
 const SCORE_THR: f32 = 0.1;
 const MIN_BBOX: i64 = 5;
 /// Ids of the lines `add_fallback_lines` makes (a page has fewer elements than this).
