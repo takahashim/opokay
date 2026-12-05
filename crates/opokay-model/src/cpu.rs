@@ -38,6 +38,7 @@ impl Weight {
 }
 
 /// One Gated DeltaNet layer's state for one sequence.
+#[derive(Clone)]
 struct LinState {
     /// The last `kernel - 1` inputs of each channel, oldest first: `[conv_dim, kernel - 1]`.
     conv: Vec<f32>,
@@ -182,21 +183,13 @@ impl QwenOps for Cpu {
     }
 
     fn copy_slot(&mut self, store: &mut Store, src: u32, dst: u32) {
-        let from: Vec<(Vec<f32>, Vec<f32>)> =
-            store.slots[src as usize].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
-        for (l, (conv, rec)) in store.slots[dst as usize].iter_mut().zip(from) {
-            l.conv = conv;
-            l.rec = rec;
-        }
+        let from = store.slots[src as usize].clone();
+        store.slots[dst as usize].clone_from_slice(&from);
     }
 
     fn restore_checkpoint(&mut self, store: &mut Store, slot: u32, run: usize, row: usize) {
         let i = run * crate::backend::MAX_CHECKPOINTS + row;
-        let from: Vec<(Vec<f32>, Vec<f32>)> = store.ckpt[i].iter().map(|l| (l.conv.clone(), l.rec.clone())).collect();
-        for (l, (conv, rec)) in store.slots[slot as usize].iter_mut().zip(from) {
-            l.conv = conv;
-            l.rec = rec;
-        }
+        store.slots[slot as usize].clone_from_slice(&store.ckpt[i]);
     }
 
     fn copy_kv_page(&mut self, store: &mut Store, src: u32, dst: u32) {
@@ -266,14 +259,7 @@ impl QwenOps for Cpu {
     }
 
     fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
-        let gu = self.matmul(x, w);
-        let inter = gu.cols / 2;
-        let mut y = Vec::with_capacity(x.rows * inter);
-        for row in gu.data.chunks(gu.cols) {
-            let (g, u) = row.split_at(inter);
-            y.extend(g.iter().zip(u).map(|(&g, &u)| silu(g) * u));
-        }
-        tensor(x.rows, inter, y)
+        self.matmul_glu_act(x, w, Act::Silu)
     }
 
     fn matmul_glu_act(&mut self, x: &Tensor, w: &Weight, act: Act) -> Tensor {
@@ -395,24 +381,13 @@ impl QwenOps for Cpu {
         let qw = if gated { 2 * hd } else { hd };
 
         let half = c.rotary_dim / 2;
-        let rope = |row: &mut [f32], cos: &[f32], sin: &[f32]| {
-            for i in 0..half {
-                let (x1, x2) = (row[i], row[i + half]);
-                row[i] = x1 * cos[i] - x2 * sin[i];
-                row[i + half] = x2 * cos[i] + x1 * sin[i];
-            }
-        };
         let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;
         ensure_len(&mut store.k[full], need, store.kv_pages * PAGE * kv_dim);
         ensure_len(&mut store.v[full], need, store.kv_pages * PAGE * kv_dim);
         let mut q = vec![0f32; t * nh * hd];
         let mut gate = vec![0f32; if gated { t * nh * hd } else { 0 }];
         for ti in 0..t {
-            let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
-            for (i, &f) in store.inv_freq.iter().enumerate() {
-                let ang = meta.pos[ti] as f32 * f;
-                (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
-            }
+            let (cos, sin) = rope_table(&store.inv_freq, half, meta.pos[ti]);
             for hh in 0..nh {
                 let src = &q_all.data[(ti * nh + hh) * qw..(ti * nh + hh + 1) * qw];
                 let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
@@ -420,7 +395,7 @@ impl QwenOps for Cpu {
                     Some(w) => rmsnorm_row(&src[..hd], w, 1.0, eps, dst),
                     None => dst.copy_from_slice(&src[..hd]),
                 }
-                rope(dst, &cos, &sin);
+                rope_neox(dst, &cos, &sin);
                 if gated {
                     gate[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd].copy_from_slice(&src[hd..]);
                 }
@@ -433,7 +408,7 @@ impl QwenOps for Cpu {
                     Some(w) => rmsnorm_row(src, w, 1.0, eps, dst),
                     None => dst.copy_from_slice(src),
                 }
-                rope(dst, &cos, &sin);
+                rope_neox(dst, &cos, &sin);
             }
             store.v[full][at..at + kv_dim].copy_from_slice(&v_all.data[ti * kv_dim..(ti + 1) * kv_dim]);
         }
@@ -450,19 +425,7 @@ impl QwenOps for Cpu {
                 let pt = meta.page_table(ti);
                 let len = meta.pos[ti] as usize + 1;
                 let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
-                let mut p: Vec<f32> = (first_key..len).map(|j| dot(qh, &kc[key(j)..key(j) + hd]) * scale).collect();
-                let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for v in p.iter_mut() {
-                    *v = (*v - mx).exp();
-                    sum += *v;
-                }
-                let mut o = vec![0f32; hd];
-                for (j, &w) in (first_key..).zip(&p) {
-                    for (ov, &vv) in o.iter_mut().zip(&vc[key(j)..key(j) + hd]) {
-                        *ov += w / sum * vv;
-                    }
-                }
+                let mut o = attend_head(qh, kc, vc, first_key..len, key, scale);
                 if gated {
                     let g = &gate[idx * hd..(idx + 1) * hd];
                     o.iter_mut().zip(g).for_each(|(ov, &gv)| *ov *= sigmoid(gv));
@@ -537,11 +500,7 @@ impl Cpu {
         let half = inv_freq.len();
         let mut q = vec![0f32; t * nh * hd];
         for ti in 0..t {
-            let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
-            for (i, &f) in inv_freq.iter().enumerate() {
-                let ang = meta.pos[ti] as f32 * f;
-                (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
-            }
+            let (cos, sin) = rope_table(inv_freq, half, meta.pos[ti]);
             for hh in 0..nh {
                 let src = &q_all.data[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
                 let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];
@@ -561,20 +520,7 @@ impl Cpu {
                 let len = meta.pos[ti] as usize + 1;
                 let first = window.map_or(0, |w| len.saturating_sub(w));
                 let key = |j: usize| kv::slot(pt, j) * kv_dim + kvh * hd;
-                let mut p: Vec<f32> = (first..len).map(|j| dot(qh, &kc[key(j)..key(j) + hd]) * scale).collect();
-                let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for v in p.iter_mut() {
-                    *v = (*v - mx).exp();
-                    sum += *v;
-                }
-                let mut o = vec![0f32; hd];
-                for (j, &w) in (first..).zip(&p) {
-                    for (ov, &vv) in o.iter_mut().zip(&vc[key(j)..key(j) + hd]) {
-                        *ov += w / sum * vv;
-                    }
-                }
-                o
+                attend_head(qh, kc, vc, first..len, key, scale)
             })
             .collect();
         tensor(t, nh * hd, heads.concat())
@@ -594,18 +540,15 @@ impl Cpu {
         let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
         let eps = store.cfg.rms_norm_eps;
         let (t, kv_dim, meta) = (k_all.rows, store.kv_dim(), &self.pass.meta);
-        let ones = vec![0f32; hd];
+        // (no weight: `rmsnorm_row` scales by `1 + w`)
+        let no_weight = vec![0f32; hd];
         let inv_freq = if global_rope { &store.inv_freq_global } else { &store.inv_freq };
         let half = inv_freq.len();
         let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;
         ensure_len(&mut store.k[layer], need, store.kv_pages * PAGE * kv_dim);
         ensure_len(&mut store.v[layer], need, store.kv_pages * PAGE * kv_dim);
         for ti in 0..t {
-            let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
-            for (i, &f) in inv_freq.iter().enumerate() {
-                let ang = meta.pos[ti] as f32 * f;
-                (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
-            }
+            let (cos, sin) = rope_table(inv_freq, half, meta.pos[ti]);
             let at = meta.kv_slot[ti] as usize * kv_dim;
             for hh in 0..nkv {
                 let src = &k_all.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
@@ -614,10 +557,49 @@ impl Cpu {
                 rope_neox(dst, &cos, &sin);
                 let vs = v_all.unwrap_or(k_all);
                 let src = &vs.data[(ti * nkv + hh) * hd..(ti * nkv + hh + 1) * hd];
-                rmsnorm_row(src, &ones, 1.0, eps, &mut store.v[layer][at + hh * hd..at + (hh + 1) * hd]);
+                rmsnorm_row(src, &no_weight, 1.0, eps, &mut store.v[layer][at + hh * hd..at + (hh + 1) * hd]);
             }
         }
     }
+}
+
+/// The rotation's `cos` and `sin` at position `pos` for the frequencies `inv_freq` (`half` of
+/// them, the rest 0).
+fn rope_table(inv_freq: &[f32], half: usize, pos: u32) -> (Vec<f32>, Vec<f32>) {
+    let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
+    for (i, &f) in inv_freq.iter().enumerate() {
+        let ang = pos as f32 * f;
+        (cos[i], sin[i]) = ((ang as f64).cos() as f32, (ang as f64).sin() as f32);
+    }
+    (cos, sin)
+}
+
+/// One query head's attention over the keys `keys` (key `j` and its value at `at(j)` in `kc` and
+/// `vc`, `q.len()` wide): softmax of the scaled dot products, then the weighted values.
+fn attend_head(
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    keys: std::ops::Range<usize>,
+    at: impl Fn(usize) -> usize,
+    scale: f32,
+) -> Vec<f32> {
+    let hd = q.len();
+    let first = keys.start;
+    let mut p: Vec<f32> = keys.map(|j| dot(q, &kc[at(j)..at(j) + hd]) * scale).collect();
+    let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in p.iter_mut() {
+        *v = (*v - mx).exp();
+        sum += *v;
+    }
+    let mut o = vec![0f32; hd];
+    for (j, &w) in (first..).zip(&p) {
+        for (ov, &vv) in o.iter_mut().zip(&vc[at(j)..at(j) + hd]) {
+            *ov += w / sum * vv;
+        }
+    }
+    o
 }
 
 /// NeoX's rotation: pairs `i` and `i + half` (`half` the length of `cos`), half of the
