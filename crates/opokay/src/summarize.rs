@@ -484,6 +484,9 @@ pub(crate) struct Ask {
     pub label: String,
 }
 
+/// Added to every prompt that asks for a summary, so that bullets in the Markdown are all of one kind.
+const BULLETS: &str = "箇条書きにする場合は、各項目を行頭の `* `（アスタリスクと半角の空白）で始める Markdown の箇条書きにし、`-` や `・`、番号は使わないでください。";
+
 fn extra(args: &SummarizeArgs) -> String {
     args.instruction.as_ref().map_or(String::new(), |i| format!("\n{i}"))
 }
@@ -495,7 +498,7 @@ fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, par
     let whole = |chars: usize| {
         format!(
             "文書全体の要約を{chars}字程度で書いてください。続けて、主な論点や出来事を5〜10項目の箇条書きにしてください。\
-             見出し（「要約」「箇条書き」など）は付けず、要約の段落、空行、箇条書きの順に書いてください。"
+             見出し（「要約」「箇条書き」など）は付けず、要約の段落、空行、箇条書きの順に書いてください。{BULLETS}"
         )
     };
     let mut md = format!("# 「{title}」の要約\n\n({name}、{total} トークン、{} 部分)\n\n", parts.len());
@@ -518,7 +521,7 @@ fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, par
         .map(|(i, p)| Ask {
             user: format!(
                 "以下は「{title}」の一部（{}/{}：{}）です。この部分の内容を、話の流れや主張、重要な事実・数値・人物を落とさずに、\
-                 {}字程度で要約してください。前置きや見出しは不要です。{}\n\n---\n{}",
+                 {}字程度で要約してください。前置きや見出しは不要です。{BULLETS}{}\n\n---\n{}",
                 i + 1,
                 parts.len(),
                 p.label,
@@ -578,7 +581,7 @@ fn summarize(g: &mut Gen, args: &SummarizeArgs, file: &Path, doc: &Document, par
             .iter()
             .map(|grp| Ask {
                 user: format!(
-                    "以下は「{title}」の一部（{}）を区切って要約したものです。これらをまとめて{}字程度の要約にしてください。前置きや見出しは不要です。{}\n\n---\n{}",
+                    "以下は「{title}」の一部（{}）を区切って要約したものです。これらをまとめて{}字程度の要約にしてください。前置きや見出しは不要です。{BULLETS}{}\n\n---\n{}",
                     grp.label,
                     args.part_chars * 2,
                     extra(args),

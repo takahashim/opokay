@@ -44,11 +44,14 @@ module Opokay
     # Tokens a summary of about `chars` characters may take, with room for the thinking.
     def max_new(chars) = chars * 2 + 512 + (@o.think ? 4096 : 0)
 
+    # Added to every prompt that asks for a summary, so that bullets in the Markdown are all of one kind.
+    BULLETS = "箇条書きにする場合は、各項目を行頭の `* `（アスタリスクと半角の空白）で始める Markdown の箇条書きにし、`-` や `・`、番号は使わないでください。"
+
     def extra = @x[:instruction] ? "\n#{@x[:instruction]}" : ""
 
     def whole(chars)
       "文書全体の要約を#{chars}字程度で書いてください。続けて、主な論点や出来事を5〜10項目の箇条書きにしてください。" \
-        "見出し（「要約」「箇条書き」など）は付けず、要約の段落、空行、箇条書きの順に書いてください。"
+        "見出し（「要約」「箇条書き」など）は付けず、要約の段落、空行、箇条書きの順に書いてください。#{BULLETS}"
     end
 
     def write(g, file, doc, parts)
@@ -64,7 +67,7 @@ module Opokay
       asks = parts.each_with_index.map do |p, i|
         Gen::Ask.new(
           user: "以下は「#{title}」の一部（#{i + 1}/#{parts.size}：#{p["label"]}）です。この部分の内容を、話の流れや主張、" \
-                "重要な事実・数値・人物を落とさずに、#{@x[:part_chars]}字程度で要約してください。前置きや見出しは不要です。" \
+                "重要な事実・数値・人物を落とさずに、#{@x[:part_chars]}字程度で要約してください。前置きや見出しは不要です。#{BULLETS}" \
                 "#{extra}\n\n---\n#{p["text"]}",
           max_new: max_new(@x[:part_chars]), kind: "part", label: p["label"]
         )
@@ -94,7 +97,7 @@ module Opokay
         asks = groups.map do |grp|
           Gen::Ask.new(
             user: "以下は「#{title}」の一部（#{grp["label"]}）を区切って要約したものです。これらをまとめて" \
-                  "#{@x[:part_chars] * 2}字程度の要約にしてください。前置きや見出しは不要です。#{extra}\n\n---\n#{grp["text"]}",
+                  "#{@x[:part_chars] * 2}字程度の要約にしてください。前置きや見出しは不要です。#{BULLETS}#{extra}\n\n---\n#{grp["text"]}",
             max_new: max_new(@x[:part_chars] * 2), kind: "group", label: grp["label"]
           )
         end
