@@ -5,7 +5,7 @@
 use anyhow::{Result, ensure};
 use opokay_core::{KvCache, PAGE, TensorRef};
 
-use super::{Ffn, Layer, Mixer, Model, Options, PerLayer, PerLayerInputs, Source};
+use super::{Ffn, Layer, Mixer, Model, Options, PerLayer, PerLayerInputs, SeqPool, Source};
 use crate::backend::{Act, AttnSpec, DeltaNetWeights, MoeWeights, QwenOps};
 use crate::config::{Config, Gemma4, LayerKind, Moe};
 
@@ -297,7 +297,6 @@ impl<B: QwenOps> Model<B> {
         let mut kv = KvCache::new(kv_pages, opts.kv_tokens);
         // (a DeltaNet state cannot be resumed from the middle of another sequence)
         kv.set_prefix_reuse(false);
-        let free_slots = (0..slots as u32).rev().collect();
         // (longer passes for experts: more pairs per expert, so larger tiles of them on the
         // GEMM, HISTORY 8.41; a dense model's prefill is no faster past 512)
         let chunk = if cfg.moe.is_some() { 2048 } else { 512 };
@@ -313,14 +312,10 @@ impl<B: QwenOps> Model<B> {
             final_norm,
             layers,
             store,
-            kv,
-            free_slots,
-            snapshots: Vec::new(),
-            max_snapshots: opts.snapshots,
+            pool: SeqPool::new(kv, slots, opts.snapshots),
             mtp: None,
             mtp_full: 0,
             seqs: opts.slots.max(1),
-            clock: 0,
             weight_bytes,
             embed_scale,
             per_layer,

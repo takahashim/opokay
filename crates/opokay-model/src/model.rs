@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use opokay_core::{KvCache, SeqId, TensorRef, Weights, gguf::Gguf};
+use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
 use rayon::prelude::*;
 
 use crate::backend::{AttnSpec, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
@@ -20,6 +20,9 @@ use crate::cpu::Cpu;
 use crate::sampler::Draft;
 
 mod load;
+mod seqs;
+
+use seqs::SeqPool;
 
 enum Mixer<W> {
     Linear {
@@ -145,16 +148,6 @@ impl Default for Options {
     }
 }
 
-/// The state of a sequence at the end of its tokens, kept for a later prompt that starts
-/// with them. A DeltaNet state cannot be wound back, so a prompt reuses a snapshot only as
-/// a whole.
-struct Snapshot {
-    seq: SeqId,
-    slot: u32,
-    /// Last use (a counter).
-    used: u64,
-}
-
 pub struct Model<B: QwenOps> {
     pub cfg: Config,
     pub backend: B,
@@ -173,17 +166,14 @@ pub struct Model<B: QwenOps> {
     final_norm: B::Weight,
     layers: Vec<Layer<B::Weight>>,
     store: B::Store,
-    kv: KvCache,
-    free_slots: Vec<u32>,
-    snapshots: Vec<Snapshot>,
-    max_snapshots: usize,
+    /// The sequences' KV pages and state slots, and the snapshots.
+    pool: SeqPool,
     mtp: Option<Mtp<B::Weight>>,
     /// The KV layer of the MTP head (after those of the full-attention layers).
     mtp_full: usize,
     /// Sequences generating at once (`Options::slots`): with the MTP head, up to
     /// [`SPEC_SEQS`] of them verify their drafts in one pass.
     seqs: usize,
-    clock: u64,
     /// Bytes of the matrices in the file.
     weight_bytes: usize,
     /// A factor on the embeddings (Gemma 4: `sqrt(hidden)`, else 1).
@@ -377,7 +367,7 @@ impl<B: QwenOps> Model<B> {
 
     /// Tokens a sequence may reach (prompt and reply together).
     pub fn context(&self) -> usize {
-        self.kv.max_pos()
+        self.pool.kv.max_pos()
     }
 
     /// Bytes of the matrices as the file stores them.
@@ -391,9 +381,14 @@ impl<B: QwenOps> Model<B> {
     pub fn set_v_order(&mut self, order: crate::VOrder) -> Result<()> {
         self.cfg.v_order = order;
         self.drop_snapshots();
-        let slots = self.free_slots.len();
-        ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
-        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots, self.spec_seqs())?;
+        ensure!(self.pool.idle(), "free every state first");
+        self.rebuild_store()
+    }
+
+    /// A new store for the layers there are now (every sequence freed).
+    fn rebuild_store(&mut self) -> Result<()> {
+        let (pages, slots) = (self.pool.kv.total_pages(), self.pool.slots());
+        self.store = self.backend.new_store(&self.store_cfg(), pages, slots, self.spec_seqs())?;
         Ok(())
     }
 
@@ -419,7 +414,7 @@ impl<B: QwenOps> Model<B> {
     pub fn load_mtp_as(&mut self, path: &Path, requant: Option<opokay_core::ggml::GgmlType>) -> Result<()> {
         ensure!(self.cfg.moe.is_none(), "an MTP head for a mixture-of-experts model is not supported");
         self.drop_snapshots();
-        ensure!(self.kv.free_pages() == self.kv.total_pages(), "free every state first");
+        ensure!(self.pool.idle(), "free every state first");
         let gguf = !path.is_dir() && opokay_core::gguf::is_gguf(path);
         let map: HashMap<String, TensorRef> = if gguf {
             Gguf::open(path)?.tensors.into_iter().collect()
@@ -479,9 +474,7 @@ impl<B: QwenOps> Model<B> {
         };
         self.mtp = Some(mtp);
         self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
-        let slots = self.free_slots.len();
-        self.store = self.backend.new_store(&self.store_cfg(), self.kv.total_pages(), slots, self.spec_seqs())?;
-        Ok(())
+        self.rebuild_store()
     }
 
     /// What one more draft costs, as a share of a decode step (estimated: decoding reads the
@@ -580,15 +573,13 @@ impl<B: QwenOps> Model<B> {
             let n = next.len();
             ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
             let end = first_pos + n;
-            let len = self.kv.seq_len(st.seq);
+            let len = self.pool.kv.seq_len(st.seq);
             let mut copies = Vec::new();
             if end > len {
-                self.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
+                self.pool.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
             }
-            for c in copies {
-                self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
-            }
-            let pages = self.kv.seq_pages(st.seq);
+            seqs::apply_copies(&mut self.backend, &mut self.store, &copies);
+            let pages = self.pool.kv.seq_pages(st.seq);
             let off = meta.pages.len() as u32;
             for p in first_pos..end {
                 meta.ids.push(next[p - first_pos]);
@@ -737,7 +728,7 @@ impl<B: QwenOps> Model<B> {
         }
         self.backend.restore_checkpoint(&mut self.store, st.slot, run, keep - 1);
         st.pos -= n - keep;
-        self.kv.truncate(st.seq, st.pos);
+        self.pool.kv.truncate(st.seq, st.pos);
     }
 
     /// Feeds a prompt (in passes of `chunk`) with the MTP head over it, and returns the
@@ -919,118 +910,29 @@ impl<B: QwenOps> Model<B> {
 
     /// A new, empty sequence.
     pub fn new_state(&mut self) -> Result<State> {
-        let slot = self.take_slot()?;
-        self.backend.clear_slot(&mut self.store, slot);
-        Ok(State { seq: self.kv.new_seq(), slot, pos: 0 })
-    }
-
-    /// A free state slot, evicting the least recently used snapshot if there is none.
-    fn take_slot(&mut self) -> Result<u32> {
-        if let Some(s) = self.free_slots.pop() {
-            return Ok(s);
-        }
-        ensure!(self.evict_snapshot(), "every state slot is in use");
-        Ok(self.free_slots.pop().expect("an evicted snapshot frees its slot"))
-    }
-
-    /// Drops the least recently used snapshot; `false` when there is none.
-    fn evict_snapshot(&mut self) -> bool {
-        let Some(i) = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].used) else { return false };
-        let s = self.snapshots.swap_remove(i);
-        self.kv.free_seq(s.seq);
-        self.free_slots.push(s.slot);
-        true
+        self.pool.new_state(&mut self.backend, &mut self.store)
     }
 
     /// Drops every snapshot.
     pub fn drop_snapshots(&mut self) {
-        while self.evict_snapshot() {}
+        self.pool.drop_snapshots();
     }
 
     /// Keeps the state of `st` (its tokens so far) for a later prompt that starts with
     /// them ([`Model::resume`]). Returns `false` when no room could be made for it.
     pub fn snapshot(&mut self, st: &State) -> Result<bool> {
-        if self.max_snapshots == 0 || st.pos == 0 {
-            return Ok(false);
-        }
-        self.clock += 1;
-        let tokens = self.kv.seq_tokens(st.seq);
-        if let Some(s) = self.snapshots.iter_mut().find(|s| self.kv.seq_tokens(s.seq) == tokens) {
-            s.used = self.clock;
-            return Ok(true);
-        }
-        if self.snapshots.len() >= self.max_snapshots {
-            self.evict_snapshot();
-        }
-        let Ok(slot) = self.take_slot() else { return Ok(false) };
-        let mut copies = Vec::new();
-        let seq = loop {
-            match self.kv.fork(st.seq, st.pos, &mut copies) {
-                Ok(seq) => break seq,
-                // (the KV arena is full: older snapshots go first)
-                Err(e) if e.is::<opokay_core::KvFull>() && self.evict_snapshot() => continue,
-                Err(_) => {
-                    self.free_slots.push(slot);
-                    return Ok(false);
-                }
-            }
-        };
-        for c in copies {
-            self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
-        self.backend.copy_slot(&mut self.store, st.slot, slot);
-        self.snapshots.push(Snapshot { seq, slot, used: self.clock });
-        Ok(true)
+        self.pool.snapshot(&mut self.backend, &mut self.store, st)
     }
 
     /// A sequence for `prompt` that starts from the longest snapshot whose tokens begin it
     /// (leaving at least one token to feed), or an empty one. Feed it `prompt[st.pos..]`.
     pub fn resume(&mut self, prompt: &[u32]) -> Result<State> {
-        let best = (0..self.snapshots.len())
-            .filter(|&i| {
-                let t = self.kv.seq_tokens(self.snapshots[i].seq);
-                t.len() < prompt.len() && prompt.starts_with(t)
-            })
-            .max_by_key(|&i| self.kv.seq_len(self.snapshots[i].seq));
-        let Some(i) = best else { return self.new_state() };
-        self.clock += 1;
-        self.snapshots[i].used = self.clock;
-        let (src_seq, src_slot) = (self.snapshots[i].seq, self.snapshots[i].slot);
-        let len = self.kv.seq_len(src_seq);
-        // (a slot for the new sequence: a free one, or one of another snapshot)
-        let slot = match self.free_slots.pop() {
-            Some(s) => s,
-            None => {
-                let other = (0..self.snapshots.len()).filter(|&j| j != i).min_by_key(|&j| self.snapshots[j].used);
-                let Some(j) = other else {
-                    // The only snapshot becomes the sequence itself.
-                    let s = self.snapshots.swap_remove(i);
-                    return Ok(State { seq: s.seq, slot: s.slot, pos: len });
-                };
-                let s = self.snapshots.swap_remove(j);
-                self.kv.free_seq(s.seq);
-                s.slot
-            }
-        };
-        let mut copies = Vec::new();
-        let seq = match self.kv.fork(src_seq, len, &mut copies) {
-            Ok(seq) => seq,
-            Err(e) => {
-                self.free_slots.push(slot);
-                return Err(e);
-            }
-        };
-        for c in copies {
-            self.backend.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
-        self.backend.copy_slot(&mut self.store, src_slot, slot);
-        Ok(State { seq, slot, pos: len })
+        self.pool.resume(&mut self.backend, &mut self.store, prompt)
     }
 
     /// Ends a sequence, freeing its KV pages and state slot.
     pub fn free_state(&mut self, st: State) {
-        self.kv.free_seq(st.seq);
-        self.free_slots.push(st.slot);
+        self.pool.free_state(st);
     }
 
     /// Feeds `ids` (at positions `st.pos..`) through the model.
@@ -1096,21 +998,10 @@ impl<B: QwenOps> Model<B> {
         let PassOpts { trace, keep_h, ckpt } = opts;
         let eps = self.cfg.rms_norm_eps;
         let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
-        let mut copies = Vec::new();
-        let rows = loop {
-            match self.kv.append(&seqs, &mut copies) {
-                Ok(rows) => break rows,
-                // (the KV arena is full: snapshots go first)
-                Err(e) if e.is::<opokay_core::KvFull>() && self.evict_snapshot() => copies.clear(),
-                Err(e) => return Err(e),
-            }
-        };
+        let rows = self.pool.append(&mut self.backend, &mut self.store, &seqs)?;
         let slot = items.iter().flat_map(|(st, ids)| std::iter::repeat_n(st.slot, ids.len())).collect();
         let t = rows.meta.ids.len();
         let b = &mut self.backend;
-        for c in copies {
-            b.copy_kv_page(&mut self.store, c.src, c.dst);
-        }
         let pass = Pass { meta: rows.meta, slot, ckpt };
         b.begin_pass(&pass);
 
