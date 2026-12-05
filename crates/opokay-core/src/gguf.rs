@@ -185,7 +185,7 @@ impl Gguf {
             let end = data.checked_add(off).and_then(|s| s.checked_add(len));
             ensure!(end.is_some_and(|e| e <= bytes.len()), "{name}: data beyond the end of the file");
             let start = data + off;
-            tensors.push((name, TensorRef { backing: backing.clone(), start, len, shape, dtype: t, minus: 0.0 }));
+            tensors.push((name, TensorRef { backing: backing.clone(), start, len, shape, dtype: t }));
         }
         Ok(Gguf { meta, tensors })
     }

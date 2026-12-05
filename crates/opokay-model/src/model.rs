@@ -331,8 +331,7 @@ impl<B: Backend> Model<B> {
         if path.is_dir() {
             let cfg = Config::from_hf_dir(path)?;
             let w = Weights::open(path)?;
-            let mut map: HashMap<String, TensorRef> =
-                w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect();
+            let mut map = w.into_tensors();
             if let Some(dir) = lora {
                 ensure!(
                     cfg.is_qwen2(),
@@ -419,7 +418,7 @@ impl<B: Backend> Model<B> {
             Gguf::open(path)?.tensors.into_iter().collect()
         } else {
             let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
-            w.names().map(|n| (n.to_string(), w.get(n).unwrap().clone())).collect()
+            w.into_tensors()
         };
         let src = Source { map, gguf, plain_norm: false };
         let (p, g) = ("mtp.layers.0.".to_string(), format!("blk.{}.", self.cfg.num_layers()));

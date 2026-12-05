@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use half::f16;
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 
@@ -38,9 +39,6 @@ pub struct TensorRef {
     pub(crate) len: usize,
     pub shape: Vec<usize>,
     pub dtype: GgmlType,
-    /// Subtracted from every value read through `to_f32_vec`/`to_bf16_vec` (GGUF files
-    /// store RMSNorm weights with their offset added).
-    pub(crate) minus: f32,
 }
 
 impl TensorRef {
@@ -88,21 +86,14 @@ impl TensorRef {
         let &[n, k] = &self.shape[..] else { bail!("splitting needs a matrix") };
         let block = self.dtype.block().0;
         ensure!(at <= k && at.is_multiple_of(block) && k.is_multiple_of(block), "split at {at} of {k} columns");
-        ensure!(self.minus == 0.0, "splitting a tensor with an offset");
         let (row, left) = (self.dtype.bytes_for(k), self.dtype.bytes_for(at));
         let b = self.bytes();
         let part = |range: std::ops::Range<usize>, cols: usize| {
-            let bytes: Vec<u8> =
-                (0..n).flat_map(|r| b[r * row + range.start..r * row + range.end].iter().copied()).collect();
-            let len = bytes.len();
-            TensorRef {
-                backing: Backing::Bytes(Arc::new(bytes)),
-                start: 0,
-                len,
-                shape: vec![n, cols],
-                dtype: self.dtype,
-                minus: 0.0,
+            let mut bytes = Vec::with_capacity(n * (range.end - range.start));
+            for r in 0..n {
+                bytes.extend_from_slice(&b[r * row + range.start..r * row + range.end]);
             }
+            Self::from_bytes(vec![n, cols], self.dtype, bytes)
         };
         Ok((part(0..left, at), part(left..row, k - at)))
     }
@@ -117,15 +108,10 @@ impl TensorRef {
             GgmlType::Q4K => crate::quant::quantize_q4_k,
             _ => bail!("requantizing to {to:?} is not supported"),
         };
-        let row = self.dtype.bytes_for(k);
         let mut out = Vec::with_capacity(n * to.bytes_for(k));
         for r0 in (0..n).step_by(4096) {
             let r1 = (r0 + 4096).min(n);
-            let mut x = crate::ggml::dequantize(self.dtype, &self.bytes()[r0 * row..r1 * row], (r1 - r0) * k);
-            if self.minus != 0.0 {
-                x.iter_mut().for_each(|v| *v -= self.minus);
-            }
-            out.extend(quantize(&x));
+            out.extend(quantize(&self.dequantized_rows(r0..r1)));
         }
         Ok(Self::from_bytes(vec![n, k], to, out))
     }
@@ -145,7 +131,6 @@ impl TensorRef {
         for t in parts {
             ensure!(t.shape.len() == 3 && t.shape[0] == e && t.shape[2] == k, "expert tensors of other shapes");
             ensure!(t.dtype == first.dtype, "stacked expert tensors must share a type");
-            ensure!(t.minus == 0.0, "stacking a tensor with an offset");
         }
         let per: Vec<usize> = parts.iter().map(|t| t.len / e).collect();
         let mut bytes = Vec::with_capacity(parts.iter().map(|t| t.len).sum());
@@ -160,13 +145,14 @@ impl TensorRef {
 
     /// Row `r` of a matrix as f32.
     pub fn row_f32(&self, r: usize) -> Vec<f32> {
+        self.dequantized_rows(r..r + 1)
+    }
+
+    /// The rows `rows` of a matrix as f32.
+    fn dequantized_rows(&self, rows: std::ops::Range<usize>) -> Vec<f32> {
         let k = self.shape[1];
         let row = self.dtype.bytes_for(k);
-        let mut x = crate::ggml::dequantize(self.dtype, &self.bytes()[r * row..(r + 1) * row], k);
-        if self.minus != 0.0 {
-            x.iter_mut().for_each(|v| *v -= self.minus);
-        }
-        x
+        crate::ggml::dequantize(self.dtype, &self.bytes()[rows.start * row..rows.end * row], rows.len() * k)
     }
 
     /// A tensor of bf16 values held in memory.
@@ -175,10 +161,22 @@ impl TensorRef {
         Self::from_bytes(shape, GgmlType::Bf16, data.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
+    /// A tensor of f32 values held in memory.
+    pub fn from_f32(shape: Vec<usize>, data: &[f32]) -> TensorRef {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        Self::from_bytes(shape, GgmlType::F32, data.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    /// A tensor of f16 values (rounded from `data`) held in memory.
+    pub fn from_f16(shape: Vec<usize>, data: &[f32]) -> TensorRef {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        Self::from_bytes(shape, GgmlType::F16, data.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect())
+    }
+
     /// A tensor of `dtype` held in memory (`bytes` in that type's encoding).
     pub fn from_bytes(shape: Vec<usize>, dtype: GgmlType, bytes: Vec<u8>) -> TensorRef {
         let len = bytes.len();
-        TensorRef { backing: Backing::Bytes(Arc::new(bytes)), start: 0, len, shape, dtype, minus: 0.0 }
+        TensorRef { backing: Backing::Bytes(Arc::new(bytes)), start: 0, len, shape, dtype }
     }
 
     /// The rows of `parts` in order, as one matrix in their common format (copied into
@@ -190,29 +188,19 @@ impl TensorRef {
         for t in parts {
             ensure!(t.shape.len() == 2 && t.shape[1] == k, "stacked matrices must have the same width");
             ensure!(t.dtype == first.dtype, "stacked matrices must share a type ({:?}, {:?})", first.dtype, t.dtype);
-            ensure!(t.minus == 0.0, "stacking a tensor with an offset");
             n += t.shape[0];
         }
-        let bytes: Vec<u8> = parts.iter().flat_map(|t| t.bytes().iter().copied()).collect();
-        let len = bytes.len();
-        Ok(TensorRef {
-            backing: Backing::Bytes(Arc::new(bytes)),
-            start: 0,
-            len,
-            shape: vec![n, k],
-            dtype: first.dtype,
-            minus: 0.0,
-        })
+        let mut bytes = Vec::with_capacity(parts.iter().map(|t| t.len).sum());
+        for t in parts {
+            bytes.extend_from_slice(t.bytes());
+        }
+        Ok(Self::from_bytes(vec![n, k], first.dtype, bytes))
     }
 
     /// Borrows the data as raw bf16 `u16`s when it is bf16 and suitably aligned.
     pub fn as_bf16(&self) -> Option<&[u16]> {
         let b = self.bytes();
-        if self.dtype == GgmlType::Bf16
-            && self.minus == 0.0
-            && cfg!(target_endian = "little")
-            && (b.as_ptr() as usize).is_multiple_of(2)
-        {
+        if self.dtype == GgmlType::Bf16 && cfg!(target_endian = "little") && (b.as_ptr() as usize).is_multiple_of(2) {
             // SAFETY: aligned, length is even (bf16), and every bit pattern is a valid u16.
             Some(unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, b.len() / 2) })
         } else {
@@ -231,18 +219,14 @@ impl TensorRef {
 
     /// The values as bf16 (`u16`), dequantized and rounded when stored otherwise.
     pub fn to_bf16_vec(&self) -> Vec<u16> {
-        if self.dtype == GgmlType::Bf16 && self.minus == 0.0 {
+        if self.dtype == GgmlType::Bf16 {
             return self.bytes().as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
         }
         self.to_f32_vec().into_iter().map(f32_to_bf16).collect()
     }
 
     pub fn to_f32_vec(&self) -> Vec<f32> {
-        let mut v = crate::ggml::dequantize(self.dtype, self.bytes(), self.numel());
-        if self.minus != 0.0 {
-            v.iter_mut().for_each(|x| *x -= self.minus);
-        }
-        v
+        crate::ggml::dequantize(self.dtype, self.bytes(), self.numel())
     }
 }
 
@@ -294,37 +278,42 @@ impl Weights {
     }
 
     fn add_file(path: &Path, tensors: &mut HashMap<String, TensorRef>) -> Result<()> {
-        {
-            let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-            // SAFETY: the file is treated as read-only; modifying it while mapped is UB
-            // like with any mmap-based loader.
-            let mmap = Arc::new(unsafe { Mmap::map(&file)? });
-            let (header_len, meta) = SafeTensors::read_metadata(&mmap[..])?;
-            let data_start = 8 + header_len;
-            for (name, info) in meta.tensors() {
-                // bf16 weights, plus the f32/f16 tensors some checkpoints keep in full
-                // precision (Qwen3.5's `A_log` and `linear_attn.norm.weight`).
-                let dtype = match info.dtype {
-                    Dtype::BF16 => GgmlType::Bf16,
-                    Dtype::F32 => GgmlType::F32,
-                    Dtype::F16 => GgmlType::F16,
-                    other => bail!("{name}: dtype {other:?} is not supported (expected BF16, F32 or F16)"),
-                };
-                let (s, e) = info.data_offsets;
-                tensors.insert(
-                    name.clone(),
-                    TensorRef {
-                        backing: Backing::Mmap(mmap.clone()),
-                        start: data_start + s,
-                        len: e - s,
-                        shape: info.shape.clone(),
-                        dtype,
-                        minus: 0.0,
-                    },
-                );
-            }
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: the file is treated as read-only; modifying it while mapped is UB
+        // like with any mmap-based loader.
+        let mmap = Arc::new(unsafe { Mmap::map(&file)? });
+        let (header_len, meta) = SafeTensors::read_metadata(&mmap[..])?;
+        let data_start = 8 + header_len;
+        for (name, info) in meta.tensors() {
+            // bf16 weights, plus the f32/f16 tensors some checkpoints keep in full
+            // precision (Qwen3.5's `A_log` and `linear_attn.norm.weight`).
+            let dtype = match info.dtype {
+                Dtype::BF16 => GgmlType::Bf16,
+                Dtype::F32 => GgmlType::F32,
+                Dtype::F16 => GgmlType::F16,
+                other => bail!("{name}: dtype {other:?} is not supported (expected BF16, F32 or F16)"),
+            };
+            let (s, e) = info.data_offsets;
+            let tensor = TensorRef {
+                backing: Backing::Mmap(mmap.clone()),
+                start: data_start + s,
+                len: e - s,
+                shape: info.shape.clone(),
+                dtype,
+            };
+            // (a name in two shards would make one of them disappear)
+            ensure!(
+                tensors.insert(name.clone(), tensor).is_none(),
+                "{name} is in {} and in another file of the checkpoint",
+                path.display()
+            );
         }
         Ok(())
+    }
+
+    /// The tensors by name, for what edits them before the model is built (an adapter).
+    pub fn into_tensors(self) -> HashMap<String, TensorRef> {
+        self.tensors
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -345,6 +334,15 @@ impl Weights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_rounds_to_nearest_even_and_quiets_nans() {
+        assert_eq!(f32_to_bf16(1.0), 0x3f80);
+        // halfway between two bf16 values goes to the even one
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8000)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f81_8000)), 0x3f82);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7f80_0001)), 0x7fc0);
+    }
 
     #[test]
     fn experts_stack_per_expert() {
