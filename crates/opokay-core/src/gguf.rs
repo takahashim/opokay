@@ -67,6 +67,10 @@ fn to_usize(v: u64, what: impl FnOnce() -> String) -> Result<usize> {
     usize::try_from(v).map_err(|_| anyhow::anyhow!("{}: {v} does not fit in memory", what()))
 }
 
+/// How deep arrays may nest (real files have none: a string list is the deepest). The
+/// parser recurses, and a corrupt file must not be able to overflow the stack with it.
+const MAX_ARRAY_DEPTH: usize = 4;
+
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8]> {
         // Lengths come from the file: checked so that a corrupt one cannot overflow.
@@ -85,7 +89,7 @@ impl Reader<'_> {
         let n = to_usize(self.u64()?, || "GGUF string length".into())?;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
-    fn value(&mut self, t: u32) -> Result<Value> {
+    fn value(&mut self, t: u32, depth: usize) -> Result<Value> {
         Ok(match t {
             0 => Value::Int(self.take(1)?[0] as i128),
             1 => Value::Int(self.take(1)?[0] as i8 as i128),
@@ -97,11 +101,12 @@ impl Reader<'_> {
             7 => Value::Bool(self.take(1)?[0] != 0),
             8 => Value::Str(self.string()?),
             9 => {
+                ensure!(depth < MAX_ARRAY_DEPTH, "GGUF arrays nest deeper than {MAX_ARRAY_DEPTH} levels");
                 let it = self.u32()?;
                 let n = to_usize(self.u64()?, || "GGUF array length".into())?;
                 let mut v = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
-                    v.push(self.value(it)?);
+                    v.push(self.value(it, depth + 1)?);
                 }
                 Value::Array(v)
             }
@@ -139,7 +144,7 @@ impl Gguf {
         for _ in 0..n_kv {
             let k = r.string()?;
             let t = r.u32()?;
-            meta.insert(k, r.value(t)?);
+            meta.insert(k, r.value(t, 0)?);
         }
         // Counts come from the file: reserve little up front and let a truncated file
         // fail on its first missing byte.
@@ -286,6 +291,16 @@ mod tests {
         tensor(&mut b, &[4], 0);
         let e = open_err("align63", &b);
         assert!(e.contains("beyond the end") || e.contains("does not fit"), "{e}");
+
+        // Arrays of arrays of arrays ...: an error, not a stack overflow.
+        let mut b = head(0, 1);
+        string(&mut b, "nested");
+        b.extend(9u32.to_le_bytes());
+        for _ in 0..100_000 {
+            b.extend(9u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+        }
+        assert!(open_err("nested", &b).contains("nest deeper"));
 
         // A negative (INT64) alignment is an error, not the default of 32.
         let mut b = head(0, 1);
