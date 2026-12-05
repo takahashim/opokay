@@ -119,6 +119,24 @@ impl DeltaNet {
     }
 }
 
+/// The chat template of the checkpoint in `dir`: `tokenizer_config.json`'s `chat_template` (a
+/// string, or the one named `default` of a list), or else `chat_template.jinja`.
+fn hf_chat_template(dir: &Path) -> Option<String> {
+    let from_config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| match v.get("chat_template")? {
+            Value::String(s) => Some(s.clone()),
+            // (named templates: the default one)
+            Value::Array(l) => l
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("default"))
+                .and_then(|t| t.get("template")?.as_str().map(str::to_string)),
+            _ => None,
+        });
+    from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok())
+}
+
 /// The architecture, with what only it has.
 #[derive(Debug, Clone)]
 pub enum Family {
@@ -133,8 +151,10 @@ pub enum Family {
     /// q/k norms, no bias on q, k or v) and an MLP, with the norms' weights used as they are.
     /// `rope_factors` divides the RoPE frequencies, one per dimension pair, as llama.cpp's
     /// converter writes them in `rope_freqs.weight` for a `llama3` rope scaling (and as a plain
-    /// `linear` scaling sets them all to its factor); empty without a scaling.
-    Llama { rope_factors: Vec<f32> },
+    /// `linear` scaling sets them all to its factor); empty without a scaling. `knowledge` is the
+    /// date its chat template gives as the model's knowledge, if it does ([`Config::from_hf_dir`]
+    /// reads it from the checkpoint's template).
+    Llama { rope_factors: Vec<f32>, knowledge: Option<&'static str> },
     /// Gemma 4.
     Gemma4(Gemma4),
 }
@@ -198,7 +218,7 @@ impl Config {
         let dim = self.rotary_dim as f32;
         let mut v: Vec<f32> =
             (0..self.rotary_dim).step_by(2).map(|i| 1.0 / (self.rope_theta as f32).powf(i as f32 / dim)).collect();
-        if let Family::Llama { rope_factors } = &self.family {
+        if let Family::Llama { rope_factors, .. } = &self.family {
             for (f, d) in v.iter_mut().zip(rope_factors) {
                 *f /= d;
             }
@@ -231,27 +251,21 @@ impl Config {
     /// From an HF checkpoint's directory: its `config.json`, and for Qwen2 the default system prompt
     /// of its chat template (`tokenizer_config.json`'s `chat_template`, or `chat_template.jinja`;
     /// a template with none gives no system turn, and a checkpoint with no template, such as a
-    /// merged fine-tune, Qwen2.5's).
+    /// merged fine-tune, Qwen2.5's), for Llama the knowledge date of the template (a template
+    /// without one is Llama 3's).
     pub fn from_hf_dir(dir: &Path) -> Result<Self> {
         let mut cfg =
             Self::from_hf_json(&std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?)?;
-        if let Family::Qwen2 { system } = &mut cfg.family {
-            let from_config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| match v.get("chat_template")? {
-                    Value::String(s) => Some(s.clone()),
-                    // (named templates: the default one)
-                    Value::Array(l) => l
-                        .iter()
-                        .find(|t| t.get("name").and_then(Value::as_str) == Some("default"))
-                        .and_then(|t| t.get("template")?.as_str().map(str::to_string)),
-                    _ => None,
-                });
-            let template = from_config.or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok());
-            if let Some(t) = template {
-                *system = crate::chat::qwen2_default_system(&t);
+        match &mut cfg.family {
+            Family::Qwen2 { system } => {
+                if let Some(t) = hf_chat_template(dir) {
+                    *system = crate::chat::qwen2_default_system(&t);
+                }
             }
+            Family::Llama { knowledge, .. } => {
+                *knowledge = hf_chat_template(dir).and_then(|t| crate::chat::llama_knowledge_date(&t));
+            }
+            _ => {}
         }
         Ok(cfg)
     }
@@ -443,7 +457,7 @@ impl Config {
             rope_theta,
             tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
             moe: None,
-            family: Family::Llama { rope_factors },
+            family: Family::Llama { rope_factors, knowledge: None },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -590,6 +604,8 @@ impl Config {
                 }
             },
         };
+        let knowledge =
+            g.meta.get("tokenizer.chat_template").and_then(Meta::as_str).and_then(crate::chat::llama_knowledge_date);
         let cfg = Config {
             hidden_size: hidden,
             intermediate_size: u("feed_forward_length")?,
@@ -604,7 +620,7 @@ impl Config {
             rope_theta: num("rope.freq_base").unwrap_or(10000.0),
             tie_embeddings: tensor("output.weight").is_none(),
             moe: None,
-            family: Family::Llama { rope_factors },
+            family: Family::Llama { rope_factors, knowledge },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -849,6 +865,24 @@ mod tests {
         );
         let c = Config::from_hf_json(&plain).unwrap();
         assert_eq!(c.inv_freq()[7], 1.0 / 500000f32.powf(14.0 / 16.0));
+    }
+
+    #[test]
+    fn a_llama_checkpoint_takes_the_knowledge_date_of_its_template() {
+        let dir = std::env::temp_dir().join(format!("opokay-llama-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), LLAMA_JSON).unwrap();
+        let knowledge = |c: &Config| match &c.family {
+            super::Family::Llama { knowledge, .. } => *knowledge,
+            _ => panic!("not a Llama"),
+        };
+        // (no template: Llama 3's way, no system turn)
+        assert_eq!(knowledge(&Config::from_hf_dir(&dir).unwrap()), None);
+        let template = r#"{{- "Cutting Knowledge Date: December 2023\n" }}"#;
+        std::fs::write(dir.join("tokenizer_config.json"), serde_json::json!({ "chat_template": template }).to_string())
+            .unwrap();
+        assert_eq!(knowledge(&Config::from_hf_dir(&dir).unwrap()), Some("December 2023"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// E4B: 42 layers, a global one after every 5 sliding-window ones, the last 18 without K and

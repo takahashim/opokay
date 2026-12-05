@@ -99,7 +99,7 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
     let (think_end, think_start) = match format {
         Format::Qwen => (tok.token_id("</think>"), None),
         // (no thinking)
-        Format::Qwen2 { .. } | Format::Llama => (None, None),
+        Format::Qwen2 { .. } | Format::Llama { .. } => (None, None),
         Format::Gemma4 { .. } => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
     };
     let app =
