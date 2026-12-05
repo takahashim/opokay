@@ -13,6 +13,7 @@ pub mod lora;
 pub mod pass;
 pub mod quant;
 pub mod quantize;
+mod tensor_ops;
 #[doc(hidden)]
 pub mod testing;
 pub mod weights;
