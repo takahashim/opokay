@@ -4,7 +4,7 @@
 
 use crate::device::{AppleTuning, DeviceCaps, Tuning};
 use crate::msl;
-use crate::{ATTN_TILE_SHARED_BYTES, ATTN_TILE_SHARED_BYTES_NO_QS, Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv};
+use crate::{Format, GEMV_MAX_T, GEMVM_MAX_T, GemmKind, Gemv};
 
 /// The kernels of `x [t, k] · w [n, k]^T`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,90 +272,8 @@ pub(crate) enum GluPlan {
     MatmulThenSwiglu,
 }
 
-/// Query heads per KV head with a compiled split-attention kernel (`attn_split{g}_..`).
-pub(crate) const SPLIT_GROUPS: [usize; 7] = [1, 2, 4, 6, 8, 12, 16];
-/// Query heads of one KV head a split-attention workgroup may take (`.._{hg}`).
-pub(crate) const SPLIT_HEAD_GROUPS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-/// Keys per chunk of the split attention kernels (`.._{ch}_..`).
-pub(crate) const SPLIT_CHUNKS: [usize; 2] = [16, 32];
-/// Rows per attention tile (`ATTN_TILE`'s `BM`).
+/// Rows per attention tile (`attn_tile`'s `BM`).
 pub(crate) const ATTN_TILE_ROWS: usize = 32;
-
-/// The kernels of one layer's attention over a pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttentionPlan {
-    /// A workgroup per row, KV head (`hg` of its query heads) and chunk of `ch` keys
-    /// (`nch` chunks), then `attn_combine`.
-    Split { g: usize, hg: usize, ch: usize, nch: usize },
-    /// The tiled kernel, with the keys in `nch` chunks of `ch` (merged by `attn_combine`
-    /// when more than one).
-    Tile { nch: usize, ch: usize },
-    /// A workgroup per row and head.
-    PerRow,
-}
-
-/// What an attention's plan depends on besides the device.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct AttentionCase {
-    pub rows: usize,
-    pub hq: usize,
-    pub hkv: usize,
-    /// The layer's sliding window, if any.
-    pub window: Option<usize>,
-    /// The largest position in the pass.
-    pub max_pos: usize,
-    /// Attention tiles of the pass (runs of consecutive positions of one sequence).
-    pub tiles: usize,
-}
-
-impl AttentionCase {
-    pub(crate) fn plan(&self, caps: &DeviceCaps, tuning: &Tuning) -> AttentionPlan {
-        let &AttentionCase { rows: t, hq, hkv, window, max_pos, tiles } = self;
-        let g = hq / hkv;
-        let ctx = match window {
-            Some(w) => (max_pos + 1).min(w),
-            None => max_pos + 1,
-        };
-        let ch = if ctx <= tuning.short_context { 16 } else { 32 };
-        let nch = ctx.div_ceil(ch);
-        // Query heads per workgroup: few workgroups (short contexts, one KV head) leave
-        // the GPU idle, so the heads of a KV head are split over up to `attn_split_wgs`.
-        let hg = SPLIT_HEAD_GROUPS
-            .into_iter()
-            .find(|&h| g.is_multiple_of(h) && t * hkv * (g / h) * nch <= tuning.attn_split_wgs)
-            .unwrap_or(g);
-        // (the split attention reduces with subgroup shuffles)
-        let split_compiled = caps.subgroups && SPLIT_GROUPS.contains(&g) && SPLIT_HEAD_GROUPS.contains(&hg);
-        if t <= tuning.split_attn_max_rows && split_compiled {
-            return AttentionPlan::Split { g, hg, ch, nch };
-        }
-        if t > tuning.split_attn_max_rows && tuning.tile_wgs > 0 && tile_compiled(caps) {
-            // Split the keys into chunks while there are few workgroups (short passes over
-            // long contexts). Keys a tile can span: its first row's window up to its last.
-            let span = match window {
-                Some(w) => (max_pos + 1).min(w + ATTN_TILE_ROWS - 1),
-                None => max_pos + 1,
-            };
-            let nch = tuning.tile_wgs.div_ceil(tiles * hq).clamp(1, span.div_ceil(128));
-            let ch = span.div_ceil(nch).next_multiple_of(32);
-            return AttentionPlan::Tile { nch: span.div_ceil(ch), ch };
-        }
-        AttentionPlan::PerRow
-    }
-}
-
-/// Whether the tiled attention kernel is compiled: it needs subgroups, and the workgroup
-/// memory of one of its variants (see [`tile_stages_queries`]).
-pub(crate) fn tile_compiled(caps: &DeviceCaps) -> bool {
-    caps.subgroups && caps.max_workgroup_storage >= ATTN_TILE_SHARED_BYTES_NO_QS
-}
-
-/// Whether the tiled attention stages the tile's queries in workgroup memory (37.6 KiB in
-/// all), or reads them from the buffer at each block of keys (21.1 KiB: devices with 32
-/// KiB, such as Apple GPUs).
-pub(crate) fn tile_stages_queries(caps: &DeviceCaps) -> bool {
-    caps.max_workgroup_storage >= ATTN_TILE_SHARED_BYTES
-}
 
 #[cfg(test)]
 mod tests {
@@ -461,23 +379,5 @@ mod tests {
         assert_eq!(case(4).plan_glu(&c, &tu), GluPlan::GemvInt { planes: 2, inline: false });
         let bf16 = MatmulCase { fmt: Format::Bf16, ..case(4) };
         assert_eq!(bf16.plan_glu(&c, &tu), GluPlan::MatmulThenSwiglu);
-    }
-
-    #[test]
-    fn attention_plans_split_decode_and_tile_prompts() {
-        let (c, tu) = (caps(true, true), tuning());
-        let a =
-            |rows, max_pos, window| AttentionCase { rows, hq: 16, hkv: 8, window, max_pos, tiles: rows.div_ceil(32) };
-        // A decode row over a short context: 16-key chunks, heads split for workgroups.
-        assert_eq!(a(1, 40, None).plan(&c, &tu), AttentionPlan::Split { g: 2, hg: 1, ch: 16, nch: 3 });
-        assert!(matches!(a(16, 1000, None).plan(&c, &tu), AttentionPlan::Split { ch: 32, .. }));
-        // A prompt pass takes the tiled kernel; a sliding window bounds its span.
-        assert!(matches!(a(512, 511, None).plan(&c, &tu), AttentionPlan::Tile { .. }));
-        // (64 rows over a 1024-key window span 1055 keys: 9 chunks of 128)
-        assert_eq!(a(64, 4000, Some(1024)).plan(&c, &tu), AttentionPlan::Tile { nch: 9, ch: 128 });
-        // Without subgroups, or with the tiles off: the per-row kernel.
-        assert_eq!(a(1, 40, None).plan(&caps(false, false), &tu), AttentionPlan::PerRow);
-        let off = Tuning { tile_wgs: 0, ..tuning() };
-        assert_eq!(a(512, 511, None).plan(&c, &off), AttentionPlan::PerRow);
     }
 }

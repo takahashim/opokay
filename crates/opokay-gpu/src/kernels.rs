@@ -147,17 +147,6 @@ pub(crate) enum KernelId {
     Norm2,
     AddThenNorm,
     GemmaTail,
-    /// The per-row attention.
-    Attention,
-    /// The split attention for `g` query heads per KV head, `hg` of them per workgroup and
-    /// chunks of `ch` keys.
-    AttnSplit {
-        g: usize,
-        ch: usize,
-        hg: usize,
-    },
-    AttnCombine,
-    AttnTile,
     Embed,
     EmbedQ4k,
     Argmax1,
@@ -291,10 +280,6 @@ impl KernelId {
             AddNorm(AddNormKind::Subgroup) => "add_norm_sg".into(),
             AddNorm(AddNormKind::Msl) => "add_norm_msl".into(),
             AddNormScale => "add_norm_scale_msl".into(),
-            Attention => "attention".into(),
-            AttnSplit { g, ch, hg } => format!("attn_split{g}_{ch}_{hg}"),
-            AttnCombine => "attn_combine".into(),
-            AttnTile => "attn_tile".into(),
             Embed => "embed".into(),
             EmbedQ4k => "embed_q4k".into(),
             Argmax1 => "argmax1".into(),
@@ -365,14 +350,11 @@ impl KernelId {
             GemmMoe { .. } => &[false, true, true, true, true, true, false],
             XquantMoe { tile: 0, .. } => &[false, true, false],
             XquantMoe { .. } => &[false, true, false, true],
-            RmsNorm { .. } | Embed | AttnCombine => &[false, true, true],
+            RmsNorm { .. } | Embed => &[false, true, true],
             AddNorm(_) | AddNormScale => &[false, false, true, true, true],
             Norm2 => &[false, false, true, true, true],
             AddThenNorm => &[false, false, true, true],
             GemmaTail => &[false, false, true, true, true, true, true, true],
-            Attention => &[false, true, true, true, true, true],
-            AttnSplit { .. } => &[false, false, true, true, true, true, true],
-            AttnTile => &[false, false, false, true, true, true, true, true, true],
             EmbedQ4k => &[false, true, true, true],
             Argmax1 | Argmax2 | Swiglu | GeluGlu | GeluMulCols | Add => &[false, true],
             Scale => &[false],
@@ -479,14 +461,6 @@ impl KernelId {
             AddNorm(AddNormKind::Subgroup) => ADD_NORM_SG.into(),
             AddNorm(AddNormKind::Msl) => msl::add_norm_source(),
             AddNormScale => msl::add_norm_scale_source(),
-            Attention => ATTENTION.into(),
-            AttnSplit { g, ch, hg } => ATTN_SPLIT
-                .replace("{GF}", &g.to_string())
-                .replace("{G}", &hg.to_string())
-                .replace("{CH}", &ch.to_string())
-                .replace("{GCH}", &(16 * ch).to_string()),
-            AttnCombine => ATTN_COMBINE.into(),
-            AttnTile => attn_tile(plan::tile_stages_queries(caps)),
             Embed => EMBED.into(),
             EmbedQ4k => EMBED_Q4K.replace("{LOADER}", W_Q4K),
             Argmax1 => ARGMAX1.into(),
@@ -595,25 +569,7 @@ pub(crate) fn base_kernels(caps: &DeviceCaps) -> Vec<KernelId> {
     if sg {
         out.extend([AddNorm(AddNormKind::Subgroup), Norm2, AddThenNorm, GemmaTail]);
     }
-    out.extend([Argmax1, Argmax2, Attention, Embed, EmbedQ4k]);
-    // (the split attention reduces with subgroup shuffles; without them the per-row
-    // kernel takes every pass)
-    if sg {
-        for g in plan::SPLIT_GROUPS {
-            for ch in plan::SPLIT_CHUNKS {
-                out.extend(plan::SPLIT_HEAD_GROUPS.into_iter().filter(|h| g % h == 0).map(|hg| AttnSplit {
-                    g,
-                    ch,
-                    hg,
-                }));
-            }
-        }
-    }
-    out.push(AttnCombine);
-    // Without subgroups, prefill attention takes the per-row kernel.
-    if plan::tile_compiled(caps) {
-        out.push(AttnTile);
-    }
+    out.extend([Argmax1, Argmax2, Embed, EmbedQ4k]);
     // (the MSL ones beside them, chosen at dispatch: `plan::msl_small`)
     if caps.msl {
         out.extend([RmsNorm { msl: true }, AddNorm(AddNormKind::Msl), AddNormScale]);
@@ -1153,25 +1109,6 @@ mod tests {
             .map(|(_, g)| layouter[g.ty].size)
             .sum();
         assert_eq!(bytes, crate::qwen::shaders::ATTN_TILE_BYTES);
-    }
-
-    /// The workgroup memory `ATTN_TILE_SHARED_BYTES` counts is that of the kernel's
-    /// `var<workgroup>` arrays, in both of its variants.
-    #[test]
-    fn the_tile_attention_memory_matches_its_source() {
-        let bytes = |src: &str| {
-            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
-            let mut layouter = naga::proc::Layouter::default();
-            layouter.update(module.to_ctx()).unwrap();
-            module
-                .global_variables
-                .iter()
-                .filter(|(_, g)| g.space == naga::AddressSpace::WorkGroup)
-                .map(|(_, g)| layouter[g.ty].size)
-                .sum::<u32>()
-        };
-        assert_eq!(bytes(&shaders::attn_tile(true)), crate::ATTN_TILE_SHARED_BYTES);
-        assert_eq!(bytes(&shaders::attn_tile(false)), crate::ATTN_TILE_SHARED_BYTES_NO_QS);
     }
 }
 

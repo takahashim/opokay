@@ -125,13 +125,6 @@ impl GpuBackend {
         refs.iter().zip(data).map(|(b, d)| g.rec.dev.read(b, 0, d.len() as u64)).collect()
     }
 
-    /// For tests: the attention of passes with more than 16 rows uses the tiled kernel,
-    /// splitting keys until about `target_wgs` workgroups run (default 384), or the
-    /// per-row kernel when `target_wgs` is 0.
-    pub fn set_tiled_attention(&self, target_wgs: usize) {
-        self.g().tuning.tile_wgs = target_wgs;
-    }
-
     /// Whether the small per-row kernels run in MSL (`AppleTuning::msl_small`).
     pub fn set_msl_small(&self, on: bool) {
         self.g().tuning.apple.msl_small = on;

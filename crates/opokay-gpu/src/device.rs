@@ -146,31 +146,11 @@ pub struct Tuning {
     /// 16 rows 185 / 116 / 109 / 180; single-row decode in tok/s with 1 / 4 / 8: 2B Q4_K_M
     /// 44.1 / 44.6 / 43.6, 0.8B Q2_K 166 / 188 / 184.
     pub gemvi_rows: usize,
-    /// Passes with at most this many rows use the split-key attention (a workgroup per
-    /// row and chunk of keys). Decode passes are rows of different requests, which the
-    /// tiled attention of prompt passes handles badly: 16 requests in one pass took 74 ms
-    /// with it against 38 ms (2B), so this covers every pass the decode kernels take in
-    /// one dispatch.
-    pub split_attn_max_rows: usize,
     /// The fewest keys of a span of the decode attention of qwen35 and Gemma 4 (`row_span`), a
     /// multiple of 32: a row's keys go to one workgroup per KV head and span. 256 on the 780M;
     /// on an M2 that left 4 workgroups a layer at 512 keys, and 64 takes 4.7 ms off a token of
     /// Gemma 4 E4B there (HISTORY 8.96).
     pub attn_min_span: usize,
-    /// Workgroups the split attention aims for at most when it splits heads: few
-    /// workgroups (short contexts, one KV head) leave the GPU idle, more reread the keys
-    /// for little gain (780M: 0.8B at 64 keys 26 -> 8.6 us per layer; 2B and 8B at 1024
-    /// keys slower when split).
-    pub attn_split_wgs: usize,
-    /// Contexts up to this many keys take 16-key chunks in the split attention, longer
-    /// ones 32: short chunks give short contexts more workgroups, longer ones keep the
-    /// merge (`attn_combine`, linear in the chunk count) cheap. Measured on a 780M:
-    /// decode attention at 1024 keys 129 -> 102 us per layer (2B), and the 0.8B (one KV
-    /// head) gains 11% at 256 keys over the per-head kernel.
-    pub short_context: usize,
-    /// Tiled attention for passes of more than `split_attn_max_rows` rows: keys are split
-    /// into chunks until about this many workgroups run (0: the per-row kernel instead).
-    pub tile_wgs: usize,
     /// The prefill GEMM and the kernels of passes of up to 16 rows when the caller does
     /// not choose.
     pub gemm: GemmKind,
@@ -267,11 +247,7 @@ impl Tuning {
             gemv_f32_rows: 2,
             apple: AppleTuning::default(),
             gemvi_rows: 4,
-            split_attn_max_rows: 16,
             attn_min_span: 256,
-            attn_split_wgs: 64,
-            short_context: 64,
-            tile_wgs: 384,
             // (Qwen3.8-27B Q4_K_M, 512 rows: int8 92.0 tok/s, int16 59.6, coop 39.7; PPL on the
             // corpus 5.5182 against 5.5142, llama.cpp 5.5196. HISTORY 8.12)
             gemm: GemmKind::Int8,
@@ -321,10 +297,6 @@ impl Tuning {
                 attn_msl: true,
                 ..t.apple
             };
-            // (the tiled attention without staged queries: M2, 2B, ms per pass of 256 /
-            // 512 / 1024 rows with 64 / 128 / 192 / 384 workgroups 677 / 686 / 678 / 716,
-            // 1403 / 1399 / 1396 / 1427, 2931 / 2933 / 2933 / 2996; per-row 732 / 1628 / 3886)
-            t.tile_wgs = 128;
             t.attn_min_span = 64;
             if caps.coop_size == 8 {
                 // The 8x8 matrix GEMM in f32: 2.1x the f32 GEMM (256 rows 1744 -> 809 ms),
