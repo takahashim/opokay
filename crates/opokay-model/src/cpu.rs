@@ -71,6 +71,14 @@ impl Store {
 #[derive(Default)]
 pub struct Cpu {
     pass: Pass,
+    /// Round the embedding rows to bf16 where the GPU backend does (it keeps a table that is
+    /// not Q4_K as bf16: `TensorRef::embedding_kept_as_q4k`), for a comparison with it. Gemma 4
+    /// amplifies a difference in its input layer by layer: without this the CPU and the GPU
+    /// differ by 1.6e-3 in the embeddings, and by 5.6e-2 in the logits after a few tokens
+    /// of E4B against 1.6e-2 with it. Set before loading.
+    pub gpu_embedding: bool,
+    /// (set by `load_embedding`)
+    round_embedding: bool,
 }
 
 impl Cpu {
@@ -103,6 +111,7 @@ impl QwenOps for Cpu {
     }
 
     fn load_embedding(&mut self, t: &TensorRef) -> Result<Weight> {
+        self.round_embedding = self.gpu_embedding && !t.embedding_kept_as_q4k();
         self.load_matrix(t)
     }
 
@@ -197,6 +206,11 @@ impl QwenOps for Cpu {
         let mut x = vec![0f32; self.pass.rows() * m.k];
         for (row, &id) in x.chunks_mut(m.k).zip(&self.pass.meta.ids) {
             m.row_into(id as usize, row);
+        }
+        if self.round_embedding {
+            for v in &mut x {
+                *v = opokay_core::bf16_to_f32(opokay_core::weights::f32_to_bf16(*v));
+            }
         }
         tensor(self.pass.rows(), m.k, x)
     }

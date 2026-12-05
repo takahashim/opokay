@@ -220,6 +220,15 @@ impl TensorRef {
         }
     }
 
+    /// Whether a GPU keeps this embedding table as the file's Q4_K blocks (93 MB for the 0.8B
+    /// instead of 330 MB in bf16), on every device: the browser needs the room and WebGPU's
+    /// buffer limits, and native keeps the same numbers (the rows are the exact dequantized
+    /// values, not bf16-rounded), so the CLI and the browser translate alike. Any other
+    /// table is kept as bf16 (`opokay_gpu`'s `load_embedding`).
+    pub fn embedding_kept_as_q4k(&self) -> bool {
+        self.dtype == GgmlType::Q4K && self.shape.len() == 2 && self.shape[1].is_multiple_of(256)
+    }
+
     /// The values as bf16 (`u16`), dequantized and rounded when stored otherwise.
     pub fn to_bf16_vec(&self) -> Vec<u16> {
         if self.dtype == GgmlType::Bf16 && self.minus == 0.0 {
@@ -349,5 +358,14 @@ mod tests {
         let rows: Vec<u16> = s.to_bf16_vec().chunks(3).map(|r| r[0]).collect();
         // expert 0: its two gate rows, its two up rows; then expert 1's
         assert_eq!(rows, [0, 3, 100, 103, 6, 9, 106, 109]);
+    }
+
+    #[test]
+    fn only_a_q4k_table_of_whole_blocks_stays_q4k_on_a_gpu() {
+        let of = |dtype, shape: Vec<usize>, bytes: usize| TensorRef::from_bytes(shape, dtype, vec![0; bytes]);
+        assert!(of(GgmlType::Q4K, vec![2, 256], 2 * 144).embedding_kept_as_q4k());
+        // (not Q4_K, or rows that are not whole blocks of 256: bf16 on the GPU)
+        assert!(!of(GgmlType::Q6K, vec![2, 256], 2 * 210).embedding_kept_as_q4k());
+        assert!(!TensorRef::from_bf16(vec![2, 256], vec![0; 512]).embedding_kept_as_q4k());
     }
 }
