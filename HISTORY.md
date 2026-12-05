@@ -3454,4 +3454,31 @@ NFD など)。ハーネスは llama.cpp 自身の `.inp` / `.out` の 46 件を 
 - 再現: `crates/opokay-model/tests/llama_cpp_vocab.rs` (`matches_llama_cpps_vocab_tests` は llama.cpp の 46 件、`dump_ids_of_a_corpus` は任意のコーパスの id を出す)。
 - 範囲外: Gemma 4 の語彙データ (形式が違い、ハーネスが読めない。Gemma の経路は今回触っていない)、`parse_special` ありの特殊トークンの文字列、BOS の付与。
 
-**確かめていないこと**: 実モデルでの `opokay convert` の通し、実モデルの greedy の llama.cpp との一字一句の比較、GPU での実モデル。
+**実モデルの照合 (2026-12-05、unsloth/Llama-3.2-1B-Instruct、bf16 の HF safetensors)**
+
+- **変換**: `opokay convert --outtype f16` (4.6 秒) と llama.cpp の `convert_hf_to_gguf.py --outtype f16` を比べた (gguf-py で)。147 テンソルのうち 146 が
+  バイト単位で同じ (q / k の並べ替えを含む)。メタデータは共通のキーがすべて同じで、トークナイザの配列 (語彙、マージ、型) も同じ。違うのは `rope_freqs.weight`
+  の 32 要素中 2 つ (3 ulp と 2 ulp、相対 2e-7: llama.cpp は周波数を float32 で、opokay は f64 で計算して丸める) と、llama.cpp だけが書く
+  `general.finetune`、`general.sampling.*`、`llama.vocab_size`、`tokenizer.ggml.add_sep_token`。
+- **チャットテンプレート**: 実物のテンプレートを HF の `apply_chat_template` (`date_string` を固定) で評価した文字列と、opokay の `render` が 10 会話すべてで一致
+  (空の system、前後の空白、複数ターン、日本語、空の user を含む)。サーバに会話を送ったときのプロンプトのトークン数も、HF、opokay、llama.cpp で 14 会話すべて同じ。
+- **perplexity** (`qwen_ppl`、llama-perplexity と同じ切り方。BOS を先頭に足してからチャンクに切り、各チャンクの先頭を BOS にする。`qwen_ppl` を Llama に合わせた):
+
+  | | 英語 (llama.cpp の README、1,020 予測) | 日本語 (DESIGN.md、10,200 予測) |
+  |---|---|---|
+  | HF transformers f32 | 7.9542 | 37.1420 |
+  | opokay の f32 経路 (どちらの GGUF でも) | 7.9542 | 37.1420 |
+  | opokay の GPU、f32 タイル (`--gemm coop`) | | 37.1536 |
+  | opokay の GPU 既定 (プリフィルは int8、opokay 製 / llama.cpp 製の GGUF) | 7.9649 / 7.9706 | 37.1716 / 37.1663 |
+  | llama.cpp (Vulkan と CPU が同じ値) | 7.9482 | 37.2069 |
+
+  opokay の f32 経路は HF と 6 桁で一致する。llama.cpp は HF から 0.075% と 0.17% 離れていて、これは llama.cpp の f16 の演算の癖。opokay の GPU 既定は、プリフィルの int8 GEMM で
+  日本語が +0.08% (DESIGN §9 の決定の範囲。KV を f32 にしても変わらない)。
+- **greedy** (温度 0、14 会話、最大 200 トークン、llama.cpp は Vulkan の `llama-server`、opokay は `opokay serve`): HF f32 と同じ出力だったのは
+  opokay の CPU (f32 参照実装) が 14 / 14、llama.cpp が 12 / 14、opokay の GPU 既定が 9 / 14 (応答の前後の空白は除く)。
+  分かれた所はどれも上位 2 候補が近い所で、llama.cpp 自身の確率の差が 0.01〜0.08 nats (opokay は 2 位を選ぶ)。会話 12 と 13 は llama.cpp と opokay の GPU が同じ所で HF からずれた
+  (12 は 4 文字目、13 は 214 文字目)。opokay の GPU が HF とずれた残り 3 会話 (2、5、11) は、上の int8 のプリフィル GEMM の分。
+- 応答の前後の空白は opokay が `trim` する (llama.cpp は先頭の空白を残す)。`completion_tokens` は llama.cpp が終端トークンを数え、opokay は数えない。
+
+**確かめていないこと**: Llama-3.2 以外 (3.1 のテンプレートの knowledge date は 3.2 のテンプレートで見ただけ、8B と 3B)、量子化した Llama (Q4_K_M など。`rope_freqs.weight` と q / k の並べ替えが入った
+llama.cpp 製の量子化 GGUF は PR 側が CPU で確かめた)、Mac。

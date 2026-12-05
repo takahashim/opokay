@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use opokay_core::gguf::Gguf;
-use opokay_model::Tokenizer;
+use opokay_model::{ChatOptions, Config, Format, Message, Tokenizer};
 
 /// The texts of a `.inp` and the ids of a `.out`, one list per text.
 fn cases(base: &str) -> (Vec<String>, Vec<Vec<u32>>) {
@@ -65,4 +65,36 @@ fn dump_ids_of_a_corpus() {
     let ids = |t: &Tokenizer| texts.iter().map(|s| t.encode(s)).collect::<Vec<_>>();
     let out = serde_json::json!({ "json": ids(&from_json), "gguf": ids(&from_gguf) });
     std::fs::write(var("OPOKAY_IDS_OUT"), out.to_string()).unwrap();
+}
+
+/// The prompts a checkpoint's chat format makes, to compare with HF's `apply_chat_template`
+/// outside: `OPOKAY_CONVERSATIONS` is a JSON list of conversations (lists of `{role, content}`),
+/// `OPOKAY_MODEL_DIR` the checkpoint, `OPOKAY_TODAY` the date a Llama 3.1+ template says;
+/// `OPOKAY_RENDERS_OUT` gets the list of prompts (with the assistant's turn to come).
+#[test]
+#[ignore]
+fn dump_chat_renders() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let conversations: Vec<Vec<serde_json::Value>> =
+        serde_json::from_str(&std::fs::read_to_string(var("OPOKAY_CONVERSATIONS")).unwrap()).unwrap();
+    let cfg = Config::from_hf_dir(var("OPOKAY_MODEL_DIR").as_ref()).unwrap();
+    let opts = ChatOptions { format: Format::of(&cfg), today: Some(var("OPOKAY_TODAY")), ..Default::default() };
+    let prompts: Vec<String> = conversations
+        .iter()
+        .map(|c| {
+            let messages: Vec<Message> = c
+                .iter()
+                .map(|m| {
+                    let text = m["content"].as_str().unwrap();
+                    match m["role"].as_str().unwrap() {
+                        "system" => Message::system(text),
+                        "user" => Message::user(text),
+                        _ => Message::assistant(text),
+                    }
+                })
+                .collect();
+            opokay_model::chat::render(&messages, &opts).unwrap()
+        })
+        .collect();
+    std::fs::write(var("OPOKAY_RENDERS_OUT"), serde_json::to_string(&prompts).unwrap()).unwrap();
 }
