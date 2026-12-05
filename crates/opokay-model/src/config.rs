@@ -448,7 +448,7 @@ impl Config {
             hidden_size: hidden,
             intermediate_size: u("intermediate_size")?,
             vocab_size: u("vocab_size")?,
-            rms_norm_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32,
+            rms_norm_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
             layers: vec![LayerKind::Full; u("num_hidden_layers")?],
             num_heads: heads,
             num_kv_heads: u("num_key_value_heads").unwrap_or(heads),
