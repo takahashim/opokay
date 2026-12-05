@@ -3419,3 +3419,25 @@ decode 2.6e-3 / 1.6e-2 / 1.9e-2 / 1.6e-2。`qwen_vs_cpu` の 15 本すべてが 
   `msl::gemm` の GLU と同じ式になる。
 
 **残り**: E4B での速さ (デコード、`qwen_timing` を前と交互に) と、`qwen_vs_cpu` と llama.cpp との出力の一致。マシンが空いてから。
+
+### 8.111 Llama ファミリー (PR #32) のレビューで見つけた直しと、確かめたこと (2026-12-05)
+
+PR #32 (Llama 3.x を HF と GGUF から読み、`opokay convert` で書く) を読んで直した点。測ったものと読んだだけのものを分けて残す。
+
+**実物の `tokenizer.json` (unsloth/Llama-3.2-1B-Instruct) で分かったこと**
+- `post_processor` は `Sequence` (`ByteLevel` と `TemplateProcessing`) で、`special_tokens[..].id` は文字列 (数値の id は `ids`)。PR の変換は
+  これを読めず、本物の Llama 3 を変換できなかった (テストの `tokenizer.json` も同じ誤った形だった)。既知の形だけを読み、他は断るようにした。
+- `model.ignore_merges` が true。語彙 128,000 の全トークンにマージだけを当てると、588 個は 1 トークンに戻らない (`lardan`、` jeho` など)。
+  それらの語が llama.cpp より細かく切れていたので、`ignore_merges` (GGUF は `llama-bpe`) で語彙にある塊をそのまま 1 トークンにした。
+  3 語は実物の語彙の id と一致した。
+
+**そのほか**
+- 変換が全テンソルを f32 で先に作っていた (チェックポイントの 2 倍のメモリ)。書き出し時に 1 つずつ作る形に戻した。
+- Llama 3.1 以降のチャットテンプレートは、先頭に knowledge と今日の日付の system ターンを出し、各メッセージを trim する。実物の
+  Llama-3.2-1B-Instruct のテンプレートで確かめ、`Format::Llama { knowledge }` と `ChatOptions::today` にした (日付は時計の UTC。ローカル時刻ではない)。
+- `rms_norm_eps` と `rope_theta` の既定値を HF に合わせた。experts のある Llama の GGUF (Mixtral) は断る。
+
+**確かめたこと**: 極小の Llama (head_dim 64、GQA、2 層、`llama3` scaling、乱数の重み、F32) を `opokay convert` で GGUF にして、`qwen_vs_cpu` の
+15 件が GPU と CPU で一致。PR 側は bartowski の Llama-3.2-1B-Instruct Q4_K_M を CPU で読んで greedy の答えを確かめている。
+**確かめていないこと**: 実モデルでの `opokay convert` の通し、実モデルの greedy の llama.cpp との一字一句の比較、GPU での実モデル、トークナイザの
+全語彙での llama.cpp との照合。

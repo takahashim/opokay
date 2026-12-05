@@ -101,6 +101,14 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。
   HF のディレクトリと GGUF (`opokay convert` か llama.cpp の変換器のもの、`qwen2.*`、HISTORY 8.88、8.89) から読む (rope scaling は断る。sliding window は、ディレクトリでは `use_sliding_window` が true なら断り、GGUF では llama.cpp と同じく見ない)。
   pre-tokenizer の正規表現は Qwen3.5 の `[\p{L}\p{M}]+` でなく `\p{L}+` (`tokenizer.json` が名指すもの、GGUF は `pre`)。
+- **Llama** (HF の `model_type: "llama"` と GGUF の `llama.*`、HISTORY 8.111): Qwen2 と同じ普通の層 (`Config::is_plain_stack`) で、q / k / v に bias
+  も q / k の norm もない。RoPE の `llama3` scaling は、ペアごとの周波数の割り値 (`Family::Llama.rope_factors`、llama.cpp の
+  `rope_freqs.weight` と同じもの) で表し、`Config::inv_freq` が CPU と GPU に同じ周波数表を渡す。yarn などの scaling、bias、sliding window は断る。
+  llama.cpp の GGUF は q / k の行を GGML の交互の rope のために並べ替えてあるので、読み込みで戻す (`TensorRef::llama_unpermute`)。
+  pre-tokenizer は `llama-bpe` (数字は 3 桁まで)、`ignore_merges` あり。チャットは `Format::Llama { knowledge }`: 全メッセージを trim し、
+  チェックポイントのテンプレートに `Cutting Knowledge Date` があれば (3.1 以降) 先頭にその日付と今日の日付の system ターンを出す。
+  `opokay convert` は HF の Llama を GGUF にする (q / k を llama.cpp の並びに戻す、`llama3` scaling は `rope_freqs.weight`)。
+  SentencePiece の GGUF (Llama 2 など) と BOS の自動付与 (生の補完) は未対応。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 
