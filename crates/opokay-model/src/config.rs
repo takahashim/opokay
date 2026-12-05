@@ -211,6 +211,13 @@ impl Config {
         matches!(self.family, Family::Llama { .. })
     }
 
+    /// The layers are plain attention and MLP ones (Qwen2's and Llama's), which gives the
+    /// checkpoint its shape: tensors under `model.` (not `model.language_model.`), norm weights
+    /// used as they are (not as `1 + w`), and, in a GGUF file, `ffn_norm` for the norm before the MLP.
+    pub fn is_plain_stack(&self) -> bool {
+        self.is_qwen2() || self.is_llama()
+    }
+
     /// The RoPE frequencies, one per dimension pair: `1 / theta^(2i/rotary_dim)`, divided by
     /// the family's factors where it has them (Llama's scaling; Gemma 4's global layers have
     /// their own, in [`Gemma4`]).

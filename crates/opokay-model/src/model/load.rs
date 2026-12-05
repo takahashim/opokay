@@ -248,7 +248,7 @@ impl<B: Backend> Loader<'_, B> {
         };
         // (llama.cpp names Qwen2's and Llama's norm before the MLP for the MLP, Qwen3.5's for
         // the attention)
-        let post = if cfg.is_qwen2() || cfg.is_llama() { "ffn_norm.weight" } else { "post_attention_norm.weight" };
+        let post = if cfg.is_plain_stack() { "ffn_norm.weight" } else { "post_attention_norm.weight" };
         Ok(Layer {
             in_norm: self.vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
             post_norm: self.vector(&norm("post_attention_layernorm.weight", post)?)?,
@@ -282,7 +282,7 @@ impl<B: Backend> Loader<'_, B> {
 impl<B: Backend> Model<B> {
     pub(super) fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
         let mut ld = Loader { s: &s, b: &mut b, bytes: 0 };
-        let hf = if cfg.is_qwen2() || cfg.is_llama() { "model." } else { "model.language_model." };
+        let hf = if cfg.is_plain_stack() { "model." } else { "model.language_model." };
         let embed_t = s.get(&format!("{hf}embed_tokens.weight"), "token_embd.weight")?;
         ensure!(embed_t.shape == [cfg.vocab_size, cfg.hidden_size], "embedding table has the wrong shape");
         let embed = ld.b.load_embedding(embed_t)?;

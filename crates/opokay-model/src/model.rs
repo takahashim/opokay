@@ -350,7 +350,7 @@ impl<B: Backend> Model<B> {
                     }
                 );
             }
-            let plain_norm = cfg.is_qwen2() || cfg.is_llama();
+            let plain_norm = cfg.is_plain_stack();
             Self::build(cfg, Source { map, gguf: false, plain_norm }, backend, opts)
         } else {
             let g = Gguf::open(path)?;
