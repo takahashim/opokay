@@ -12,11 +12,10 @@
 //! not (rsLoRA scales by `alpha / sqrt(r)`, DoRA trains a magnitude, trained biases, a rank or
 //! alpha for each layer) would be applied as something it is not.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use half::f16;
 use rayon::prelude::*;
 use serde_json::Value;
 
@@ -47,33 +46,11 @@ pub fn apply(tensors: &mut HashMap<String, TensorRef>, dir: &Path) -> Result<App
     let adapter = Weights::open_file(&dir.join("adapter_model.safetensors"))
         .with_context(|| format!("reading the adapter in {}", dir.display()))?;
 
-    // the matrices by the weight each sits beside, and the trained rows by their table
-    let mut pairs: HashMap<String, (Option<&TensorRef>, Option<&TensorRef>)> = HashMap::new();
-    let mut rows: Vec<(String, &TensorRef)> = Vec::new();
-    for name in adapter.names() {
-        let t = adapter.get(name)?;
-        let path = name
-            .strip_prefix(PREFIX)
-            .with_context(|| format!("{name} is not under {PREFIX}: not a tensor of a PEFT adapter this reads"))?;
-        let path = path
-            .replace(".default.weight", ".weight")
-            .replace(".token_adapter.trainable_tokens_delta.default", TOKEN_ROWS);
-        if let Some(module) = path.strip_suffix(LORA_A) {
-            pairs.entry(format!("{module}.weight")).or_default().0 = Some(t);
-        } else if let Some(module) = path.strip_suffix(LORA_B) {
-            pairs.entry(format!("{module}.weight")).or_default().1 = Some(t);
-        } else if let Some(module) = path.strip_suffix(TOKEN_ROWS) {
-            rows.push((format!("{module}.weight"), t));
-        } else {
-            bail!("{name} is neither a low-rank matrix nor trained rows: what else an adapter holds is not read");
-        }
-    }
-    ensure!(!pairs.is_empty() || !rows.is_empty(), "the adapter in {} holds no weights", dir.display());
+    let found = AdapterTensors::parse(&adapter)?;
+    ensure!(!found.pairs.is_empty() || !found.rows.is_empty(), "the adapter in {} holds no weights", dir.display());
 
-    let mut names: Vec<&String> = pairs.keys().collect();
-    names.sort();
-    for target in names {
-        let (Some(a), Some(b)) = pairs[target] else {
+    for (target, pair) in &found.pairs {
+        let (Some(a), Some(b)) = *pair else {
             bail!("{target}: half an adapter (one of lora_A and lora_B is missing)");
         };
         let base = tensors
@@ -82,16 +59,61 @@ pub fn apply(tensors: &mut HashMap<String, TensorRef>, dir: &Path) -> Result<App
         let merged = merge(base, a, b, scale, rank).with_context(|| format!("applying the adapter to {target}"))?;
         tensors.insert(target.clone(), merged);
     }
-    let weights = pairs.len();
+    let weights = found.pairs.len();
 
     // PEFT's rows are the rows themselves (`index_copy`): they replace the table's
     let tokens = token_ids(&config)?;
-    for (target, delta) in &rows {
+    for (target, delta) in &found.rows {
         let base =
             tensors.get(target).with_context(|| format!("trained rows for {target}, which the model does not have"))?;
         tensors.insert(target.clone(), replace_rows(base, delta, &tokens)?);
     }
-    Ok(Applied { rank, weights, token_rows: tokens.len() * rows.len() })
+    Ok(Applied { rank, weights, token_rows: tokens.len() * found.rows.len() })
+}
+
+/// What an adapter's file holds, by the checkpoint weight each part belongs to.
+struct AdapterTensors<'a> {
+    /// `(lora_A, lora_B)` of each weight (either may be missing: that is for the caller to refuse).
+    pairs: BTreeMap<String, (Option<&'a TensorRef>, Option<&'a TensorRef>)>,
+    /// The trained rows of each table.
+    rows: Vec<(String, &'a TensorRef)>,
+}
+
+impl<'a> AdapterTensors<'a> {
+    /// Sorts the tensors of `adapter` by PEFT's naming; a name it does not know is an error.
+    fn parse(adapter: &'a Weights) -> Result<Self> {
+        let mut found = AdapterTensors { pairs: BTreeMap::new(), rows: Vec::new() };
+        for name in adapter.names() {
+            let t = adapter.get(name)?;
+            let path = name
+                .strip_prefix(PREFIX)
+                .with_context(|| format!("{name} is not under {PREFIX}: not a tensor of a PEFT adapter this reads"))?;
+            let path = without_adapter_name(path);
+            if let Some(module) = path.strip_suffix(LORA_A) {
+                found.pairs.entry(format!("{module}.weight")).or_default().0 = Some(t);
+            } else if let Some(module) = path.strip_suffix(LORA_B) {
+                found.pairs.entry(format!("{module}.weight")).or_default().1 = Some(t);
+            } else if let Some(module) = path.strip_suffix(TOKEN_ROWS) {
+                found.rows.push((format!("{module}.weight"), t));
+            } else {
+                bail!("{name} is neither a low-rank matrix nor trained rows: what else an adapter holds is not read");
+            }
+        }
+        found.rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(found)
+    }
+}
+
+/// PEFT names the adapter in the file (`lora_A.default.weight`, `trainable_tokens_delta.default`);
+/// the path without it. Only the end of the path is looked at.
+fn without_adapter_name(path: &str) -> String {
+    if let Some(head) = path.strip_suffix(".default.weight") {
+        format!("{head}.weight")
+    } else if let Some(head) = path.strip_suffix(".default").filter(|h| h.ends_with(TOKEN_ROWS)) {
+        head.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 fn read_config(dir: &Path) -> Result<Value> {
@@ -178,7 +200,7 @@ fn merge(base: &TensorRef, a: &TensorRef, b: &TensorRef, scale: f32, rank: usize
             }
         }
     });
-    Ok(TensorRef::from_bytes(base.shape.clone(), GgmlType::F32, w.iter().flat_map(|v| v.to_le_bytes()).collect()))
+    Ok(TensorRef::from_f32(base.shape.clone(), &w))
 }
 
 /// `base` with the rows `tokens` made `delta`'s rows.
@@ -201,18 +223,11 @@ fn replace_rows(base: &TensorRef, delta: &TensorRef, tokens: &[usize]) -> Result
 
 /// `values` as a tensor of `like`'s shape and type.
 fn held_as(like: &TensorRef, values: Vec<f32>) -> Result<TensorRef> {
+    let shape = like.shape.clone();
     Ok(match like.dtype {
-        GgmlType::F32 => TensorRef::from_bytes(
-            like.shape.clone(),
-            GgmlType::F32,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
-        GgmlType::Bf16 => TensorRef::from_bf16(like.shape.clone(), values.into_iter().map(f32_to_bf16).collect()),
-        GgmlType::F16 => TensorRef::from_bytes(
-            like.shape.clone(),
-            GgmlType::F16,
-            values.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect(),
-        ),
+        GgmlType::F32 => TensorRef::from_f32(shape, &values),
+        GgmlType::Bf16 => TensorRef::from_bf16(shape, values.into_iter().map(f32_to_bf16).collect()),
+        GgmlType::F16 => TensorRef::from_f16(shape, &values),
         other => {
             bail!("a weight of type {other:?} cannot take an adapter (a checkpoint's own weights are f32, f16 or bf16)")
         }
@@ -253,9 +268,7 @@ mod tests {
     }
 
     fn model() -> HashMap<String, TensorRef> {
-        let f32s = |shape: Vec<usize>, v: Vec<f32>| {
-            TensorRef::from_bytes(shape, GgmlType::F32, v.iter().flat_map(|x| x.to_le_bytes()).collect())
-        };
+        let f32s = |shape: Vec<usize>, v: Vec<f32>| TensorRef::from_f32(shape, &v);
         HashMap::from([
             (
                 "model.layers.0.self_attn.q_proj.weight".to_string(),
