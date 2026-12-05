@@ -175,6 +175,14 @@ impl TensorRef {
 
     /// A tensor of `dtype` held in memory (`bytes` in that type's encoding).
     pub fn from_bytes(shape: Vec<usize>, dtype: GgmlType, bytes: Vec<u8>) -> TensorRef {
+        // (a length that is not the shape's would not fail later: `dequantize` stops at the
+        // shorter of the two and leaves the rest 0)
+        assert_eq!(
+            bytes.len(),
+            dtype.bytes_for(shape.iter().product()),
+            "{} bytes for a {dtype:?} tensor of shape {shape:?}",
+            bytes.len()
+        );
         let len = bytes.len();
         TensorRef { backing: Backing::Bytes(Arc::new(bytes)), start: 0, len, shape, dtype }
     }
@@ -356,6 +364,13 @@ mod tests {
         let rows: Vec<u16> = s.to_bf16_vec().chunks(3).map(|r| r[0]).collect();
         // expert 0: its two gate rows, its two up rows; then expert 1's
         assert_eq!(rows, [0, 3, 100, 103, 6, 9, 106, 109]);
+    }
+
+    #[test]
+    #[should_panic(expected = "bytes for a Q8_0 tensor")]
+    fn bytes_of_the_wrong_length_are_refused() {
+        // two rows of one Q8_0 block each need 68 bytes
+        TensorRef::from_bytes(vec![2, 32], GgmlType::Q8_0, vec![0; 34]);
     }
 
     #[test]
