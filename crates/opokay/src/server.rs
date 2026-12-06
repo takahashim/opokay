@@ -159,6 +159,13 @@ fn text_of(content: &Value) -> Result<String> {
 }
 
 fn parse(body: &Value) -> Result<Parsed> {
+    // (tools are not supported: a request that offers some is refused, not answered in plain
+    // text as if they had been offered; `null` and `[]` offer none)
+    for key in ["tools", "functions"] {
+        if body.get(key).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())) {
+            bail!("{key} are not supported (the server does not call tools)");
+        }
+    }
     let msgs = body.get("messages").and_then(Value::as_array).context("messages missing")?;
     let mut messages = Vec::with_capacity(msgs.len());
     for m in msgs {
@@ -572,5 +579,12 @@ mod tests {
         let image = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]});
         assert!(parse(&image).is_err());
         assert!(parse(&json!({"messages": [], "reasoning_effort": "max"})).is_err());
+        // tools: refused when offered, not when there are none
+        let tool = json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+        assert!(parse(&json!({"messages": [], "tools": tool})).is_err());
+        assert!(parse(&json!({"messages": [], "functions": [{"name": "f"}]})).is_err());
+        assert!(parse(&json!({"messages": [], "tools": "f"})).is_err());
+        assert!(parse(&json!({"messages": [], "tools": []})).is_ok());
+        assert!(parse(&json!({"messages": [], "tools": null})).is_ok());
     }
 }

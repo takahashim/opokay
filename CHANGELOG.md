@@ -2,6 +2,12 @@
 
 What changed, for somebody deciding whether to upgrade.
 
+## Unreleased
+
+- `opokay serve` refuses a request that offers `tools` (or the older `functions`) with a 400, as
+  it does a message of role `tool`. It used to ignore them and answer in plain text, as if no
+  tool had been offered. `tools: []` and `null` are still taken as none.
+
 ## 0.1.3 - 2026-12-06
 
 - Llama 3 checkpoints load and run, from a Hugging Face directory or a GGUF file, and

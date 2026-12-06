@@ -61,7 +61,7 @@ cache from the documents' longest prompt (and how many run side by side).
 The server takes `messages`, `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
 `presence_penalty`, `seed` and `reasoning_effort` (`none` turns thinking off), returns the thinking as
 `reasoning_content`, runs several requests at once, and reuses the state of a conversation's previous
-turn (`usage.prompt_tokens_details.cached_tokens`). Tools and images are not supported.
+turn (`usage.prompt_tokens_details.cached_tokens`). Tools and images are not supported: a request that offers `tools` is refused with a 400.
 
 ## Crates
 

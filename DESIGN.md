@@ -422,7 +422,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と
   `chat_template_kwargs.enable_thinking`)。推論は `reasoning_content` で返す。`usage.prompt_tokens_details.cached_tokens` は
   スナップショットから使ったトークン数。`GET /v1/models`、`GET /health`。モデルとエンジンは専用のスレッドが持ち、要求とトークンは
-  チャンネルで渡す。クライアントが切れると打ち切る。ツール呼び出し、画像、`stop` (文字列) は未対応。
+  チャンネルで渡す。クライアントが切れると打ち切る。ツール呼び出し、画像、`stop` (文字列) は未対応 (`tools` と `functions` を渡された要求は 400 で断る。黙って無視すると、ツールを渡したつもりのクライアントに普通の文章を返してしまうため。`tools: []` と `null` は無しとして通す)。
 
 ## 7. 検証と計測
 
