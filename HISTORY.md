@@ -3880,3 +3880,7 @@ Qwen4-35B-A3B の GGUF (`blk.40.*` と `blk.40.nextn.*`) に入っている MTP 
 
 **`reasoning_effort` の直し**: Qwen4 のテンプレートは effort を `xhigh` / `high` / `low` / `off` と言うが、サーバは `high` も指定なしも `Effort::XHigh` にして、Qwen4 では `xhigh` で描画していた (指定なしの既定は `high`)。`Effort::Auto` (指定なし。Qwen3.5 は従来どおり xhigh の指示、Qwen4 は `high`) を足し、`ChatOptions` の既定と、サーバの `"high"` と `FromStr` の `"high"` をそれにした。`"xhigh"` は `XHigh` (Qwen4 は `xhigh`)。HF との照合 (16 通り) は通ったまま。
 
+**デコードの小さいカーネル (同じ日、効かなかった試み)**: `OPOKAY_PROFILE=2` では、デコードの 1 ステップ (46 ms) のうち GEMV でないカーネルが合わせて約 6 ms (約 10%): `qw_recurrence` 61 us x 30 層、`q4_group_norm` 14 us x 80、`moe_route` 15 us x 40、`q4_hc_*` 数 us x 数百、など。`OPOKAY_ABLATE` で飛ばす測定は、値が壊れて下流のルーティングが変わる (`qw_l2norm` は 0.1 ms 未満なのに 3 ms 縮んだ) ので、小さいカーネルの重さの測定には使えない。`q4_group_norm` を 16 値 / レーンで 1 回の読みにしても 14.4 us/call のまま (起動の固定の遅延が支配している) で、デコードは 46.3 ms から変わらなかったので戻した。デコードは 1 ステップ約 2.9 GB (見積もり) の重みを 46 ms で読む (約 63 GB/s、床の見積もり約 37 ms の 8 割) ので、残るのは GEMV の帯域の近くと小さいカーネルの数 (1 ステップ約 1,500 ディスパッチ) で、融合でディスパッチを減らす以外に手がない。
+
+**プリフィルの `q4_group_norm` + 量子化の融合**は見送った: 量子化カーネルは 4 行ずつの交互配置と 128 行のタイル詰めのレイアウトで面を書くので、`group_norm` の中に同じ書き方を写すのは、見積もり 2〜3% に対して危険が大きい。
+
