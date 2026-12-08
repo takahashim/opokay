@@ -808,4 +808,42 @@ mod tests {
         }
         assert_eq!(n, 8);
     }
+
+    /// Llama 3.1 8B Instruct's template as jinja2 renders it with `date_string` fixed
+    /// (`tests/golden/llama31_chat.jsonl`, `gen_chat_llama31.py`), the knowledge date read from the
+    /// template (`llama31_template.jinja`) as a checkpoint's load does.
+    #[test]
+    fn llama31_template_matches_jinja() {
+        let template = include_str!("../../../tests/golden/llama31_template.jinja");
+        let knowledge = llama_knowledge_date(template).expect("the knowledge date of the template");
+        assert_eq!(knowledge, "December 2023");
+        assert_eq!(llama_default_system(template), None);
+        let golden = include_str!("../../../tests/golden/llama31_chat.jsonl");
+        let mut n = 0;
+        for line in golden.lines() {
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            let messages: Vec<Message> = c["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    let content = m["content"].as_str().unwrap();
+                    match m["role"].as_str().unwrap() {
+                        "system" => Message::system(content),
+                        "user" => Message::user(content),
+                        _ => Message::assistant(content),
+                    }
+                })
+                .collect();
+            let opts = ChatOptions {
+                format: Format::Llama { knowledge: Some(knowledge), default_system: None },
+                add_generation_prompt: c["add_generation_prompt"].as_bool().unwrap(),
+                today: Some("05 Dec 2026".into()),
+                ..Default::default()
+            };
+            assert_eq!(render(&messages, &opts).unwrap(), c["text"].as_str().unwrap(), "{}", c["messages"]);
+            n += 1;
+        }
+        assert_eq!(n, 8);
+    }
 }
