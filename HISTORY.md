@@ -3902,3 +3902,28 @@ Llama-3.1-Swallow-8B-Instruct-v0.5 (tokyotech-llm) の `config.json`、`generati
 テンプレートは違う: 「Cutting Knowledge Date」の見出しがなく、system の turn を必ず出し (会話に system がなければ「あなたは誠実で優秀な日本人のアシスタントです。」)、最初のメッセージの前にも `<|begin_of_text|>` を付ける (`loop.index0 == 0` で `bos_token + content`、BOS が 2 つになる)。opokay の 2 つの形 (3.0 風 / 3.1 風) のどちらでも合わず、そのままでは system のない形で動いていた。
 `Format::Llama` / `Family::Llama` に `default_system` を足し (`llama_default_system`: テンプレートに `bos_token + content` と `system_message = '…'` があるものだけ)、`render_llama` が Swallow の形を出す。jinja2 でテンプレートそのものを描画した 8 会話 (system の前後の空白、system なし、複数ターン、`add_generation_prompt` なし、途中の system) と 8 つとも一字一句同じ (`swallow_template_matches_jinja`)。重みを使った確認 (変換、perplexity、greedy) は未。
 
+### 8.131 Llama-3.1-8B-Instruct を確かめる (2026-12-09)
+
+unsloth/Llama-3.1-8B-Instruct (HF の bf16、4 ファイル 約 16 GB)。32 層、hidden 4096、32 / 8 ヘッド、`llama3` scaling の factor 8、`tie_word_embeddings: false`。コードは変えていない (読めた、動いた)。
+
+- **変換** (`opokay convert --outtype f16` 25 秒、q8_0 13 秒): llama.cpp の `convert_hf_to_gguf.py` (`~/git/llama.cpp`) と `scripts/diff_gguf.py` で、292 テンソルのうち 291 がバイト単位で同じ。違うのは `rope_freqs.weight` の 64 要素中 4 つ (相対 2e-7 以下)。
+  f64 の式の値を f32 に丸めたものと比べると、opokay は 64 / 64 が一致 (最大誤差 4.9e-8)、llama.cpp は 60 / 64 (最大 1.9e-7、f32 で計算するため)。llama.cpp だけが書くキーは 8.117 と同じ。
+- **チャットテンプレート**: jinja2 で描画した 8 会話 (system の前後の空白、system なし、複数ターン、途中の system) と一字一句同じ (`llama31_template_matches_jinja`、`tests/golden/gen_chat_llama31.py`)。
+- **perplexity** (`qwen_ppl`、512 のチャンク、英語 `en.txt` 1,020 予測、日本語 `ja.txt` 11,220 予測):
+
+  | | 英語 | 日本語 |
+  |---|---|---|
+  | HF transformers f32 (CPU) | 5.3458 | 21.5385 |
+  | opokay の f32 経路 (HF のディレクトリ) | 5.3459 | 21.5388 |
+  | opokay の GPU 既定 (HF のディレクトリ) | 5.3459 | 21.5890 (+0.23%) |
+  | opokay の GPU 既定 (f16 / Q8_0 の GGUF) | 5.3444 / 5.3455 | 21.5865 / 21.5816 |
+  | opokay の GPU、`--gemm coop` (half のタイル) | — | 21.5709 (+0.15%) |
+  | llama.cpp (Vulkan、f16 の GGUF、既定) | 5.3660 (+0.38%) | 21.6043 (+0.30%) |
+  | llama.cpp、`GGML_VK_DISABLE_F16=1` | 5.3462 | 21.5385 |
+
+  opokay の f32 経路は HF と 4 桁以上で一致。GPU 既定の日本語の +0.23% は int8 のプリフィル GEMM の分 (`--gemm coop` で縮み、f32 経路で消える。8.117 の 3B は +0.10%)。
+  llama.cpp の差は Vulkan のシェーダの f16 の演算が原因: `GGML_VK_DISABLE_F16=1` だけで HF の値に戻る (英語 5.3462、日本語 21.5385)。
+  KV を f32 にしても (`-ctk f32 -ctv f32`、`-fa off` で 5.3892)、flash attention の有無 (`-fa off` 5.3970、`-fa on` 5.3660) でも直らず、`GGML_VK_DISABLE_COOPMAT=1` は 5.3772 で一部だけ。
+  (`-fa off` が悪化するのは、flash attention でない経路のほうが f16 の丸めを多く通るためと見るが、確かめていない。)
+- **速さ** (GPU 既定、プリフィル): 8B の f16 / bf16 で約 290 tok/s (`qwen_ppl`)、f32 経路は約 100、`--gemm coop` は約 131 tok/s。
+
