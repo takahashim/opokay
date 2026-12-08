@@ -88,7 +88,8 @@ impl Format {
         match &cfg.family {
             crate::Family::Gemma4(g) => Format::Gemma4 { empty_thought: g.empty_thought },
             crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
-            crate::Family::Qwen35(_) => Format::Qwen,
+            // (Qwen4's template is not checked against HF's yet: Qwen3.5's is a stand-in)
+            crate::Family::Qwen35(_) | crate::Family::Qwen4(_) => Format::Qwen,
             crate::Family::Llama { knowledge, .. } => Format::Llama { knowledge: *knowledge },
         }
     }

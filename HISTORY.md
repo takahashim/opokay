@@ -3664,3 +3664,46 @@ HISTORY 8.55 の 35B-A3B と Gemma 26B-A4B (1 冊 約 2.5 分) の 8〜10 倍。
 
 **確かめていないこと**: Llama 3.1 の 8B (テンプレートと長い文脈、rope scaling の factor 8)、K 量子化の Llama (この環境の llama.cpp のビルドに `llama-quantize` がない。bartowski などの 3B の Q4_K_M を
 落とせば確かめられる、約 2 GB)、Mac。
+
+### 8.118 Qwen4-35B-A3B の CPU 参照実装 (HF のチェックポイントの形、極小モデルで HF と一致、2026-12-08)
+
+Qwen4-35B-A3B (HF `qwen4_moe`、GGUF `qwen4exp`、2026-12-03 公開) を足す第 1 段階。CPU の参照実装を極小の乱数モデルで HF と照合した。**実物の重みでは動かしていない**
+(GGUF は約 35 GB、読み込みと GPU はこの先)。
+
+**構造** (HF の `modeling_qwen4_moe.py` を GitHub の main から取って読んだ。実物の `config.json` と GGUF のメタデータで値を確かめた): 40 層 (DeltaNet 30、attention 10)、hidden 2048、256 エキスパートの MoE (上位 8 個、
+共有エキスパートあり、qwen35moe と同じ)。違いは次の 4 つ。
+- **Hyper-connections**: 残差が `hc = 4` 本。層ごとに 2 回 (mixer の前と MoE の前)、4 本を grouped RMSNorm (各本 2048 値、重みは `1 + w`) してから、低ランク (256) の積で作るゲートで重みづけて平均した値を
+  ブロックの入力にし、ブロックの出力は本ごとの係数 `2 * sigmoid(inject · normed / hc)` で各本に足し戻す。最後は同じ形の混合器 (inject なし) が出力 norm の代わりになる (`output_norm` は無い)。
+- **QSA indexer** (attention 層): 4 位置ずつの群 (`ratio`) の生キー (indexer の K、128 次元) の平均を RMS norm し、群の先頭の位置で RoPE したものを群の鍵にする。クエリ (4 ヘッド) は鍵とのスコア
+  `Σ_h relu(q_h · k_g) / sqrt(128)` で、手前の完成した群のうち上位 `budget / ratio` (2048 / 4 = 512) 群と、いまの群の途中の位置だけに attend する。**2,048 位置までは全位置を選ぶので、普通の因果 attention と同じ。**
+- **PLE** (層 1 だけ): トークンの 3-gram のハッシュ (splitmix64 と素数で決まる掛け率、EOS で文脈が切れる) で 16 ヘッドの表の行を引き、その特徴が 4 本の残差を `sqrt(|g|) * sign(g)` のゲートで調整し、
+  dilation 3 の因果 conv (kernel 4、silu) が足される。表は 128 次元 × 1.6 億行 (GGUF では 2 つ目のファイル、11.5 GB の IQ4_NL)。
+- DeltaNet の出力 norm のゲートが silu でなく sigmoid、norm の重みはすべて `1 + w`。mrope は、テキストでは 3 つの位置が同じなので通常の RoPE (64 次元、NeoX 型)。
+
+**実装**: `Family::Qwen4(Qwen4)`、`Config::from_hf_qwen4` (`qwen4_moe` と `qwen4_moe_text`、`full_attention` と `indexed_attention` の両方を読む)、`Ple::derive` (HF が設定から導く表の配置とハッシュの定数)。バックエンドは
+`Qwen4Ops` (`repeat_cols`、`hc_mix`、`hc_combine`、`ple`、`indexed_attention`。既定は断る、GPU は実装なし)、`Model` は `model/qwen4.rs` の `layers`。CPU の実装は `cpu_qwen4.rs`。
+状態は DeltaNet の slot に PLE の conv 9 行と直前 2 トークン、KV の arena の slot ごとに indexer の生キー (`Store::ik`) を持つ (KV のページと一緒にコピーされる)。群の鍵は生キーから毎回作る (参照実装)。
+`opokay-core` の `Weights` は I64 のテンソル (HF が重みと一緒に保存するハッシュの定数) を読み飛ばす。
+
+**照合**: `tests/golden/gen_qwen4_tiny.py` が極小モデル (4 層、hidden 64、DeltaNet 3 層と attention 1 層、層 1 に PLE、予算 8 トークン、ratio 4、乱数の重みで norm も乱数) を実物のチェックポイントと
+同じ名前と形 (`model.language_model.*`、エキスパートは 3D、表は 1 枚) で書き、HF (transformers 5.28.dev、f32、CPU) の各層の出力 (4 本の残差すべて) と 40 トークンの logits を `golden.json` に出す
+(トークン 17 は EOS で、n-gram の文脈が切れる。attention は位置 12 から選ばれた群だけになる)。`crates/opokay-model/tests/qwen4.rs`:
+- `matches_hf`: 層ごとの出力の誤差 4.5e-7、4.3e-7、1.0e-6、6.3e-7、logits 9.6e-7 (最大値に対する比)。
+- `pieces_match_one_pass`: 一括、13 + 1 + 1 + 5 + 20、1 トークンずつ 40 回、3 + 14 + 2 + 21 のどれでも logits が 9.6e-7 で同じ (DeltaNet と PLE の状態、indexer の鍵が持ち越される)。
+- `ple_constants_of_the_real_model`: **実物の規模** (語彙 248,320、基底 1,000 万、seed 1234) で `Ple::derive` が GGUF の `qwen4exp.ple.*` と一致 (掛け率 3 つ、先頭の 4 ヘッドのオフセットと素数、表が 1.6 億行)。
+- テストが効いていることの確認 (変えて落ちるか): indexer が全群を選ぶ → 層 3 が 3.7e-1 で落ちる。EOS の文脈切断を外す → 層 1 が 3.0e-1。PLE を飛ばす → 層 1 が 1.1。
+- 既存への影響: `cargo test --workspace` と `-p opokay-model -- --ignored` の golden (Qwen3.5-0.8B) が通る。`RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets` も通る。
+  (`llama_cpp_vocab` の 3 件は `OPOKAY_LLAMA_CPP_MODELS` が要るので、この変更の前から落ちる。)
+
+**実物の GGUF の形** (unsloth/Qwen4-35B-A3B-GGUF の UD-Q4_K_M の先頭 64 MB を HTTP の Range で取ってヘッダを読んだ。全体は落としていない。次の段階の入力):
+- `general.architecture = qwen4exp`、`block_count = 41` (40 + MTP 1)、`rope.dimension_sections = [11, 11, 10, 0]`、`attention.recurrent_layers` (真偽の配列)、`attention.compress_ratios` (attention の層に 4、MTP も 4)、
+  `ple.layers = [1]` (0 始まり)、`ple.head_offsets` / `head_vocab_sizes` / `layer_multipliers` はメタデータにある。tokenizer は `gpt2`、pre-tokenizer は `qwen4` (qwen35 とは別)。
+- 融合したテンソル: `hc_*_down_inject [8192, 260]` (down 256 行の後に inject 4 行)、`attn_qkv_gate [2048, 12288]` (qkv 8192 行の後に z 4096 行)、`ssm_beta_alpha [2048, 64]` (b の後に a、HF の `ba` と同じ並び)。
+  indexer は `indexer.q_proj [2048, 512]` と `k_proj [2048, 128]` に分かれ (HF は 1 つ)、エキスパートは `ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps` に分かれている。`ffn_gate_inp_shexp` は 1 次元。
+- 型: エキスパートの gate / up は IQ4_XS (23)、down は Q5_K (13)、hc・attention・DeltaNet は Q8_0、`ple_key` / `ple_value` / indexer は BF16、`ple_conv1d` は F16。出力は Q8_0、埋め込みは Q5_K。
+- 表 `per_layer_token_embd.weight` は 2 つ目のファイルにある (`split.count = 2`)。opokay の `Gguf::open` は分割ファイルをまだ読めない。MTP 層はブロック 40 (`blk.40.nextn.*`)。
+- GGUF の norm 重みは `1 + w` を畳み込み済みと llama.cpp が書いている (`s.norm` が 1 を引く) が、indexer と PLE の norm も同じかは実物で確かめる。
+
+**まだないこと**: 実物の GGUF の読み込み (分割ファイル、行の切り出し、`from_gguf`)、tokenizer の pre-tokenizer `qwen4`、チャットテンプレート (`Format::of` は Qwen3.5 のものを仮に使う、HF と未照合)、
+GPU (`Qwen4Ops` の既定が断る)、MTP、投機と rollback (PLE の状態と indexer の鍵は `restore_checkpoint` で戻らない)、2,048 位置を超える文脈での実物との照合 (極小モデルの予算 8 でしか選択を確かめていない)、
+`indexed_attention` と PLE の速さ (群の鍵を毎回作り直す)。

@@ -4,7 +4,8 @@
 use anyhow::{Result, ensure};
 use opokay_core::{PAGE, Quant, TensorRef};
 use opokay_model::{
-    Act, AttnSpec, Config, DeltaNetWeights, GemmaOps, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
+    Act, AttnSpec, Config, DeltaNetWeights, GemmaOps, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, Qwen4Ops, QwenOps,
+    VOrder,
 };
 
 use super::attention::{self, Prefill};
@@ -797,6 +798,10 @@ impl QwenOps for QwenGpu {
         self.gpu.to_host2(a, b)
     }
 }
+
+/// (Qwen4 runs on the CPU only for now: its hyper-connections, PLE layer and indexer are not kernels yet,
+/// and the defaults refuse it when the model is loaded)
+impl Qwen4Ops for QwenGpu {}
 
 impl GemmaOps for QwenGpu {
     fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {

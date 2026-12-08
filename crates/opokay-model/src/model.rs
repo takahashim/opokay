@@ -20,6 +20,7 @@ use crate::sampler::Draft;
 
 mod head;
 mod load;
+mod qwen4;
 mod seqs;
 
 pub use head::CANDIDATES;
@@ -176,6 +177,8 @@ pub struct Model<B: Backend> {
     embed_scale: f32,
     /// Gemma 4 E2B, E4B.
     per_layer: Option<PerLayerInputs<B::Weight>>,
+    /// Qwen4's layers (`layers` is then empty).
+    q4: Option<qwen4::Q4Weights<B::Weight>>,
 }
 
 /// A sequence: its KV pages and its DeltaNet state slot. Give it back with
@@ -998,6 +1001,7 @@ impl<B: Backend> Model<B> {
     ) -> Result<PassOut<B::Tensor>> {
         let PassOpts { trace, keep_h, ckpt } = opts;
         let eps = self.cfg.rms_norm_eps;
+        let q4 = self.q4.is_some();
         let seqs: Vec<_> = items.iter().map(|(st, ids)| (st.seq, *ids)).collect();
         let rows = self.pool.append(&mut self.backend, &mut self.store, &seqs)?;
         let slot = items.iter().flat_map(|(st, ids)| std::iter::repeat_n(st.slot, ids.len())).collect();
@@ -1049,6 +1053,9 @@ impl<B: Backend> Model<B> {
                 }
                 pruned = true;
             }
+        } else if let Some(w) = &self.q4 {
+            let hc = self.cfg.qwen4().map_or(1, |q| q.hc);
+            x = qwen4::layers(b, &mut self.store, w, hc, x, eps, trace.then_some(&mut hidden));
         } else {
             let mut n = b.rmsnorm(&x, &self.layers[0].in_norm, eps);
             let (mut lin, mut full) = (0, 0);
@@ -1110,7 +1117,8 @@ impl<B: Backend> Model<B> {
         };
         let out = &out[..];
         if trace || keep_h {
-            let xn = b.rmsnorm(&x, &self.final_norm, eps);
+            // (Qwen4's last hyper-connection has normed `x` already)
+            let xn = if q4 { x } else { b.rmsnorm(&x, &self.final_norm, eps) };
             if trace {
                 hidden.push(b.to_host(&xn));
             }
@@ -1124,11 +1132,14 @@ impl<B: Backend> Model<B> {
             };
             return Ok((logits, hidden, keep_h.then_some(xn)));
         }
-        let xn = if out == all {
-            b.rmsnorm(&x, &self.final_norm, eps)
-        } else {
-            let sel = b.select_rows(&x, out);
-            b.rmsnorm(&sel, &self.final_norm, eps)
+        let xn = match (q4, out == all) {
+            (true, true) => x,
+            (true, false) => b.select_rows(&x, out),
+            (false, true) => b.rmsnorm(&x, &self.final_norm, eps),
+            (false, false) => {
+                let sel = b.select_rows(&x, out);
+                b.rmsnorm(&sel, &self.final_norm, eps)
+            }
         };
         Ok((self.head.logits(b, &xn), hidden, None))
     }

@@ -98,6 +98,8 @@ pub struct DeltaNetWeights<W> {
     pub dt_bias: W,
     /// The gated RMSNorm's weight, `[v_dim]` (used as it is, without the `1 +`).
     pub norm: W,
+    /// The gated RMSNorm gates with `sigmoid(z)` (Qwen4) rather than `silu(z)`.
+    pub sigmoid_gate: bool,
 }
 
 /// The operations of the qwen35 forward pass. Every op may be recorded and run later;
@@ -369,7 +371,110 @@ pub trait GemmaOps: QwenOps {
     ) -> Self::Tensor;
 }
 
-/// What [`crate::Model`] runs on: [`QwenOps`] and [`GemmaOps`] (every backend implements both).
-pub trait Backend: GemmaOps {}
+/// One of Qwen4's hyper-connections (HF's `Qwen4MoeTextGatedResidual`): the layer's input is `hc`
+/// residual streams of `hidden` values side by side. It norms the streams (each, with the
+/// weight `norm`), weighs them by a gate that a low-rank product of all of them gives, and takes
+/// their mean as the block's input; `inject` says how much of the block's output each stream
+/// gets back.
+pub struct HcWeights<W> {
+    /// `[hc * hidden]`: the RMSNorm's weight, used as `1 + w` (each stream's `hidden` values).
+    pub norm: W,
+    /// `[lowrank, hc * hidden]`
+    pub down: W,
+    /// `[hc * hidden, lowrank]`
+    pub up: W,
+    /// `[hc, hc * hidden]`; not in the last one, which only mixes the streams for the output.
+    pub inject: Option<W>,
+    pub hc: usize,
+}
 
-impl<T: GemmaOps> Backend for T {}
+/// A Qwen4 attention layer's indexer (HF's `Qwen4MoeTextQSAIndexer`).
+pub struct IndexerWeights<W> {
+    /// `[(heads + 1) * dim, hidden]`: the rows of the `heads` query heads, then of the key.
+    pub qk: W,
+    /// The query heads' and the key's norm weights, `[dim]` (used as `1 + w`).
+    pub q_norm: W,
+    pub k_norm: W,
+}
+
+/// Qwen4's PLE layer (HF's `Qwen4MoeTextPLELayer`): [`crate::config::Ple`] says its shape.
+pub struct PleWeights<W> {
+    /// The table of hashed n-gram embeddings `[rows, row_dim]`.
+    pub table: W,
+    /// `[hc * hidden, embed_dim]` and `[hidden, embed_dim]`
+    pub key: W,
+    pub value: W,
+    /// `[hc * hidden]`, used as `1 + w`.
+    pub norm_key: W,
+    pub norm_query: W,
+    pub norm_conv: W,
+    /// The depthwise convolution's, `[hc * hidden, kernel]`.
+    pub conv: W,
+}
+
+/// The operations only Qwen4 uses. A backend that cannot run it leaves the defaults, which
+/// refuse (`qwen4` false).
+pub trait Qwen4Ops: QwenOps {
+    /// The backend runs Qwen4.
+    fn qwen4(&self) -> bool {
+        false
+    }
+    /// The PLE table `[rows, row_dim]`, whose rows [`Qwen4Ops::ple`] picks (a large one, read
+    /// from the file as it is).
+    fn load_table(&mut self, t: &TensorRef) -> Result<Self::Weight> {
+        self.load_matrix(t)
+    }
+    /// Every row of `x` `n` times, one after another: `[rows, n * cols]`.
+    fn repeat_cols(&mut self, _x: &Self::Tensor, _n: usize) -> Self::Tensor {
+        unimplemented!("Qwen4 is not supported on this backend")
+    }
+    /// The mean of the streams of `x` `[rows, hc * hidden]` gated by `w`'s gate, `[rows, hidden]`,
+    /// and with `w.inject` how much of the block's output each stream gets, `[rows, hc]`:
+    /// `2 * sigmoid(inject · normed(x) / hc)`.
+    fn hc_mix(
+        &mut self,
+        _x: &Self::Tensor,
+        _w: &HcWeights<Self::Weight>,
+        _eps: f32,
+    ) -> (Self::Tensor, Option<Self::Tensor>) {
+        unimplemented!("Qwen4 is not supported on this backend")
+    }
+    /// `res + y * inject` per stream: stream `s` of row `r` gets `y[r] * inject[r, s]` added
+    /// (`res` `[rows, hc * hidden]`, `y` `[rows, hidden]`, `inject` `[rows, hc]`).
+    fn hc_combine(&mut self, _res: &Self::Tensor, _y: &Self::Tensor, _inject: &Self::Tensor) -> Self::Tensor {
+        unimplemented!("Qwen4 is not supported on this backend")
+    }
+    /// `res` plus what the PLE layer adds to it (the state of the rows' sequences is updated).
+    fn ple(
+        &mut self,
+        _store: &mut Self::Store,
+        _w: &PleWeights<Self::Weight>,
+        _res: &Self::Tensor,
+        _eps: f32,
+    ) -> Self::Tensor {
+        unimplemented!("Qwen4 is not supported on this backend")
+    }
+    /// [`QwenOps::gated_attention`] where each query attends only to the keys its indexer picks:
+    /// `iqk` is `[rows, (heads + 1) * dim]` (the layer's input times the indexer's `qk`). The
+    /// rows' raw indexer keys are kept with their K and V.
+    #[allow(clippy::too_many_arguments)]
+    fn indexed_attention(
+        &mut self,
+        _store: &mut Self::Store,
+        _full: usize,
+        _q: &Self::Tensor,
+        _k: &Self::Tensor,
+        _v: &Self::Tensor,
+        _q_norm: &Self::Weight,
+        _k_norm: &Self::Weight,
+        _idx: &IndexerWeights<Self::Weight>,
+        _iqk: &Self::Tensor,
+    ) -> Self::Tensor {
+        unimplemented!("Qwen4 is not supported on this backend")
+    }
+}
+
+/// What [`crate::Model`] runs on: [`QwenOps`], [`GemmaOps`] and [`Qwen4Ops`] (every backend implements all).
+pub trait Backend: GemmaOps + Qwen4Ops {}
+
+impl<T: GemmaOps + Qwen4Ops> Backend for T {}

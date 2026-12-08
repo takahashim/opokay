@@ -119,6 +119,157 @@ impl DeltaNet {
     }
 }
 
+/// What Qwen4 (`qwen4_moe`, GGUF `qwen4exp`) has besides the fields of [`Config`]: Qwen3.5's
+/// layers (Gated DeltaNet, with a sigmoid output gate; gated attention) and mixture of experts,
+/// in a residual stream that is `hc` streams wide (hyper-connections), whose attention layers
+/// attend only to the keys a small indexer picks (QSA), and a layer whose input gets hashed
+/// n-gram features of the tokens (PLE).
+#[derive(Debug, Clone)]
+pub struct Qwen4 {
+    /// The DeltaNet layers' shape.
+    pub delta: DeltaNet,
+    /// The DeltaNet layers' output norm gates with `sigmoid` (Qwen3.5's: `silu`).
+    pub sigmoid_gate: bool,
+    /// Residual streams, and the width of the low-rank mixing of each hyper-connection.
+    pub hc: usize,
+    pub hc_lowrank: usize,
+    /// QSA indexer of an attention layer: `idx_heads` query heads and one key of `idx_dim`.
+    /// Keys are scored in groups of `ratio` positions, and a query attends to the `budget / ratio`
+    /// best groups of the complete ones before it and to the positions of the group it is in.
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub budget: usize,
+    pub ratio: usize,
+    pub ple: Option<Ple>,
+}
+
+/// Qwen4's PLE: the n-gram hash of the tokens (HF's `Qwen4MoeTextNGramEmbedding`) that picks rows of
+/// a table, whose features gate the layer's streams.
+#[derive(Debug, Clone)]
+pub struct Ple {
+    /// The (linear-attention) layer whose input it changes.
+    pub layer: usize,
+    /// Width of the table's rows together: `heads * row_dim`.
+    pub embed_dim: usize,
+    pub ngram: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    /// The token that ends a segment: the context before it is not looked at.
+    pub eos: u32,
+    /// `ngram` multipliers of the hash.
+    pub multipliers: Vec<i64>,
+    /// Per head (`(ngram - 1) * heads_per_ngram` of them): its first row in the table, and its
+    /// number of rows (a prime).
+    pub head_offsets: Vec<usize>,
+    pub head_vocab: Vec<usize>,
+}
+
+impl Ple {
+    /// Heads of the table: one per (n-gram length from 2 up, `heads_per_ngram`).
+    pub fn heads(&self) -> usize {
+        (self.ngram - 1) * self.heads_per_ngram
+    }
+
+    /// Values of a table row.
+    pub fn row_dim(&self) -> usize {
+        self.embed_dim / self.heads()
+    }
+
+    /// Rows of the table.
+    pub fn rows(&self) -> usize {
+        self.head_offsets.last().map_or(0, |o| o + self.head_vocab.last().unwrap())
+    }
+
+    /// The rows of the table (one per head) that the token at `hist[at]` picks, `hist` being the tokens
+    /// of the segment's history ahead of it (an earlier token that ends a segment, `eos`, cuts the context).
+    pub fn rows_of(&self, hist: &[u32], at: usize) -> Vec<usize> {
+        let tok = |shift: usize| -> i64 {
+            // (a token `shift` back, if no segment ends between it and this one)
+            if shift == 0 {
+                return hist[at] as i64;
+            }
+            if at < shift || hist[at - shift..at].contains(&self.eos) {
+                return self.eos as i64;
+            }
+            hist[at - shift] as i64
+        };
+        let shifted: Vec<i64> = (0..self.ngram).map(tok).collect();
+        let mut rows = Vec::with_capacity(self.heads());
+        for n in 2..=self.ngram {
+            let mut mixed = shifted[0].wrapping_mul(self.multipliers[0]);
+            for (p, &t) in shifted.iter().enumerate().take(n).skip(1) {
+                mixed ^= t.wrapping_mul(self.multipliers[p]);
+            }
+            for h in 0..self.heads_per_ngram {
+                let head = (n - 2) * self.heads_per_ngram + h;
+                rows.push(self.head_offsets[head] + mixed.rem_euclid(self.head_vocab[head] as i64) as usize);
+            }
+        }
+        rows
+    }
+}
+
+fn splitmix64(v: u64) -> u64 {
+    let v = v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^ (v >> 31)
+}
+
+fn is_prime(v: u64) -> bool {
+    v >= 2
+        && (v == 2
+            || (!v.is_multiple_of(2) && (3..).step_by(2).take_while(|d| d * d <= v).all(|d| !v.is_multiple_of(d))))
+}
+
+/// The `count`-th prime after `start`.
+fn nth_prime_after(start: u64, count: u64) -> u64 {
+    let mut p = start;
+    for _ in 0..count {
+        p += 1;
+        while !is_prime(p) {
+            p += 1;
+        }
+    }
+    p
+}
+
+impl Ple {
+    /// The table's layout and the hash's constants as HF derives them from the configuration
+    /// (`seed`, the vocabulary, the n-gram sizes), for the `index`-th PLE layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive(
+        layer: usize,
+        index: u64,
+        embed_dim: usize,
+        ngram: usize,
+        heads_per_ngram: usize,
+        conv_kernel: usize,
+        vocab: usize,
+        vocab_base: u64,
+        seed: u64,
+        eos: u32,
+    ) -> Self {
+        let heads = (ngram - 1) * heads_per_ngram;
+        let (mut head_offsets, mut head_vocab, mut total) = (Vec::new(), Vec::new(), 0usize);
+        for h in 0..heads as u64 {
+            let size = nth_prime_after(vocab_base - 1, index * heads as u64 + h + 1) as usize;
+            head_offsets.push(total);
+            head_vocab.push(size);
+            total += size;
+        }
+        let bound = (((1u64 << 63) - 1) / (vocab as u64).max(1) / 2).max(1);
+        let base_seed = seed.wrapping_add(10007u64.wrapping_mul(index));
+        let multipliers = (0..ngram as u64)
+            .map(|i| {
+                let value = base_seed.wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1));
+                (2 * (splitmix64(value) % bound) + 1) as i64
+            })
+            .collect();
+        Ple { layer, embed_dim, ngram, heads_per_ngram, conv_kernel, eos, multipliers, head_offsets, head_vocab }
+    }
+}
+
 /// The chat template of the checkpoint in `dir`: `tokenizer_config.json`'s `chat_template` (a
 /// string, or the one named `default` of a list), or else `chat_template.jinja`.
 fn hf_chat_template(dir: &Path) -> Option<String> {
@@ -157,6 +308,8 @@ pub enum Family {
     Llama { rope_factors: Vec<f32>, knowledge: Option<&'static str> },
     /// Gemma 4.
     Gemma4(Gemma4),
+    /// Qwen4 (`qwen4_moe`).
+    Qwen4(Qwen4),
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +342,15 @@ impl Config {
     pub fn deltanet(&self) -> Option<&DeltaNet> {
         match &self.family {
             Family::Qwen35(d) => Some(d),
+            Family::Qwen4(q) => Some(&q.delta),
+            _ => None,
+        }
+    }
+
+    /// What Qwen4 has besides the common fields.
+    pub fn qwen4(&self) -> Option<&Qwen4> {
+        match &self.family {
+            Family::Qwen4(q) => Some(q),
             _ => None,
         }
     }
@@ -252,6 +414,14 @@ impl Config {
         if let Some(m) = self.moe {
             ensure!(m.used >= 1 && m.used <= m.experts, "bad expert counts {m:?}");
         }
+        if let Some(q) = self.qwen4() {
+            ensure!(q.hc >= 2, "hyper-connections need at least 2 streams");
+            ensure!(
+                q.ratio >= 2 && q.budget.is_multiple_of(q.ratio),
+                "the indexer's budget must be a multiple of its group size"
+            );
+            ensure!(self.rotary_dim <= q.idx_dim, "the indexer's keys are shorter than the rotated part");
+        }
         Ok(())
     }
 
@@ -286,6 +456,9 @@ impl Config {
         }
         if root.get("model_type").and_then(Value::as_str) == Some("llama") {
             return Self::from_hf_llama(&root);
+        }
+        if matches!(root.get("model_type").and_then(Value::as_str), Some("qwen4_moe" | "qwen4_moe_text")) {
+            return Self::from_hf_qwen4(&root);
         }
         let t = root.get("text_config").unwrap_or(&root);
         let u = |k: &str| -> Result<usize> {
@@ -336,6 +509,131 @@ impl Config {
                 v_order: VOrder::Grouped,
             }),
         };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// From the `config.json` of a `Qwen4MoeForConditionalGeneration` (its `text_config`) or of a text-only
+    /// Qwen4 model.
+    fn from_hf_qwen4(root: &Value) -> Result<Self> {
+        let t = root.get("text_config").unwrap_or(root);
+        let u = |k: &str| -> Result<usize> {
+            t.get(k).and_then(Value::as_u64).map(|v| v as usize).with_context(|| format!("config.json: {k} missing"))
+        };
+        let opt = |k: &str, d: usize| t.get(k).and_then(Value::as_u64).map_or(d, |v| v as usize);
+        let layers = t
+            .get("layer_types")
+            .and_then(Value::as_array)
+            .context("config.json: layer_types missing")?
+            .iter()
+            .map(|k| match k.as_str() {
+                Some("linear_attention") => Ok(LayerKind::Linear),
+                // (the checkpoint says `full_attention` of a layer that has an indexer, HF's class `indexed_attention`)
+                Some("full_attention" | "indexed_attention") => Ok(LayerKind::Full),
+                other => bail!("unknown layer type {other:?}"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(layers.len() == u("num_hidden_layers")?, "layer_types and num_hidden_layers differ");
+        if let Some(act) = t.get("hidden_act").and_then(Value::as_str) {
+            ensure!(act == "silu", "hidden_act {act:?} is not supported (expected silu)");
+        }
+        ensure!(!t.get("attention_bias").and_then(Value::as_bool).unwrap_or(false), "attention_bias is not supported");
+        ensure!(
+            t.get("norm_topk_prob").and_then(Value::as_bool).unwrap_or(true),
+            "norm_topk_prob false is not supported"
+        );
+        let rope = t.get("rope_parameters").context("config.json: rope_parameters missing")?;
+        let kind = rope.get("rope_type").and_then(Value::as_str).unwrap_or("default");
+        ensure!(kind == "default", "rope scaling {kind:?} is not supported");
+        let head_dim = u("head_dim")?;
+        let factor = rope.get("partial_rotary_factor").and_then(Value::as_f64).unwrap_or(1.0);
+        let gate = t.get("output_gate_type").and_then(Value::as_str).or(t.get("hidden_act").and_then(Value::as_str));
+        let sigmoid_gate = match gate.unwrap_or("silu") {
+            "sigmoid" => true,
+            "silu" => false,
+            other => bail!("output_gate_type {other:?} is not supported"),
+        };
+        let hidden = u("hidden_size")?;
+        let vocab = u("vocab_size")?;
+        let eos = match t.get("eos_token_id") {
+            Some(Value::Array(a)) => a.first().and_then(Value::as_u64),
+            Some(v) => v.as_u64(),
+            None => None,
+        };
+        let ids: Vec<usize> = t
+            .get("ple_layer_ids")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_u64().map(|v| v as usize)).collect())
+            .unwrap_or_default();
+        let mut ids = ids;
+        ids.sort_unstable();
+        ids.dedup();
+        ensure!(ids.len() <= 1, "more than one PLE layer is not supported");
+        let ple = match ids.first() {
+            None => None,
+            Some(&id) => {
+                ensure!(id >= 1 && id <= layers.len(), "PLE layer {id} out of range");
+                ensure!(layers[id - 1] == LayerKind::Linear, "the PLE layer must be a linear-attention one");
+                let ngram = opt("ngram_size", 3);
+                let heads_per = opt("heads_per_ngram", 8);
+                let embed_dim = opt("ple_embed_dim", hidden);
+                ensure!(ngram >= 2 && embed_dim.is_multiple_of((ngram - 1) * heads_per), "bad PLE shape");
+                Some(Ple::derive(
+                    id - 1,
+                    0,
+                    embed_dim,
+                    ngram,
+                    heads_per,
+                    opt("ple_conv_kernel_size", 4),
+                    vocab,
+                    opt("ngram_vocab_size_base", 20_000_000) as u64,
+                    opt("seed", 1234) as u64,
+                    eos.context("config.json: eos_token_id missing (the PLE needs it)")? as u32,
+                ))
+            }
+        };
+        let cfg = Config {
+            hidden_size: hidden,
+            intermediate_size: 0,
+            vocab_size: vocab,
+            rms_norm_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
+            layers,
+            num_heads: u("num_attention_heads")?,
+            num_kv_heads: u("num_key_value_heads")?,
+            head_dim,
+            rotary_dim: (head_dim as f64 * factor) as usize,
+            rope_theta: rope.get("rope_theta").and_then(Value::as_f64).context("rope_theta missing")?,
+            tie_embeddings: root
+                .get("tie_word_embeddings")
+                .or_else(|| t.get("tie_word_embeddings"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            moe: Some(Moe {
+                experts: u("num_experts")?,
+                used: u("num_experts_per_tok")?,
+                expert_ff: u("moe_intermediate_size")?,
+                shared_ff: u("shared_expert_intermediate_size")?,
+            }),
+            family: Family::Qwen4(Qwen4 {
+                delta: DeltaNet {
+                    k_heads: u("linear_num_key_heads")?,
+                    v_heads: u("linear_num_value_heads")?,
+                    k_dim: u("linear_key_head_dim")?,
+                    v_dim: u("linear_value_head_dim")?,
+                    conv_kernel: u("linear_conv_kernel_dim")?,
+                    v_order: VOrder::Grouped,
+                },
+                sigmoid_gate,
+                hc: u("hc_count")?,
+                hc_lowrank: u("hc_lowrank")?,
+                idx_heads: u("indexer_n_heads")?,
+                idx_dim: u("indexer_head_dim")?,
+                budget: u("indexer_budget")?,
+                ratio: u("indexer_compress_ratio")?,
+                ple,
+            }),
+        };
+        ensure!(opt("indexer_kv_heads", 1) == 1, "indexer_kv_heads other than 1 is not supported");
         cfg.validate()?;
         Ok(cfg)
     }

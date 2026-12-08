@@ -55,6 +55,7 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
   前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィルは llama.cpp より速い (512 で 542〜552 対
   531〜537 tok/s、4,096 で 532〜538 対 447〜466、HISTORY 8.99)、デコードは 89% (1 トークン 42.1 対 37.3 ms、HISTORY 8.97)。26B-A4B はこの Mac に
   載らないので、Gemma の経路を変えたら 780M で確かめる。
+- Qwen4-35B-A3B (`qwen4_moe` / GGUF `qwen4exp`、2026-12-03 公開、HISTORY 8.118): **CPU の参照実装だけ** (HF のチェックポイントの形、極小の乱数モデルで HF と 1e-6 台で一致、`cargo test --release -p opokay-model --test qwen4`)。実物の GGUF (本体 23.7 GB と n-gram の表 11.5 GB の 2 ファイル) の読み込み、GPU、チャットテンプレートは未。参照の HF 実装は transformers の main (venv は scratchpad の `tfmain`、消えたら `uv pip install git+https://github.com/huggingface/transformers.git torch`)。
 - Mac には llama.cpp が Homebrew で入っている (`llama-server`、`llama-bench`。照合は `/completion` に生のプロンプトと温度 0)。
 - 次の候補 (DESIGN §9): thinking の量の制御など。
 - 決定事項は DESIGN §9 (PLaMo は持たない、投機では seed の再現性は要らない、プリフィルの GEMM は int8、KV は f16 など)。

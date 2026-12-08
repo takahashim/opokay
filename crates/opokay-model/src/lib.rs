@@ -8,6 +8,7 @@ pub mod backend;
 pub mod chat;
 pub mod config;
 pub mod cpu;
+mod cpu_qwen4;
 pub mod drafts;
 pub mod engine;
 pub mod model;
@@ -16,9 +17,12 @@ pub mod repl;
 pub mod sampler;
 pub mod tokenizer;
 
-pub use backend::{Act, AttnSpec, Backend, DeltaNetWeights, GemmaOps, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps};
+pub use backend::{
+    Act, AttnSpec, Backend, DeltaNetWeights, GemmaOps, HcWeights, IndexerWeights, MAX_CHECKPOINTS, MoeWeights, Pass,
+    PleWeights, Qwen4Ops, QwenOps,
+};
 pub use chat::{ChatOptions, Effort, Format, Message, Role};
-pub use config::{Config, DeltaNet, Family, Gemma4, LayerKind, Moe, VOrder};
+pub use config::{Config, DeltaNet, Family, Gemma4, LayerKind, Moe, Ple, Qwen4, VOrder};
 pub use cpu::{Cpu, EmbeddingRows};
 pub use model::{Forward, Model, Options, Pending, SPEC_SEQS, SpecRound, Speculate, State, argmax};
 pub use sampler::{Draft, Sampler, SamplerConfig};

@@ -194,6 +194,9 @@ impl Weights {
                 Dtype::BF16 => GgmlType::Bf16,
                 Dtype::F32 => GgmlType::F32,
                 Dtype::F16 => GgmlType::F16,
+                // (index buffers a checkpoint keeps beside its weights, Qwen4's n-gram hash constants: they
+                // are derived from the configuration)
+                Dtype::I64 => continue,
                 other => bail!("{name}: dtype {other:?} is not supported (expected BF16, F32 or F16)"),
             };
             let (s, e) = info.data_offsets;

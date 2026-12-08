@@ -23,13 +23,13 @@ pub enum Weight {
 }
 
 impl Weight {
-    fn mat(&self) -> &Mat {
+    pub(crate) fn mat(&self) -> &Mat {
         match self {
             Weight::Matrix(m) => m,
             Weight::Vector(_) => panic!("expected a matrix"),
         }
     }
-    fn vec(&self) -> &[f32] {
+    pub(crate) fn vec(&self) -> &[f32] {
         match self {
             Weight::Vector(v) => v,
             Weight::Matrix(_) => panic!("expected a vector"),
@@ -46,19 +46,44 @@ struct LinState {
     rec: Vec<f32>,
 }
 
+/// Qwen4's PLE layer's state for one sequence.
+#[derive(Clone, Default)]
+pub(crate) struct PleState {
+    /// The last `(kernel - 1) * ngram` rows of the convolution's input, oldest first: `[rows, hc * hidden]`.
+    pub conv: Vec<f32>,
+    /// The last `ngram - 1` tokens (the segment end's id before the first).
+    pub ids: Vec<u32>,
+}
+
+impl PleState {
+    pub(crate) fn new(cfg: &Config) -> Self {
+        match cfg.qwen4().and_then(|q| q.ple.as_ref().map(|p| (q, p))) {
+            Some((q, p)) => PleState {
+                conv: vec![0.0; (p.conv_kernel - 1) * p.ngram * q.hc * cfg.hidden_size],
+                ids: vec![p.eos; p.ngram - 1],
+            },
+            None => PleState::default(),
+        }
+    }
+}
+
 pub struct Store {
-    cfg: Config,
+    pub(crate) cfg: Config,
     /// `1 / theta^(2i / rotary_dim)`, as torch computes it in f32.
-    inv_freq: Vec<f32>,
+    pub(crate) inv_freq: Vec<f32>,
     /// Gemma 4's global layers': `1 / (theta^(2i / head_dim) * factor_i)`.
     inv_freq_global: Vec<f32>,
     /// Per full-attention layer: K and V by arena slot (`kv_dim` floats each), grown as
     /// slots are written.
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
-    kv_pages: usize,
+    pub(crate) k: Vec<Vec<f32>>,
+    pub(crate) v: Vec<Vec<f32>>,
+    /// Qwen4: per attention layer, the raw keys of its indexer by arena slot (`idx_dim` floats each).
+    pub(crate) ik: Vec<Vec<f32>>,
+    pub(crate) kv_pages: usize,
     /// `[slot][DeltaNet layer]`
     slots: Vec<Vec<LinState>>,
+    /// Qwen4: `[slot]`
+    pub(crate) ple: Vec<PleState>,
     /// `[row][DeltaNet layer]`: the states after the rows of the last pass with `Pass::ckpt`.
     ckpt: Vec<Vec<LinState>>,
 }
@@ -71,7 +96,7 @@ impl Store {
 
 #[derive(Default)]
 pub struct Cpu {
-    pass: Pass,
+    pub(crate) pass: Pass,
     /// How the rows of the embedding table are read.
     embedding: EmbeddingRows,
     /// The loaded table's rows are rounded to bf16 (by `embedding` and the table's format).
@@ -103,7 +128,7 @@ impl Cpu {
     }
 }
 
-fn tensor(rows: usize, cols: usize, data: Vec<f32>) -> Tensor {
+pub(crate) fn tensor(rows: usize, cols: usize, data: Vec<f32>) -> Tensor {
     debug_assert_eq!(data.len(), rows * cols);
     Tensor { rows, cols, data }
 }
@@ -161,8 +186,10 @@ impl QwenOps for Cpu {
             }),
             k: vec![Vec::new(); full],
             v: vec![Vec::new(); full],
+            ik: vec![Vec::new(); if cfg.qwen4().is_some() { full } else { 0 }],
             kv_pages,
             slots: (0..slots).map(|_| slot()).collect(),
+            ple: (0..slots).map(|_| PleState::new(cfg)).collect(),
             ckpt: (0..crate::backend::MAX_CHECKPOINTS * ck_runs.max(1)).map(|_| slot()).collect(),
         })
     }
@@ -172,11 +199,13 @@ impl QwenOps for Cpu {
             l.conv.fill(0.0);
             l.rec.fill(0.0);
         }
+        store.ple[slot as usize] = PleState::new(&store.cfg);
     }
 
     fn copy_slot(&mut self, store: &mut Store, src: u32, dst: u32) {
         let from = store.slots[src as usize].clone();
         store.slots[dst as usize].clone_from_slice(&from);
+        store.ple[dst as usize] = store.ple[src as usize].clone();
     }
 
     fn restore_checkpoint(&mut self, store: &mut Store, slot: u32, run: usize, row: usize) {
@@ -193,6 +222,18 @@ impl QwenOps for Cpu {
             }
             if buf.len() >= s + n {
                 buf.copy_within(s..s + n, d);
+            }
+        }
+        if let Some(q) = store.cfg.qwen4() {
+            let n = PAGE * q.idx_dim;
+            let (s, d) = (src as usize * n, dst as usize * n);
+            for buf in store.ik.iter_mut() {
+                if buf.len() < d + n {
+                    buf.resize(d + n, 0.0);
+                }
+                if buf.len() >= s + n {
+                    buf.copy_within(s..s + n, d);
+                }
             }
         }
     }
@@ -556,7 +597,7 @@ impl Cpu {
 
 /// The rotation's `cos` and `sin` at position `pos` for the frequencies `inv_freq` (`half` of
 /// them, the rest 0).
-fn rope_table(inv_freq: &[f32], half: usize, pos: u32) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn rope_table(inv_freq: &[f32], half: usize, pos: u32) -> (Vec<f32>, Vec<f32>) {
     let (mut cos, mut sin) = (vec![0f32; half], vec![0f32; half]);
     for (i, &f) in inv_freq.iter().enumerate() {
         let ang = pos as f32 * f;
@@ -567,7 +608,7 @@ fn rope_table(inv_freq: &[f32], half: usize, pos: u32) -> (Vec<f32>, Vec<f32>) {
 
 /// One query head's attention over the keys `keys` (key `j` and its value at `at(j)` in `kc` and
 /// `vc`, `q.len()` wide): softmax of the scaled dot products, then the weighted values.
-fn attend_head(
+pub(crate) fn attend_head(
     q: &[f32],
     kc: &[f32],
     vc: &[f32],
@@ -593,9 +634,35 @@ fn attend_head(
     o
 }
 
+/// [`attend_head`] over the keys at the positions `keys` (in the order given).
+pub(crate) fn attend_set(
+    q: &[f32],
+    kc: &[f32],
+    vc: &[f32],
+    keys: &[usize],
+    at: impl Fn(usize) -> usize,
+    scale: f32,
+) -> Vec<f32> {
+    let hd = q.len();
+    let mut p: Vec<f32> = keys.iter().map(|&j| dot(q, &kc[at(j)..at(j) + hd]) * scale).collect();
+    let mx = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in p.iter_mut() {
+        *v = (*v - mx).exp();
+        sum += *v;
+    }
+    let mut o = vec![0f32; hd];
+    for (&j, &w) in keys.iter().zip(&p) {
+        for (ov, &vv) in o.iter_mut().zip(&vc[at(j)..at(j) + hd]) {
+            *ov += w / sum * vv;
+        }
+    }
+    o
+}
+
 /// NeoX's rotation: pairs `i` and `i + half` (`half` the length of `cos`), half of the
 /// rotated dimensions.
-fn rope_neox(row: &mut [f32], cos: &[f32], sin: &[f32]) {
+pub(crate) fn rope_neox(row: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = cos.len();
     for i in 0..half {
         let (x1, x2) = (row[i], row[i + half]);
@@ -612,7 +679,7 @@ fn activation(act: Act) -> fn(f32) -> f32 {
 }
 
 /// Grows an arena buffer to hold `need` floats (within the arena's `cap`).
-fn ensure_len(buf: &mut Vec<f32>, need: usize, cap: usize) {
+pub(crate) fn ensure_len(buf: &mut Vec<f32>, need: usize, cap: usize) {
     assert!(need <= cap, "KV slot beyond the arena");
     if buf.len() < need {
         buf.resize(need, 0.0);
@@ -723,7 +790,7 @@ fn linear_run(
         s.rec = per_head.iter().flat_map(|(_, kept)| kept[i].iter().copied()).collect();
     }
 
-    // Gated RMSNorm per value head: norm(o) * w * silu(z).
+    // Gated RMSNorm per value head: norm(o) * w * silu(z) (Qwen4: sigmoid(z)).
     let val_dim = nv * dv;
     for ti in 0..t {
         for (h, (out, _)) in per_head.iter().enumerate() {
@@ -731,7 +798,8 @@ fn linear_run(
             let r = 1.0 / (o.iter().map(|v| v * v).sum::<f32>() / dv as f32 + eps).sqrt();
             let at = ti * val_dim + h * dv;
             for j in 0..dv {
-                core[at + j] = o[j] * r * norm[j] * silu(z[at + j]);
+                let gate = if w.sigmoid_gate { sigmoid(z[at + j]) } else { silu(z[at + j]) };
+                core[at + j] = o[j] * r * norm[j] * gate;
             }
         }
     }
