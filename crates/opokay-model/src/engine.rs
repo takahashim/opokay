@@ -27,7 +27,7 @@ use anyhow::Result;
 
 use crate::backend::Backend;
 use crate::drafts::{Acceptance, DraftPlan, DraftPolicy, Linear};
-use crate::model::{Model, Pending, Piece, ROW_COST, SpecRound, State};
+use crate::model::{Model, Pending, Piece, SpecRound, State};
 use crate::sampler::{Draft, Sampler, SamplerConfig};
 
 pub struct Request {
@@ -451,7 +451,7 @@ impl<B: Backend> Engine<B> {
         // (the head's drafts by the bytes they read; the context's are verified with the head's
         // input fed, a row each)
         let head = Linear { fixed: 0.0, per_draft: self.model.draft_cost() };
-        let given_cost = Linear { fixed: self.model.mtp_feed_cost(), per_draft: ROW_COST };
+        let given_cost = Linear { fixed: self.model.mtp_feed_cost(), per_draft: self.model.row_cost() };
         let mut pends = Vec::with_capacity(self.active.len());
         // Each one's drafts: the head's, or the context's when they promise more.
         let mut plans: Vec<DraftPlan> = Vec::with_capacity(self.active.len());

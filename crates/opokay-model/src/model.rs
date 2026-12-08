@@ -497,7 +497,15 @@ impl<B: Backend> Model<B> {
     /// has one more row ([`ROW_COST`]).
     pub fn draft_cost(&self) -> f64 {
         let (head, out, main) = self.sizes();
-        (head + out) as f64 / main.max(1) as f64 + ROW_COST
+        (head + out) as f64 / main.max(1) as f64 + self.row_cost()
+    }
+
+    /// What one more row of a verification pass costs, as a share of a decode step: [`ROW_COST`],
+    /// and for a mixture of experts the experts the row reads of its own (the most it can: Qwen4's
+    /// 4 rows took 1.6 steps, HISTORY 8.127).
+    pub fn row_cost(&self) -> f64 {
+        let (_, _, main, per_row) = self.sizes_with_experts();
+        ROW_COST + per_row as f64 / main.max(1) as f64
     }
 
     /// What the MTP head costs (of a step) when it only takes the round's pairs into its KV
@@ -510,15 +518,25 @@ impl<B: Backend> Model<B> {
     /// Bytes read (as the backend stores them) by the MTP head's layers, by the output matrix a
     /// draft uses, and by a step of the main model.
     fn sizes(&self) -> (usize, usize, usize) {
+        let (head, out, main, _) = self.sizes_with_experts();
+        (head, out, main)
+    }
+
+    /// [`Model::sizes`], and the bytes of experts one more row of a pass reads (a row takes experts
+    /// of its own).
+    fn sizes_with_experts(&self) -> (usize, usize, usize, usize) {
         let b = &self.backend;
         let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
         let mut main = size(&[&self.head.lm_head]);
+        let mut per_row = 0;
+        let experts = |e: &crate::backend::MoeWeights<B::Weight>| size(&[&e.gate_up, &e.down]) * e.used / e.experts;
         for l in &self.layers {
             main += match &l.ffn {
                 Ffn::Dense { gate_up, down } | Ffn::GemmaDense { gate_up, down, .. } => size(&[gate_up, down]),
                 // (a token reads the router, the shared expert and `used` of the experts)
                 Ffn::Moe { experts: e, gate_up, down } | Ffn::Gemma { experts: e, gate_up, down, .. } => {
-                    size(&[&e.router, gate_up, down]) + size(&[&e.gate_up, &e.down]) * e.used / e.experts
+                    per_row += experts(e);
+                    size(&[&e.router, gate_up, down]) + experts(e)
                 }
             };
             main += match &l.mixer {
@@ -552,13 +570,21 @@ impl<B: Backend> Model<B> {
         };
         if let Some(w) = &self.q4 {
             main += w.layers.iter().map(q4_layer).sum::<usize>();
+            per_row += w
+                .layers
+                .iter()
+                .map(|l| match &l.ffn {
+                    Ffn::Moe { experts: e, .. } => experts(e),
+                    _ => 0,
+                })
+                .sum::<usize>();
         }
         let head = match (&self.mtp, &self.mtp4) {
             (Some(m), _) => size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]),
             (_, Some(m)) => q4_layer(&m.layer) + size(&[&m.fc_e, &m.fc_h, &m.head.down, &m.head.up]),
             _ => 0,
         };
-        (head, size(&[self.head.for_drafts()]), main)
+        (head, size(&[self.head.for_drafts()]), main, per_row)
     }
 
     /// Whether the layers' feed-forward is a mixture of experts (Qwen3.5-35B-A3B, Gemma 4).
