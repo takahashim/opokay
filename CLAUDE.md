@@ -91,6 +91,8 @@ GEMV_ROWS=1,2,4,8,16 cargo test --release -p opokay-gpu --test kernels gemv_sing
 cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
 cargo run --release -p opokay-gpu --example attn_bench -- [KEYS,..] [ROWS,..]   # デコードと検証の attention だけの時間 (27B の形、CUT=v/k で V か K のループを外す、WGS=N で分割)
 cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--gemm int8]   # perplexity (llama-perplexity と同じ切り方)
+cargo run --release -p opokay-gpu --example gpu_vs_cpu_split -- MODEL cpu OUT; ... MODEL gpu OUT [--tuned]   # qwen_vs_cpu の gpu_matches_cpu を 2 段で (31B は CPU と GPU を同時に持てない、HISTORY 8.115)
+cargo run --release -p opokay-gpu --example score_forced -- MODEL IDS.json START [--f32|--cpu]   # 与えたトークン列の各位置の logprob (llama-server の n_probs と比べる)
 cargo check --target wasm32-unknown-unknown -p opokay-gpu   # WebGPU の経路が壊れていないか
 OPOKAY_DEVICE=metal cargo test --release -p opokay-gpu --test kernels -- --ignored --test-threads 1   # Mac: wgpu を通さない Metal で (付けなければ wgpu の Metal)
 cargo test --release -p opokay-gpu --test gpu_probe -- --ignored --nocapture --test-threads 1   # GPU の特性 (帯域、演算の速さ)

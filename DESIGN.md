@@ -95,7 +95,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   テンプレートに従う (E4B は付けない、`Gemma4::empty_thought`)。greedy の出力は llama.cpp と一字一句同じ (6 つのプロンプト)。
   M2 でプリフィル 512 / 4,096 が 542〜552 / 532〜538 tok/s (llama.cpp 531〜537 / 447〜466、HISTORY 8.99)、デコードは 1 トークン 42.1 ms
   (llama.cpp 37.3 ms、HISTORY 8.97)。31B (QAT Q4_0、密、共有なし) も同じ経路で読める (HISTORY 8.113: 埋め込み表の bf16 が 2.8 GB で 1 バッファに載らないので、`Weight::Lookup` で
-  ホストから送る。`--kv-tokens` を小さく、デコード 4.1 tok/s、greedy は llama.cpp と 5 つ中 3 つが一字一句同じ、残る 2 つは同点に近い所で分かれ、llama.cpp 自身の CPU と Vulkan の差と同じ大きさ)。12B と E2B は未確認。
+  ホストから送る。`--kv-tokens` を小さく、デコード 4.1 tok/s、greedy は llama.cpp と 5 つ中 3 つが一字一句同じ、残る 2 つは同点に近い所で分かれ、llama.cpp 自身の CPU と Vulkan の差と同じ大きさ。GPU 対 CPU は f32 の経路で隠れ状態 1e-5、HISTORY 8.115)。12B と E2B は未確認。
 - **Qwen2.5** (HF の `model_type: "qwen2"`、HISTORY 8.80。確かめたのは Qwen2.5-0.5B): 24 層、hidden 896、q 14 ヘッド、KV 2、head_dim
   64、FFN 4864、RoPE θ 1e6 (head 全体)、語彙 151,936、出力行列は埋め込みと共有。全層が普通の GQA attention (q / k / v に bias、q / k の norm
   なし、出力のゲートなし) と SwiGLU。norm の重みは `w` そのもの。チャットは ChatML (`Format::Qwen2`、system がなければ既定の system)。
