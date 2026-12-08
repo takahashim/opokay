@@ -41,7 +41,7 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
   デコード 26〜29 tok/s、プリフィル 512 / 4k / 12k で 539 / 582 / 519 tok/s (llama.cpp 472 / 433 / 379、HISTORY 8.47。MoE はパス 2,048 行)。`chat`、`serve`、`summarize`、`review` で使える。
 - Qwen2.5 (`qwen2`、HF のディレクトリと GGUF、確かめたのは Qwen2.5-0.5B) も読める (HISTORY 8.80、8.88): CPU が HF と一致、GPU が CPU と一致。
   torobi が merge した HF の配置を読むため (issue #2)。Mac (Metal) の `qwen_vs_cpu` は未確認。
-- Llama 3.x (`llama`、HF のディレクトリと GGUF、`opokay convert` も、HISTORY 8.111): PR #32。Llama-3.2-1B-Instruct で確かめた: 変換が llama.cpp と 146 / 147 テンソルでバイト一致、テンプレートが HF と一致、perplexity が HF と 6 桁 (f32 経路)、greedy が HF f32 と 14 / 14 (CPU)。トークナイザは HF と llama.cpp に 46 万件で一致。8B、3B、Mac は未。
+- Llama 3.x (`llama`、HF のディレクトリと GGUF、`opokay convert` も、HISTORY 8.111): PR #32。Llama-3.2-1B-Instruct で確かめた: 変換が llama.cpp と 146 / 147 テンソルでバイト一致、テンプレートが HF と一致、perplexity が HF と 6 桁 (f32 経路)、greedy が HF f32 と 14 / 14 (CPU)。トークナイザは HF と llama.cpp に 46 万件で一致。3B (Llama-3.2-3B-Instruct、HISTORY 8.117): 変換が 254 / 255 テンソルでバイト一致、テンプレートが HF と 6 / 6、perplexity が HF と 4〜5 桁 (f32 経路)、greedy が HF f32 と 6 / 6 (CPU)。8B、K 量子化、Mac は未。
 - 手元の書籍 6 ファイルでの試行 (HISTORY 8.55): 1 冊あたり summarize は 35B / Gemma で約 2.5 分、review は Gemma 5.5 分、35B 11 分、27B (`--mtp`) 24 分。27B の review は `--mtp --parallel 2 --kv-tokens 49152` で 2 冊 29 分 (HISTORY 8.56)。
 - review の `--part-tokens` は既定 `auto` (64,000 トークンまで 1 回で読む、HISTORY 8.67)。summarize と review は `--kv-tokens` を渡さなければ文書から KV の大きさを決める。
 - エンジンはプリフィルの一片を生成中の系列のパスに入れる (HISTORY 8.63、27B で重なる間が約 3% 速い)。

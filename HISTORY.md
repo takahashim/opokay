@@ -3631,3 +3631,36 @@ HISTORY 8.55 の 35B-A3B と Gemma 26B-A4B (1 冊 約 2.5 分) の 8〜10 倍。
 
 **注意**: `--parallel 2` や `--part-tokens` を 12,000 より大きくすると KV が 15k を超え、GTT の上限 (32.3 GiB) を超えて遅くなる (8.113: 47.5 GiB で 1 tok/s)。31B の `summarize` は既定のまま、`--parallel 1` で使う。
 窓つきの層の KV を絞る設計 (8.114 の残り) が入れば、この制約は緩むが、既定の大きさの `summarize` には要らない。
+
+### 8.117 Llama-3.2-3B-Instruct を確かめる (2026-12-08)
+
+8.111 で未確認だった 3B (hidden 3072、head_dim 128、24 / 8 ヘッド、28 層、`tie_word_embeddings: true`、`llama3` scaling の factor 32)。unsloth/Llama-3.2-3B-Instruct (HF の bf16、6.4 GB)。
+コードは変えていない (読めた、動いた)。なお Llama 3.1 は 8B / 70B / 405B、3.2 は 1B / 3B、3.3 は 70B だけで、3.3 の 8B と 3B はない。**8B (3.1) は未**。
+
+- **変換**: `opokay convert --outtype f16` (10.6 秒) と llama.cpp の `convert_hf_to_gguf.py` (gguf-py で比較): 255 テンソルのうち 254 がバイト単位で同じ。違うのは `rope_freqs.weight` の最後の桁 (最大 1.9e-6、
+  f32 と f64 の計算の違い、8.111 と同じ)。語彙とマージ、token_type は同じ。llama.cpp だけが書くキーは 8.111 と同じ (`general.finetune`、`general.sampling.*`、`llama.vocab_size`、`tokenizer.ggml.add_sep_token`)。
+  (llama.cpp の変換器は、Llama 3 の語彙に入る前に `sentencepiece` を import するので、環境に入れておく必要がある。)
+- **チャットテンプレート**: HF の `apply_chat_template` (`date_string` を固定) と opokay の `render` を 6 会話 (system の前後の空白、空の system、空の user、複数ターン、日本語) で比べて 6 つとも一字一句同じ。
+  このチェックポイントのテンプレートは Cutting Knowledge Date: December 2023 の 3.1 以降の形。
+- **perplexity** (`qwen_ppl`、512 のチャンク、英語は llama.cpp の README の 1,020 予測、日本語は DESIGN.md の 11,220 予測):
+
+  | | 英語 | 日本語 |
+  |---|---|---|
+  | HF transformers f32 | 6.6289 | 33.0459 |
+  | opokay の f32 経路 (HF のディレクトリ) | 6.6291 | 33.0463 |
+  | opokay の GPU 既定 (HF のディレクトリ) | 6.6293 | 33.0781 |
+  | opokay の GPU 既定 (opokay が変換した f16 の GGUF) | 6.6239 | 33.0848 |
+  | llama.cpp (Vulkan、llama.cpp が変換した f16 の GGUF) | 6.6499 | 33.1543 |
+  | opokay の GPU 既定 / f32 経路 / llama.cpp (同じ Q8_0 の GGUF、`opokay convert --outtype q8_0`) | 6.6218 / 6.6286 / 6.6202 | 33.0983 / 33.0784 / 33.0832 |
+
+  f32 経路は HF と 4〜5 桁で一致。GPU 既定の日本語は HF から +0.10% (プリフィルの int8 GEMM、8.111 と同じ範囲)。llama.cpp は f16 で HF から +0.32%。
+- **greedy** (温度 0、6 プロンプト、100 トークンまで、日本語 3 つ、英語 3 つ、コードを含む): HF f32 と同じ出力だったのは opokay の CPU (f32 参照実装) が 6 / 6、llama.cpp (Vulkan) が 5 / 6、opokay の GPU 既定が 3 / 6。
+  分かれたのは日本語 2 つとコード 1 つで、分かれた位置は 3 つとも別 (26、118、122 文字目)。同じプロンプトで llama.cpp が HF と分かれた 1 つは 53 文字目で、opokay の GPU の 26 文字目とは別の所。8.111 の 1B (CPU 14 / 14、llama.cpp 12 / 14、GPU 9 / 14) と同じ傾向で、GPU 既定の差は int8 のプリフィル GEMM の分と読む (確かめていない)。
+- **GPU 対 CPU** (`qwen_vs_cpu`、HF のディレクトリ、f32 のカーネル): 15 件のうち 12 件が通る。`gpu_matches_cpu`、`long_context_decode_matches_cpu`、`chunked_prefill`、`two_sequences_in_one_pass`、`rows_of_a_pass`、
+  `resumed_from_a_snapshot`、`rollback`、`pruned_pass`、`two_stage_head`、`coop_attention`、`last_row_of_a_prompt`、`qwen2_default_gpu_matches_hf` を含む。
+  通らない 3 件 (`mtp_drafts_and_speculation_match`、`mtp_drafts_are_mostly_right`、`speculation_of_many_sequences_matches`) は `mtp.*` テンソルを読むテストで、MTP 層のないチェックポイントでも
+  ディレクトリなら読みに行って `tensor mtp.fc.weight missing` で落ちる (Llama 側の不具合ではない。テストは `mtp.*` がなければ skip すべき)。
+- **速さ** (1 回ずつ、780M): `opokay chat` で HF のディレクトリ (bf16) は 192 トークンの生成が 21.6 tok/s、Q8_0 の GGUF は 60 トークンで 24.1 tok/s。`qwen_ppl` のプリフィルは 3B の f16 で約 410 tok/s (f32 経路は約 170)。llama.cpp との速さの比較はしていない。
+
+**確かめていないこと**: Llama 3.1 の 8B (テンプレートと長い文脈、rope scaling の factor 8)、K 量子化の Llama (この環境の llama.cpp のビルドに `llama-quantize` がない。bartowski などの 3B の Q4_K_M を
+落とせば確かめられる、約 2 GB)、Mac。
