@@ -5,6 +5,7 @@
 use crate::device::{DeviceCaps, Tuning};
 use crate::msl;
 use crate::qwen::shaders as sh;
+use crate::qwen::shaders_q4 as q4;
 
 /// A kernel of the model layers: the Gated DeltaNet's, and the attentions of both models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +61,26 @@ pub(crate) enum ModelKernel {
         f16: bool,
     },
     GmAttnCombine,
+    /// Qwen4: the hyper-connections (`Q4RepeatCols`, `Q4GroupNorm`, `Q4HcAct`, `Q4HcMix`,
+    /// `Q4HcCombine`), the PLE layer (`Q4PleGate`, `Q4PleConv`, `Q4PleState`) and the indexed
+    /// attention (`Q4Idx*`; head size `hd`, `maxk` keys at most, KV in f16 or not).
+    Q4RepeatCols,
+    Q4GroupNorm,
+    Q4HcAct,
+    Q4HcMix,
+    Q4HcCombine,
+    Q4PleGate,
+    Q4PleConv,
+    Q4PleState,
+    Q4IdxPrep,
+    Q4IdxPool,
+    Q4IdxScore,
+    Q4IdxSelect,
+    Q4IdxAttn {
+        hd: usize,
+        maxk: usize,
+        f16: bool,
+    },
 }
 
 impl ModelKernel {
@@ -88,6 +109,19 @@ impl ModelKernel {
             GmPrep { f16 } => format!("gm_prep{}", kv(f16)),
             GmAttention { g, hd, f16 } => format!("gm_attention_g{g}_d{hd}{}", kv(f16)),
             GmAttnCombine => "gm_attn_combine".into(),
+            Q4RepeatCols => "q4_repeat_cols".into(),
+            Q4GroupNorm => "q4_group_norm".into(),
+            Q4HcAct => "q4_hc_act".into(),
+            Q4HcMix => "q4_hc_mix".into(),
+            Q4HcCombine => "q4_hc_combine".into(),
+            Q4PleGate => "q4_ple_gate".into(),
+            Q4PleConv => "q4_ple_conv".into(),
+            Q4PleState => "q4_ple_state".into(),
+            Q4IdxPrep => "q4_idx_prep".into(),
+            Q4IdxPool => "q4_idx_pool".into(),
+            Q4IdxScore => "q4_idx_score".into(),
+            Q4IdxSelect => "q4_idx_select".into(),
+            Q4IdxAttn { hd, maxk, f16 } => format!("q4_idx_attn_d{hd}_k{maxk}{}", kv(f16)),
         }
     }
 
@@ -112,6 +146,19 @@ impl ModelKernel {
             GmPrep { .. } => &[false, false, false, true, true, true, true, true, true, true],
             GmAttention { .. } => &[false, true, true, true, true, true, false, false],
             GmAttnCombine => &[false, true, true],
+            Q4RepeatCols => &[false, true],
+            Q4GroupNorm => &[false, true, true],
+            Q4HcAct => &[false],
+            Q4HcMix => &[false, true, true],
+            Q4HcCombine => &[false, true, true, true],
+            Q4PleGate => &[false, false, true, true, true, true, true, true],
+            Q4PleConv => &[false, true, true, true, true, true, true],
+            Q4PleState => &[false, true, true],
+            Q4IdxPrep => &[false, false, true, true, true, true],
+            Q4IdxPool => &[false, true, true, true, true, true, true],
+            Q4IdxScore => &[false, true, true, true, true],
+            Q4IdxSelect => &[false, true, true],
+            Q4IdxAttn { .. } => &[false, true, true, true, true, true, true, true],
         }
     }
 
@@ -137,6 +184,19 @@ impl ModelKernel {
             GmPrep { f16 } => sh::gemma_prep(f16),
             GmAttention { g, hd, f16 } => sh::with_min_span(sh::attention_plain(g, hd, f16), tuning.attn_min_span),
             GmAttnCombine => sh::ATTN_COMBINE_PLAIN.into(),
+            Q4RepeatCols => q4::REPEAT_COLS.into(),
+            Q4GroupNorm => q4::GROUP_NORM.into(),
+            Q4HcAct => q4::HC_ACT.into(),
+            Q4HcMix => q4::HC_MIX.into(),
+            Q4HcCombine => q4::HC_COMBINE.into(),
+            Q4PleGate => q4::PLE_GATE.into(),
+            Q4PleConv => q4::PLE_CONV.into(),
+            Q4PleState => q4::PLE_STATE.into(),
+            Q4IdxPrep => q4::IDX_PREP.into(),
+            Q4IdxPool => q4::IDX_POOL.into(),
+            Q4IdxScore => q4::IDX_SCORE.into(),
+            Q4IdxSelect => q4::IDX_SELECT.into(),
+            Q4IdxAttn { hd, maxk, f16 } => q4::idx_attn(hd, maxk, f16),
         }
     }
 

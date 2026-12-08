@@ -25,6 +25,12 @@ const GEMM_PLANES: usize = 1;
 const GEMM_PAIRS: usize = 6;
 const BIG: usize = 128;
 
+/// The shape of the tiles of 32 pairs: 4 rows a lane in 8 groups, or for the formats whose kernel
+/// first fills a table with 256 lanes (IQ4) 2 rows in 16 groups.
+fn small_tile(fmt: crate::Format) -> (usize, usize) {
+    if crate::gemm_int::format(fmt).is_some_and(|f| f.has_table()) { (2, 16) } else { (4, 8) }
+}
+
 /// A mixture-of-experts layer's weights and choices (`opokay_model::MoeWeights`).
 pub struct MoeArgs<'a> {
     pub router: &'a Weight,
@@ -195,9 +201,10 @@ impl Gpu {
                     KernelId::XquantMoe { planes: GEMM_PLANES, tile: 0 },
                 ]);
             }
-            for (tn, groups) in [(BIG / 16, 16), (4, 8)] {
-                ids.push(KernelId::GemmMoe { fmt: gu.fmt, planes: GEMM_PLANES, tn, groups, glu });
-                ids.push(KernelId::GemmMoe { fmt: dn.fmt, planes: GEMM_PLANES, tn, groups, glu: 0 });
+            for (fmt, glu) in [(gu.fmt, glu), (dn.fmt, 0)] {
+                for (tn, groups) in [(BIG / 16, 16), small_tile(fmt)] {
+                    ids.push(KernelId::GemmMoe { fmt, planes: GEMM_PLANES, tn, groups, glu });
+                }
             }
         }
         ids
@@ -267,7 +274,9 @@ impl Gpu {
             let (es, cols) = if glu > 0 { (2 * n, 32) } else { (n, 64) };
             let xmode = dn.fmt.gemm_int().unwrap().xmode as usize;
             // (the big tiles from entry 0 up, then the small ones from entry `ne - 1` down)
-            for (tn, groups, r0, most, cnt) in [(BIG / 16, 16, 0, pairs / BIG, 0), (4, 8, 32 * (ne - 1), ne, 1)] {
+            let (stn, sgroups) = small_tile(m.fmt);
+            for (tn, groups, r0, most, cnt) in [(BIG / 16, 16, 0, pairs / BIG, 0), (stn, sgroups, 32 * (ne - 1), ne, 1)]
+            {
                 if most == 0 {
                     continue;
                 }

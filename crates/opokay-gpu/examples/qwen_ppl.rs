@@ -3,7 +3,7 @@
 //! second half of every chunk scored (`ctx / 2 - 1` predictions per chunk; Gemma 4's chunks
 //! start with `<bos>`, Llama's with `<|begin_of_text|>`).
 //!
-//! `cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--f32] [--gemm KIND] [--output q4|q8] [--kv-f32]`
+//! `cargo run --release -p opokay-gpu --example qwen_ppl -- MODEL FILE [--ctx N] [--chunks N] [--pass N] [--f32] [--gemm KIND] [--output q4|q8] [--kv-f32]`
 
 use std::time::Instant;
 
@@ -19,6 +19,9 @@ fn main() -> Result<()> {
     let (mut ctx, mut max_chunks, mut f32_path, mut gemm, mut output) = (512usize, usize::MAX, false, None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--pass" => {
+                args.next();
+            }
             "--ctx" => ctx = args.next().context("--ctx N")?.parse()?,
             "--chunks" => max_chunks = args.next().context("--chunks N")?.parse()?,
             "--f32" => f32_path = true,
@@ -47,6 +50,10 @@ fn main() -> Result<()> {
     backend.kv_f16 = !f32_path && !std::env::args().any(|a| a == "--kv-f32");
     let mut model = Model::load(&model_path, backend, Options { kv_tokens: ctx, slots: 1, snapshots: 0 })?;
     model.backend.gpu.precompile();
+    // (a pass's logits are one tensor: `--pass N` keeps them under a buffer's limit, 2 GiB, with a large vocabulary)
+    if let Some(n) = std::env::args().skip_while(|a| a != "--pass").nth(1) {
+        model.chunk = n.parse()?;
+    }
     let vocab = model.cfg.vocab_size;
     let bos = if model.cfg.gemma().is_some() {
         tok.token_id("<bos>")

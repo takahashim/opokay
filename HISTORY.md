@@ -3756,3 +3756,21 @@ imatrix で q4_k_s は 13.50 から 13.22 (混合 q4_k_m と並ぶ)、q4_k_m は
 
 **まだないこと**: GPU (`Qwen4Ops` の実装)、チャットテンプレート (HF の `tokenizer-compat/chat_template.jinja` と未照合)、MTP (`blk.40.nextn.*`)、投機と rollback (PLE の状態と indexer の鍵)、`opokay chat` / `serve` の対応。
 
+### 8.121 Qwen4-35B-A3B を GPU で (2026-12-08)
+
+8.118、8.120 の CPU の参照実装に、GPU (`QwenGpu` の `Qwen4Ops`) を足した。Radeon 780M で実物の GGUF (UD-Q4_K_M) が動く。**チャットテンプレート、MTP、`chat` / `serve` は未**。
+
+**カーネル** (`qwen/shaders_q4.rs`、いずれも `cpu_qwen4.rs` と同じ式): 残差の流れの複製 (`Q4RepeatCols`)、ハイパー接続 (`Q4GroupNorm`、`Q4HcAct`、`Q4HcMix`、`Q4HcCombine`。低ランクの行列積は既存の GEMV)、PLE (`Q4PleGate`、`Q4PleConv`、`Q4PleState`)、indexer (`Q4IdxPrep`: クエリの正規化と RoPE と生の鍵の保存、`Q4IdxPool`: 4 位置ごとの鍵の平均、`Q4IdxScore`、`Q4IdxSelect`: 上位 512 グループを 8 ビットずつのヒストグラムで選ぶ (同点は小さい番号、昇順で書く)、`Q4IdxAttn`: 選んだ位置とその後ろの端数だけの attention)。DeltaNet の gated norm に `sigmoid(z)` の分岐を足した (`QwGatedNorm` の引数、Qwen3.5 は従来通り silu)。
+- PLE の表 (160,003,584 行の IQ4_NL) は GPU に載せず (`Weight::Lookup`)、パスのトークンから 16 行ずつ引く行をホストで読んで (`Gpu::host_tensor`)、key / value の行列積から GPU で行う。畳み込みの状態は GPU (スロットごと)、n-gram の履歴の token id はホストにある (スロットの複製と消去で一緒に動かす)。
+- 文脈が 2,051 位置以内 ((予算 / 4 + 1) * 4 - 1) のパスは、どの行も全部の鍵を見るので既存の `gated_attention` (行列コアの attention など) に任せる。それを超えるパスだけ `Q4Idx*`。indexer の生の鍵とプールした鍵は層ごとに GPU の配列 (KV のページと一緒に複製される)。
+- MoE の GEMM は、表を作る形式 (IQ4) では 32 対の小さい区画を 8 グループ x 4 行でなく 16 グループ x 2 行にした (`ops/moe.rs` の `small_tile`。元のままだと「表は 256 レーンで埋める」の assert で落ちた。この GGUF のエキスパートは gate / up が IQ4_XS、down が Q5_K)。
+
+**照合**:
+- 演算 1 つずつ (`tests/qwen4_vs_cpu.rs`、同じ入力を CPU と GPU に渡す。極小モデル `tests/golden/qwen4_tiny128` = DeltaNet の頭が 128 幅、`hc_lowrank` 32。行列は bf16 のまま、f32 のカーネル): ハイパー接続 1e-7、PLE (7 / 1 / 1 / 5 / 20 / 1 行のパスを続ける) 1e-7、indexed attention (選別が効く位置 12 以降を含む 8 パス) 2e-7、DeltaNet (sigmoid ゲート) 3e-7。
+- モデル全体 (同じ極小モデル): 層 0 で 7e-3、ロジットで 5e-3 前後 (パスを 1 行ずつ 150 行続けても 1e-2 以内で増えない)。エキスパートの整数 GEMV が入力を int8 にするので 1e-3 台には揃わない (上の演算単体がそれを除いた確認)。
+- 実物 (perplexity、`qwen_ppl`、`--pass 512` は 2,047 行 x 語彙 248,320 のロジットが 1 つのバッファの上限 2 GiB を超えるため): 窓 128 の 3 チャンクは GPU 5.0848 (CPU 5.1572、llama.cpp の CPU 5.1770、Vulkan 5.0462)。**窓 4,096 の 1 チャンク (indexer が選別する) は GPU 3.7578** (CPU 3.7346、llama.cpp の CPU 3.7324、Vulkan 3.7599)。
+
+**速さ** (780M、KV f16、`qwen_timing`、モデルの読み込みは 24.6 秒、GPU の行列は 34,223 MB のファイルのうち表を除いた分): プリフィル 64 / 512 / 4,096 / 12,288 トークンで 192 / 428 / 242 / 169 tok/s、デコードは文脈 64 / 512 / 4,096 / 12,288 で 51.3 / 50.3 / 58.2 / 59.0 ミリ秒 (19.5 / 19.9 / 17.2 / 16.9 tok/s)。2,051 位置を超える所のプリフィルが落ちるのは `Q4IdxAttn` が (行、頭) ごとに 1 ワークグループで鍵を 8 頭分読み直す素朴な版だから (KV の頭ごとにまとめて、行列コアに載せる余地がある)。llama.cpp との速さの比較は未 (35 GB は 780M の GTT に載らない)。
+
+**まだないこと**: チャットテンプレート (`Format::of` が仮)、MTP (`blk.40.nextn.*`)、投機と rollback (PLE の履歴と畳み込みの状態、indexer の鍵の巻き戻し。`restore_checkpoint` は PLE を戻さない)、`chat` / `serve`、2,051 位置以降の attention と選別の速さ、GPU の greedy の llama.cpp との照合 (perplexity だけ)。
+

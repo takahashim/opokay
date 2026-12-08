@@ -132,10 +132,17 @@ impl Gpu {
                 *v = opokay_core::bf16::bf16_to_f32(opokay_core::bf16::f32_to_bf16(*v));
             }
         }
-        let y = self.tensor(self.pass.rows, h);
-        self.upload_ordered(MetaBuf::Lookup, bytemuck::cast_slice(&rows));
+        self.host_tensor(self.pass.rows, h, &rows)
+    }
+
+    /// `data` (`rows` rows of `cols` values) copied to a new tensor, in order with the commands
+    /// recorded so far.
+    pub(crate) fn host_tensor(&mut self, rows: usize, cols: usize, data: &[f32]) -> Tensor {
+        assert_eq!(data.len(), rows * cols);
+        let y = self.tensor(rows, cols);
+        self.upload_ordered(MetaBuf::Lookup, bytemuck::cast_slice(data));
         let src = self.meta_buf(MetaBuf::Lookup);
-        self.rec.dev.copy(&src, 0, y.buf(), 0, (rows.len() * 4) as u64);
+        self.rec.dev.copy(&src, 0, y.buf(), 0, (data.len() * 4) as u64);
         y
     }
 

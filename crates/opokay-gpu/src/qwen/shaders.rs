@@ -139,9 +139,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// The gated RMSNorm of each (row, value head): `o * rsqrt(mean(o²) + eps) * w * silu(z)`.
+/// The gated RMSNorm of each (row, value head): `o * rsqrt(mean(o²) + eps) * w * silu(z)` (Qwen4:
+/// `sigmoid(z)`).
 pub const GATED_NORM: &str = r#"
-struct P { nv: u32, dv: u32, eps: f32, _a: u32 }
+struct P { nv: u32, dv: u32, eps: f32, sigmoid: u32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> y: array<f32>;
 @group(0) @binding(1) var<storage, read> o: array<f32>;
@@ -163,7 +164,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let r = 1.0 / sqrt(red[0] / f32(p.dv) + p.eps);
     for (var i = li; i < p.dv; i += 128u) {
         let zv = z[base + i];
-        y[base + i] = o[base + i] * r * w[i] * (zv / (1.0 + exp(-zv)));
+        var gate = zv / (1.0 + exp(-zv));
+        if (p.sigmoid != 0u) { gate = 1.0 / (1.0 + exp(-zv)); }
+        y[base + i] = o[base + i] * r * w[i] * gate;
     }
 }
 "#;

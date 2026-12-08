@@ -1,0 +1,244 @@
+//! [`QwenGpu`]: Qwen4's operations (`opokay_model::Qwen4Ops`): the hyper-connections, the PLE
+//! layer and the indexed attention, with the kernels of `shaders_q4`.
+
+use anyhow::Result;
+use opokay_core::{PAGE, TensorRef};
+use opokay_model::{HcWeights, IndexerWeights, PleWeights, Qwen4Ops, QwenOps};
+
+use super::gpu::{QwenGpu, QwenStore, qk_prep, vector};
+use crate::commands::grid;
+use crate::qwen::kernels::ModelKernel;
+use crate::{MetaBuf, Tensor, Weight};
+
+impl QwenGpu {
+    /// `x = act(x)` in place (`Q4HcAct`: 0 `silu(v / hc)`, 1 `sigmoid(v)`, 2 `2 * sigmoid(v / hc)`).
+    fn hc_act(&mut self, x: &Tensor, mode: u32, hc: usize) {
+        let total = x.rows * x.cols;
+        let mut g = self.gpu.g();
+        let xb = x.buf().clone();
+        g.dispatch(
+            ModelKernel::Q4HcAct,
+            &[&xb],
+            &[total as u32, mode, (hc as f32).to_bits()],
+            grid(total.div_ceil(256) as u32),
+        );
+    }
+}
+
+impl Qwen4Ops for QwenGpu {
+    fn qwen4(&self) -> bool {
+        true
+    }
+
+    /// The PLE table stays in the file (160 million rows; the pass's are read on the host).
+    fn load_table(&mut self, t: &TensorRef) -> Result<Weight> {
+        self.gpu.load_lookup(t)
+    }
+
+    fn repeat_cols(&mut self, x: &Tensor, n: usize) -> Tensor {
+        let total = x.rows * n * x.cols;
+        let mut g = self.gpu.g();
+        let y = g.tensor(x.rows, n * x.cols);
+        g.dispatch(
+            ModelKernel::Q4RepeatCols,
+            &[y.buf(), x.buf()],
+            &[x.cols as u32, n as u32, total as u32],
+            grid(total.div_ceil(256) as u32),
+        );
+        y
+    }
+
+    fn hc_mix(&mut self, x: &Tensor, w: &HcWeights<Weight>, eps: f32) -> (Tensor, Option<Tensor>) {
+        let (hc, rows, wide) = (w.hc, x.rows, x.cols);
+        let h = wide / hc;
+        let normed = {
+            let mut g = self.gpu.g();
+            let y = g.tensor(rows, wide);
+            g.dispatch(
+                ModelKernel::Q4GroupNorm,
+                &[y.buf(), x.buf(), vector(&w.norm)],
+                &[h as u32, eps.to_bits(), wide as u32],
+                (hc as u32, rows as u32),
+            );
+            y
+        };
+        // silu(down . normed / hc), then the gate sigmoid(up . that)
+        let low = self.matmul(&normed, &w.down);
+        self.hc_act(&low, 0, hc);
+        let gate = self.matmul(&low, &w.up);
+        self.hc_act(&gate, 1, hc);
+        let mixed = {
+            let total = rows * h;
+            let mut g = self.gpu.g();
+            let y = g.tensor(rows, h);
+            g.dispatch(
+                ModelKernel::Q4HcMix,
+                &[y.buf(), gate.buf(), normed.buf()],
+                &[h as u32, hc as u32, total as u32],
+                grid(total.div_ceil(256) as u32),
+            );
+            y
+        };
+        let inject = w.inject.as_ref().map(|iw| {
+            let t = self.matmul(&normed, iw);
+            self.hc_act(&t, 2, hc);
+            t
+        });
+        (mixed, inject)
+    }
+
+    fn hc_combine(&mut self, res: &Tensor, y: &Tensor, inject: &Tensor) -> Tensor {
+        let hc = inject.cols;
+        let total = res.rows * res.cols;
+        let mut g = self.gpu.g();
+        let out = g.tensor(res.rows, res.cols);
+        g.dispatch(
+            ModelKernel::Q4HcCombine,
+            &[out.buf(), res.buf(), y.buf(), inject.buf()],
+            &[y.cols as u32, hc as u32, total as u32],
+            grid(total.div_ceil(256) as u32),
+        );
+        out
+    }
+
+    fn ple(&mut self, store: &mut QwenStore, w: &PleWeights<Weight>, res: &Tensor, eps: f32) -> Tensor {
+        let q = store.cfg.qwen4().expect("a Qwen4 model");
+        let p = q.ple.clone().expect("a PLE layer");
+        let (hc, h) = (q.hc, store.cfg.hidden_size);
+        let (wide, row_dim, ctx) = (hc * h, p.row_dim(), p.ngram - 1);
+        let rows = res.rows;
+        let Weight::Lookup { t } = &w.table else { panic!("the PLE table is read from the file") };
+        let q4 = store.q4.as_mut().expect("Qwen4's state");
+        // the table rows each token takes (hashed from it and the tokens before it), on the host
+        let mut emb = vec![0f32; rows * p.embed_dim];
+        for &(r0, n, slot) in &self.run_list {
+            let ids = &mut q4.ple_ids[slot as usize];
+            let mut hist = ids.clone();
+            hist.extend_from_slice(&self.pass_ids[r0..r0 + n]);
+            for tt in 0..n {
+                for (head, &row) in p.rows_of(&hist, ctx + tt).iter().enumerate() {
+                    let at = (r0 + tt) * p.embed_dim + head * row_dim;
+                    emb[at..at + row_dim].copy_from_slice(&t.row_f32(row)[..row_dim]);
+                }
+            }
+            *ids = hist[n..].to_vec();
+        }
+        let emb = self.gpu.g().host_tensor(rows, p.embed_dim, &emb);
+        let key = self.matmul(&emb, &w.key);
+        let value = self.matmul(&emb, &w.value);
+        let conv = q4.ple_conv.as_ref().expect("the PLE layer's state");
+        let mut g = self.gpu.g();
+        let (gated, normed) = (g.tensor(rows, wide), g.tensor(rows, wide));
+        g.dispatch(
+            ModelKernel::Q4PleGate,
+            &[
+                gated.buf(),
+                normed.buf(),
+                key.buf(),
+                value.buf(),
+                res.buf(),
+                vector(&w.norm_key),
+                vector(&w.norm_query),
+                vector(&w.norm_conv),
+            ],
+            &[h as u32, eps.to_bits(), wide as u32],
+            (hc as u32, rows as u32),
+        );
+        let out = g.tensor(rows, wide);
+        let (qrows, runs) = (g.meta_buf(MetaBuf::QwRows), g.meta_buf(MetaBuf::QwRuns));
+        let total = rows * wide;
+        g.dispatch(
+            ModelKernel::Q4PleConv,
+            &[out.buf(), res.buf(), gated.buf(), normed.buf(), conv, vector(&w.conv), &qrows],
+            &[wide as u32, p.conv_kernel as u32, p.ngram as u32, total as u32],
+            grid(total.div_ceil(256) as u32),
+        );
+        g.dispatch(
+            ModelKernel::Q4PleState,
+            &[conv, normed.buf(), &runs],
+            &[wide as u32, ((p.conv_kernel - 1) * p.ngram) as u32],
+            (wide.div_ceil(256) as u32, self.run_list.len() as u32),
+        );
+        out
+    }
+
+    fn indexed_attention(
+        &mut self,
+        store: &mut QwenStore,
+        full: usize,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        q_norm: &Weight,
+        k_norm: &Weight,
+        idx: &IndexerWeights<Weight>,
+        iqk: &Tensor,
+    ) -> Tensor {
+        let c = &store.cfg;
+        let q4 = c.qwen4().expect("a Qwen4 model");
+        let (nh, nkv, hd, eps) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rms_norm_eps);
+        let (ih, id, ratio, nb) = (q4.idx_heads, q4.idx_dim, q4.ratio, q4.budget / q4.ratio);
+        let (t, half) = (q.rows, c.rotary_dim / 2);
+        let st = store.q4.as_ref().expect("Qwen4's state");
+        let max_len = self.pass_pos.iter().max().map_or(0, |&p| p as usize + 1);
+        {
+            // the indexer's queries (normed, rotated) and its raw keys; the keys pooled from the groups this pass completes
+            let mut g = self.gpu.g();
+            let iq = g.tensor(t, ih * id);
+            let (rows, pages, runs) =
+                (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages), g.meta_buf(MetaBuf::QwRuns));
+            g.dispatch(
+                ModelKernel::Q4IdxPrep,
+                &[iq.buf(), &st.ik[full], iqk.buf(), vector(&idx.q_norm), &store.rope, &rows],
+                &[ih as u32, id as u32, eps.to_bits(), half as u32, store.max_pos as u32],
+                ((ih + 1) as u32, t as u32),
+            );
+            let groups = self
+                .run_list
+                .iter()
+                .map(|&(r0, n, _)| {
+                    (self.pass_pos[r0 + n - 1] as usize + 1) / ratio - self.pass_pos[r0] as usize / ratio
+                })
+                .max()
+                .unwrap_or(0);
+            if groups > 0 {
+                g.dispatch(
+                    ModelKernel::Q4IdxPool,
+                    &[&st.pk[full], &st.ik[full], vector(&idx.k_norm), &store.rope, &rows, &pages, &runs],
+                    &[id as u32, ratio as u32, eps.to_bits(), half as u32, store.max_pos as u32, PAGE as u32],
+                    (groups as u32, self.run_list.len() as u32),
+                );
+            }
+            if max_len < (nb + 1) * ratio {
+                // (no row has more than `nb` complete groups to choose from: it attends to all its keys)
+                drop(g);
+                return self.gated_attention(store, full, 0, q, k, v, Some(q_norm), Some(k_norm));
+            }
+            let qo = qk_prep(&mut g, store, full, q, k, v, Some(q_norm), Some(k_norm));
+            let stride = max_len / ratio + 1;
+            let (sc, sel) = (g.tensor(t, stride), g.tensor(t, nb));
+            g.dispatch(
+                ModelKernel::Q4IdxScore,
+                &[sc.buf(), iq.buf(), &st.pk[full], &rows, &pages],
+                &[ih as u32, id as u32, ratio as u32, nb as u32, stride as u32, PAGE as u32],
+                (stride.div_ceil(128) as u32, t as u32),
+            );
+            g.dispatch(
+                ModelKernel::Q4IdxSelect,
+                &[sel.buf(), sc.buf(), &rows],
+                &[nb as u32, ratio as u32, stride as u32],
+                (1, t as u32),
+            );
+            let o = g.tensor(t, nh * hd);
+            let scale: f32 = 1.0 / (hd as f32).sqrt();
+            let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
+            g.dispatch(
+                ModelKernel::Q4IdxAttn { hd, maxk: (nb + 1) * ratio - 1, f16: store.kv.f16 },
+                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
+                &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32],
+                (nh as u32, t as u32),
+            );
+            o
+        }
+    }
+}

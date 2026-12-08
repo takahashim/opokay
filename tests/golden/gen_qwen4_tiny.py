@@ -1,13 +1,13 @@
-import json, sys, torch
+import json, os, sys, torch
 from transformers import AutoConfig
 from transformers.models.qwen4_moe import configuration_qwen4_moe as C, modeling_qwen4_moe as M
 out = sys.argv[1]
 torch.manual_seed(0)
 cfg = C.Qwen4MoeTextConfig(
     vocab_size=512, hidden_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
-    head_dim=32, linear_conv_kernel_dim=4, linear_key_head_dim=16, linear_value_head_dim=16,
+    head_dim=32, linear_conv_kernel_dim=4, linear_key_head_dim=int(os.environ.get("LIN_DIM", 16)), linear_value_head_dim=int(os.environ.get("LIN_DIM", 16)),
     linear_num_key_heads=2, linear_num_value_heads=4, moe_intermediate_size=32, shared_expert_intermediate_size=32,
-    num_experts_per_tok=2, num_experts=8, hc_count=4, hc_lowrank=16, ple_layer_ids=[2], ple_embed_dim=32,
+    num_experts_per_tok=2, num_experts=8, hc_count=4, hc_lowrank=int(os.environ.get("HC_LOW", 16)), ple_layer_ids=[2], ple_embed_dim=32,
     ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=1000,
     make_ngram_vocab_size_divisible_by=16, seed=1234, indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16,
     indexer_budget=8, indexer_compress_ratio=4, output_gate_type="sigmoid", eos_token_id=1, bos_token_id=1,
@@ -20,6 +20,19 @@ with torch.no_grad():
         if p.dim() == 1 and p.numel() > 1 and 'norm' in n: p.copy_(torch.randn_like(p) * 0.1)
         elif 'A_log' in n or 'dt_bias' in n: pass
         else: p.copy_(torch.randn_like(p) * (0.15 if p.dim() > 1 else 0.1))
+# SNAP=1: every matrix whose rows are blocks of 32 takes values the GPU's Q8 keeps exactly (blocks of 32
+# int8 values with an f16 scale, max|w| / 127), and the routers' and the embeddings' bf16 ones, so that the
+# GPU's weights are the f32 reference's own (tests/qwen4_vs_cpu.rs)
+if os.environ.get("SNAP"):
+    with torch.no_grad():
+        for n, p in m.named_parameters():
+            if "embed_tokens" in n or n.endswith("mlp.gate.weight"):
+                p.copy_(p.to(torch.bfloat16).float())
+            elif p.dim() >= 2 and p.shape[-1] % 32 == 0:
+                b = p.reshape(-1, 32)
+                sc = (b.abs().amax(1, keepdim=True) / 127).to(torch.float16).float()
+                q = torch.where(sc > 0, (b / sc.clamp_min(1e-30)).round().clamp(-127, 127), torch.zeros_like(b))
+                p.copy_((q * sc).reshape(p.shape))
 # written by hand, with the names and shapes of the real checkpoint (`save_pretrained` splits the
 # experts into one tensor each): the language model under `model.language_model.`, the experts fused,
 # the n-gram table in one piece (the real one is 128 shards)

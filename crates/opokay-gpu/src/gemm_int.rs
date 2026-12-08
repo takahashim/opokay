@@ -234,7 +234,6 @@ pub const FORMATS: [IntFmt; 11] = [
 
 impl IntFmt {
     /// Whether the kernel first fills a table in workgroup memory (with 256 lanes).
-    #[cfg(test)]
     pub fn has_table(&self) -> bool {
         !self.init.is_empty()
     }
