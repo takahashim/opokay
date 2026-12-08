@@ -527,6 +527,7 @@ struct P { nh: u32, nkv: u32, ratio: u32, nb: u32, scale: f32, page: u32, splits
 var<immediate> p: P;
 const HD: u32 = HDu;
 const G: u32 = Gu;
+const GPV: u32 = GPVu;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> kc: KVTYPE;
@@ -535,8 +536,8 @@ const G: u32 = Gu;
 @group(0) @binding(5) var<storage, read> sel: array<u32>;
 @group(0) @binding(6) var<storage, read> rmeta: array<vec4<u32>>;
 @group(0) @binding(7) var<storage, read> pages: array<u32>;
-var<workgroup> qs: array<f32, QSLEN>;
-var<workgroup> sc: array<f32, SCLEN>;
+var<workgroup> qs: array<vec4<f32>, QSLEN>;
+var<workgroup> sc: array<vec4<f32>, SCLEN>;
 var<workgroup> slots: array<u32, 256>;
 var<workgroup> red: array<f32, 256>;
 
@@ -553,7 +554,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let complete = len / p.ratio;
     var n = len;
     if (complete > p.nb) { n = p.nb * p.ratio + len - complete * p.ratio; }
-    for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
+    for (var i = li; i < G * HD / 4u; i += 256u) {
+        let b = (r * p.nh + h0) * HD + i * 4u;
+        qs[i] = vec4<f32>(q[b], q[b + 1u], q[b + 2u], q[b + 3u]);
+    }
     workgroupBarrier();
     STATE
     CHUNKS
@@ -569,9 +573,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             slots[li] = slot;
             let base = slot * kvd + kvh * HD;
             DOT_INIT
-            for (var i = 0u; i < HD; i += 2u) {
-                let kk = read_k(base + i);
-                DOT_ACC
+            for (var i = 0u; i < HD; i += 8u) {
+                let kk0 = vec4<f32>(read_k(base + i), read_k(base + i + 2u));
+                let kk1 = vec4<f32>(read_k(base + i + 4u), read_k(base + i + 6u));
+                DOT_ACC0
+                DOT_ACC1
             }
             SC_STORE
         } else {
@@ -583,7 +589,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         if (li < G * 32u) {
             let hh = li / 32u;
             var v = -3.0e38;
-            for (var k = 0u; k < 8u; k++) { v = max(v, sc[hh * 256u + li % 32u + 32u * k]); }
+            for (var k = 0u; k < 8u; k++) { v = max(v, sc[(li % 32u + 32u * k) * GPV + hh / 4u][hh % 4u]); }
             red[li] = v;
         }
         workgroupBarrier();
@@ -596,10 +602,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         WEIGHTS
         workgroupBarrier();
         if (li < HD) {
+            // (4 keys at a time, their values read first; the keys past the last have no weight)
             let jn = min(256u, n - ck);
-            for (var jj = 0u; jj < jn; jj++) {
-                let v = read_v(slots[jj] * kvd + kvh * HD + li);
-                ACCUM
+            for (var j0 = 0u; j0 < jn; j0 += 4u) {
+                let v0 = read_v(slots[j0] * kvd + kvh * HD + li);
+                let v1 = read_v(slots[j0 + 1u] * kvd + kvh * HD + li);
+                let v2 = read_v(slots[j0 + 2u] * kvd + kvh * HD + li);
+                let v3 = read_v(slots[j0 + 3u] * kvd + kvh * HD + li);
+                ACCUM0
+                ACCUM1
+                ACCUM2
+                ACCUM3
             }
         }
         workgroupBarrier();
@@ -655,21 +668,38 @@ pub fn idx_merge(g: usize) -> String {
 /// (as `qk_prep`). `split`: a workgroup takes one of `p.splits` ranges of a (KV head, row)'s keys
 /// and writes its part for [`IDX_MERGE`] (few rows, so few workgroups, otherwise).
 pub fn idx_attn(hd: usize, g: usize, f16: bool, split: bool) -> String {
-    assert!((1..=8).contains(&g) && hd <= 256 && hd.is_multiple_of(2), "indexed attention for {g} heads of {hd}");
+    assert!((1..=8).contains(&g) && hd <= 256 && hd.is_multiple_of(8), "indexed attention for {g} heads of {hd}");
+    // (the scores of a key as `gpv` vec4s, a head to a component)
+    let gpv = g.div_ceil(4);
+    let at = |h: usize| format!("sc[li * {gpv}u + {}u].{}", h / 4, ["x", "y", "z", "w"][h % 4]);
     let each = |f: &dyn Fn(usize) -> String| (0..g).map(f).collect::<Vec<_>>().join("\n");
+    // (the weights of the key `k` of 4 of the chunk, and its value `v{k}`, into the heads' sums)
+    let accum = |k: usize| {
+        format!(
+            "{}\n                {}",
+            (0..gpv)
+                .map(|c| format!("let wv{k}_{c} = sc[(j0 + {k}u) * {gpv}u + {c}u];"))
+                .collect::<Vec<_>>()
+                .join("\n                "),
+            each(&|h| format!(
+                "let w{k}_{h} = wv{k}_{}.{}; a{h} += w{k}_{h} * v{k}; l{h} += w{k}_{h};",
+                h / 4,
+                ["x", "y", "z", "w"][h % 4]
+            ))
+        )
+    };
     let src = IDX_ATTN
         .replace("HDu", &format!("{hd}u"))
         .replace("Gu", &format!("{g}u"))
-        .replace("QSLEN", &(g * hd).to_string())
-        .replace("SCLEN", &(g * 256).to_string())
+        .replace("QSLEN", &(g * hd / 4).to_string())
+        .replace("SCLEN", &(256 * gpv).to_string())
+        .replace("GPVu", &format!("{gpv}u"))
         .replace("STATE", &each(&|h| format!("var m{h} = -3.0e38; var l{h} = 0.0; var a{h} = 0.0;")))
         .replace("DOT_INIT", &each(&|h| format!("var d{h} = 0.0;")))
-        .replace(
-            "DOT_ACC",
-            &each(&|h| format!("d{h} += qs[{h}u * HD + i] * kk.x + qs[{h}u * HD + i + 1u] * kk.y;")),
-        )
-        .replace("SC_STORE", &each(&|h| format!("sc[{h}u * 256u + li] = d{h} * p.scale;")))
-        .replace("SC_INVALID", &each(&|h| format!("sc[{h}u * 256u + li] = -3.0e38;")))
+        .replace("DOT_ACC0", &each(&|h| format!("d{h} += dot(qs[{h}u * (HD / 4u) + i / 4u], kk0);")))
+        .replace("DOT_ACC1", &each(&|h| format!("d{h} += dot(qs[{h}u * (HD / 4u) + i / 4u + 1u], kk1);")))
+        .replace("SC_STORE", &each(&|h| format!("{} = d{h} * p.scale;", at(h))))
+        .replace("SC_INVALID", &each(&|h| format!("{} = -3.0e38;", at(h))))
         .replace(
             "RESCALE",
             &each(&|h| {
@@ -678,11 +708,11 @@ pub fn idx_attn(hd: usize, g: usize, f16: bool, split: bool) -> String {
                 )
             }),
         )
-        .replace("WEIGHTS", &each(&|h| format!("sc[{h}u * 256u + li] = exp(sc[{h}u * 256u + li] - m{h});")))
-        .replace(
-            "ACCUM",
-            &each(&|h| format!("let w{h} = sc[{h}u * 256u + jj]; a{h} += w{h} * v; l{h} += w{h};")),
-        )
+        .replace("WEIGHTS", &each(&|h| format!("{0} = exp({0} - m{h});", at(h))))
+        .replace("ACCUM0", &accum(0))
+        .replace("ACCUM1", &accum(1))
+        .replace("ACCUM2", &accum(2))
+        .replace("ACCUM3", &accum(3))
         .replace("KVH", if split { "let kvh = wg.x / p.splits;\n    let sp = wg.x % p.splits;" } else { "let kvh = wg.x;" })
         .replace(
             "CHUNKS",
