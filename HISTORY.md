@@ -3926,4 +3926,8 @@ unsloth/Llama-3.1-8B-Instruct (HF の bf16、4 ファイル 約 16 GB)。32 層�
   KV を f32 にしても (`-ctk f32 -ctv f32`、`-fa off` で 5.3892)、flash attention の有無 (`-fa off` 5.3970、`-fa on` 5.3660) でも直らず、`GGML_VK_DISABLE_COOPMAT=1` は 5.3772 で一部だけ。
   (`-fa off` が悪化するのは、flash attention でない経路のほうが f16 の丸めを多く通るためと見るが、確かめていない。)
 - **速さ** (GPU 既定、プリフィル): 8B の f16 / bf16 で約 290 tok/s (`qwen_ppl`)、f32 経路は約 100、`--gemm coop` は約 131 tok/s。
+- **greedy** (温度 0、6 プロンプト [日本語 3、英語 2、コード 1]、100 トークンまで、`date_string` は 08 Dec 2026 (UTC の日付に合わせた)、HF f32 の出力との一致): opokay の CPU (f32 参照実装) が **6 / 6**、llama.cpp (Vulkan、f16 の GGUF) が 5 / 6、opokay の GPU 既定が 4 / 6 (HF のディレクトリも Q8_0 の GGUF も)。
+  分かれたのは、GPU 既定がフィボナッチ (1 つ目の分かれ目 47 文字目) と光合成 (47 文字目)、llama.cpp が光合成 (47 文字目、GPU と同じ語を選ぶ)。Q8_0 の GPU はフィボナッチで 115 文字目まで同じ。
+  分かれ目の次トークンを CPU の f32 で調べた (`examples/greedy --ids`、分かれる手前までの列を渡す): フィボナッチは 1 位と 2 位の対数確率の差が 0.051、光合成は **0.002** (どちらもほぼ同点)。int8 のプリフィル GEMM の丸めで並びが入れ替わる所と読める。8.111 の 1B、8.117 の 3B と同じ傾向 (3B は GPU 既定 3 / 6、llama.cpp 5 / 6)。
+- **速さ** (`opokay chat`、780M、bf16 の HF のディレクトリ): プリフィル 56 トークンが 169 tok/s、デコード 10.3 tok/s。CPU (f32、`--cpu`) のデコードは 3.8 tok/s。
 
