@@ -3936,3 +3936,15 @@ unsloth/Llama-3.1-8B-Instruct (HF の bf16、4 ファイル 約 16 GB)。32 層�
   2 段の出力は GPU の既定 (`--exact-head` で切る) で、MTP のないモデルでも効いているので、上の greedy は 2 段の出力のまま測っていた。フィボナッチと光合成を `--exact-head` で測り直したが、分かれる位置は同じ (47 文字目)。分かれ目は 2 段の出力のせいではない。
   乱数の列 (平らな分布) は粗い写しに厳しい想定の試験で、実際の文での上位 1 つは greedy の一致 (4 / 6 は GPU の丸めの分) で見ているが、8B の 2 段の出力が実文の上位 20 を落とす割合は測っていない。
 
+### 8.132 Inkling 2 Mini に着手 (2026-12-09)
+
+ユーザーの決定で、Thinking Machines の Inkling 2 Mini (`inkling2_loop`、物理 24 層のループ型 MoE、総 26.4B、活性約 3.4B、Apache 2.0) を読めるようにする。
+仕様は HF の `modeling_inkling2_loop.py` (新しい venv `~/.venvs/tfmain`: torch 2.15 CPU、transformers 5.28.0.dev0 = main。`yaxen-ref` の 5.23 には Small の `inkling2` しかない) と
+llama.cpp-new の `src/models/inkling2*.cpp`、`conversion/inkling2.py` を読み、`docs/inkling2-spec.md` にまとめた。
+
+- GGUF (`ggml-org/Inkling-2-Mini-GGUF`) の型を、IQ4_NL と Q8_0 のファイルの先頭 32 MB (ヘッダ) を範囲指定で読んで調べた (本体は取っていない): IQ4_NL のファイルでは
+  **エキスパートの 2 種だけが IQ4_NL (40 テンソル)**、それ以外の行列は Q8_0 (186)、小さいものは F32 (478)。Q8_0 のファイルは Q8_0 と F32 だけ。FP8 の型はない (MXFP8 は Q8_0 に変換されている)。新しく要る型は IQ4_NL だけ。
+  トークナイザは `gpt2` (BPE) で pre が `inkling2` (新しい前処理の正規表現)、語彙 200,058 (埋め込みは 201,024 行)、チャットテンプレートはトークンに `<|message_user|>` などを使う新しい形。
+- 極小の乱数モデルを HF で作る `tests/golden/gen_inkling2_tiny.py` を書いた (8 層、ブロック 2 層、ループは 2〜5 層を 3 回、窓 8、相対バイアスの範囲 16、クリップが効く設定、対数スケールが 8 位置から効く):
+  HF 側は動いた (651,648 パラメータ、訪問 16 回、logits 40 x 500)。次は Rust の CPU の参照実装を書き、この出力と 1e-6 台で比べる。
+
