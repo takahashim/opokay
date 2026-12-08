@@ -33,6 +33,9 @@ pub enum OutType {
     F16,
     Bf16,
     Q8_0,
+    Q4K,
+    Q5K,
+    Q6K,
 }
 
 impl OutType {
@@ -42,7 +45,10 @@ impl OutType {
             "f16" => OutType::F16,
             "bf16" => OutType::Bf16,
             "q8_0" => OutType::Q8_0,
-            other => bail!("unknown output type {other:?} (f32, f16, bf16 or q8_0)"),
+            "q4_k" | "q4k" => OutType::Q4K,
+            "q5_k" | "q5k" => OutType::Q5K,
+            "q6_k" | "q6k" => OutType::Q6K,
+            other => bail!("unknown output type {other:?} (f32, f16, bf16, q8_0, q4_k, q5_k or q6_k)"),
         })
     }
 
@@ -53,6 +59,9 @@ impl OutType {
             OutType::F16 => GgmlType::F16,
             OutType::Bf16 => GgmlType::Bf16,
             OutType::Q8_0 => GgmlType::Q8_0,
+            OutType::Q4K => GgmlType::Q4K,
+            OutType::Q5K => GgmlType::Q5K,
+            OutType::Q6K => GgmlType::Q6K,
         }
     }
 
@@ -62,6 +71,10 @@ impl OutType {
             OutType::F32 => 0,
             OutType::F16 => 1,
             OutType::Q8_0 => 7,
+            // (`llama_ftype` has no file of one K-quant alone: the "small" mixture of each is the nearest)
+            OutType::Q4K => 14,
+            OutType::Q5K => 16,
+            OutType::Q6K => 18,
             OutType::Bf16 => 32,
         }
     }
@@ -71,7 +84,7 @@ impl OutType {
         self.ggml_type().bytes_for(n)
     }
 
-    /// Whether a row of `cols` values can be stored this way: Q8_0 takes whole blocks.
+    /// Whether a row of `cols` values can be stored this way: the quantized types take whole blocks.
     pub fn fits(self, cols: usize) -> bool {
         cols.is_multiple_of(self.ggml_type().block().0)
     }
@@ -80,6 +93,13 @@ impl OutType {
 /// `x` stored as `ty`, as llama.cpp's converter (`gguf-py`) stores it. `x` is the tensor in
 /// row-major order; Q8_0 blocks run along it, so its last dimension has to be a multiple of 32.
 pub fn encode(ty: OutType, x: &[f32]) -> Result<Vec<u8>> {
+    encode_rows(ty, x, x.len(), None)
+}
+
+/// [`encode`] for a matrix of rows of `n_per_row` values, with `imatrix` (the importance of each of a row's
+/// columns: the mean square of the input that column meets) for the K-quants, which weigh their error by it as
+/// llama.cpp's `quantize_*_impl` do. The other types ignore it.
+pub fn encode_rows(ty: OutType, x: &[f32], n_per_row: usize, imatrix: Option<&[f32]>) -> Result<Vec<u8>> {
     ensure!(x.len().is_multiple_of(ty.ggml_type().block().0), "{} values are not whole blocks of {ty:?}", x.len());
     Ok(match ty {
         OutType::F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -89,6 +109,11 @@ pub fn encode(ty: OutType, x: &[f32]) -> Result<Vec<u8>> {
             let mut out = vec![0u8; ty.nbytes(x.len())];
             out.par_chunks_mut(34).zip(x.par_chunks(32)).for_each(|(o, block)| q8_0_block(block, o));
             out
+        }
+        OutType::Q4K | OutType::Q5K | OutType::Q6K => {
+            ensure!(n_per_row.is_multiple_of(256) && x.len().is_multiple_of(n_per_row), "rows of {n_per_row} values");
+            ensure!(imatrix.is_none_or(|w| w.len() == n_per_row), "an importance for each of {n_per_row} columns");
+            crate::quantize::quantize_k(ty.ggml_type(), x, n_per_row, imatrix)
         }
     })
 }
@@ -345,6 +370,19 @@ mod tests {
         assert_eq!(out[4] as i8, 3);
         // an all-zero block has a zero scale and zeros
         assert!(encode(OutType::Q8_0, &[0.0; 32]).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn q4_k_reads_back_close_to_what_was_written() {
+        let x: Vec<f32> = (0..512).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
+        let bytes = encode(OutType::Q4K, &x).unwrap();
+        assert_eq!(bytes.len(), 2 * 144);
+        let y = crate::ggml::dequantize(GgmlType::Q4K, &bytes, x.len());
+        let worst = x.iter().zip(&y).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        // (16 levels over a sub-block's range of about 4: half a step is 0.13)
+        assert!(worst < 0.15, "worst error {worst}");
+        assert!(OutType::Q4K.fits(512) && !OutType::Q4K.fits(64));
+        assert_eq!(OutType::parse("Q4_K").unwrap(), OutType::Q4K);
     }
 
     #[test]

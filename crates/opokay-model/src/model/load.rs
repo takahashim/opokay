@@ -24,12 +24,32 @@ impl<B: Backend> Loader<'_, B> {
 
     fn mat(&mut self, t: &TensorRef) -> Result<B::Weight> {
         self.count(t);
-        self.b.load_matrix(t)
+        let w = self.b.load_matrix(t)?;
+        self.name(&w, &[t]);
+        Ok(w)
     }
 
     fn stacked(&mut self, parts: &[&TensorRef]) -> Result<B::Weight> {
         parts.iter().for_each(|t| self.count(t));
-        self.b.load_stacked(parts)
+        let w = self.b.load_stacked(parts)?;
+        self.name(&w, parts);
+        Ok(w)
+    }
+
+    /// Tells a backend that wants them ([`Backend::collects_imatrix`]) the checkpoint's names of the
+    /// tensors `w` was loaded from, found by where their bytes are.
+    fn name(&mut self, w: &B::Weight, parts: &[&TensorRef]) {
+        if !self.b.collects_imatrix() {
+            return;
+        }
+        let names: Vec<String> = parts
+            .iter()
+            .filter_map(|t| {
+                let at = t.bytes().as_ptr();
+                self.s.map.iter().find(|(_, v)| std::ptr::eq(v.bytes().as_ptr(), at)).map(|(n, _)| n.clone())
+            })
+            .collect();
+        self.b.name_weight(w, names);
     }
 
     fn vector(&mut self, v: &[f32]) -> Result<B::Weight> {
@@ -381,6 +401,7 @@ impl<B: Backend> Model<B> {
         let head_t = if cfg.tie_embeddings { embed_t } else { s.get("lm_head.weight", "output.weight")? };
         ld.count(head_t);
         let lm_head = ld.b.load_output(head_t)?;
+        ld.name(&lm_head, &[head_t]);
         let head_t = head_t.clone();
         let softcap = cfg.gemma().map_or(0.0, |g| g.logit_softcap);
         // (Qwen4 has no final norm: its last hyper-connection, `q4`'s head, mixes the streams)

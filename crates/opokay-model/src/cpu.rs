@@ -101,6 +101,15 @@ pub struct Cpu {
     embedding: EmbeddingRows,
     /// The loaded table's rows are rounded to bf16 (by `embedding` and the table's format).
     round_embedding: bool,
+    /// With [`Cpu::collecting_imatrix`]: what each named matrix has been multiplied with, by [`Mat::id`].
+    imatrix: Option<std::collections::HashMap<usize, Collected>>,
+}
+
+/// The sum of the squares of the values each column of a matrix's input has had, over the rows run so far.
+struct Collected {
+    names: Vec<String>,
+    sum2: Vec<f64>,
+    rows: usize,
 }
 
 /// How [`Cpu`] reads the rows of the embedding table.
@@ -120,6 +129,25 @@ pub enum EmbeddingRows {
 impl Cpu {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A backend that, as the model runs, adds up the squares of what every matrix (one that was
+    /// loaded with a name) is multiplied with, for an importance matrix ([`Cpu::take_imatrix`]).
+    pub fn collecting_imatrix() -> Self {
+        Cpu { imatrix: Some(Default::default()), ..Self::default() }
+    }
+
+    /// What was collected, under each name of the checkpoint's tensors; the collection starts over.
+    pub fn take_imatrix(&mut self) -> Vec<(String, opokay_core::imatrix::Sums)> {
+        let mut out = Vec::new();
+        for c in self.imatrix.iter_mut().flat_map(|m| m.values_mut()) {
+            for name in &c.names {
+                out.push((name.clone(), opokay_core::imatrix::Sums { sum2: c.sum2.clone(), rows: c.rows }));
+            }
+            c.sum2.iter_mut().for_each(|v| *v = 0.0);
+            c.rows = 0;
+        }
+        out
     }
 
     /// A CPU backend that reads the embedding's rows as `embedding` says.
@@ -279,8 +307,26 @@ impl QwenOps for Cpu {
         x.data.iter_mut().zip(&d.data).for_each(|(a, &b)| *a += b);
     }
 
+    fn collects_imatrix(&self) -> bool {
+        self.imatrix.is_some()
+    }
+
+    fn name_weight(&mut self, w: &Weight, names: Vec<String>) {
+        if let (Some(map), Weight::Matrix(m)) = (&mut self.imatrix, w) {
+            map.insert(m.id, Collected { names, sum2: vec![0.0; m.k], rows: 0 });
+        }
+    }
+
     fn matmul(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         let m = w.mat();
+        if let Some(c) = self.imatrix.as_mut().and_then(|map| map.get_mut(&m.id)) {
+            for row in x.data.chunks(x.cols) {
+                for (s, &v) in c.sum2.iter_mut().zip(row) {
+                    *s += (v as f64) * (v as f64);
+                }
+            }
+            c.rows += x.rows;
+        }
         tensor(x.rows, m.n, matmul(&x.data, x.rows, m))
     }
 

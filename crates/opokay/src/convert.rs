@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use opokay_core::gguf_write::{GgufWriter, Meta, OutType, QUANT_VERSION, encode};
+use opokay_core::gguf_write::{GgufWriter, Meta, OutType, QUANT_VERSION, encode, encode_rows};
+use opokay_core::imatrix::Imatrix;
 use opokay_core::weights::Weights;
 use serde_json::Value;
 
@@ -29,9 +30,15 @@ pub struct ConvertArgs {
     /// The file to write (it must not exist).
     #[arg(short, long)]
     pub out: PathBuf,
-    /// How the weights are stored: f32, f16, bf16 or q8_0 (1-d tensors and norms stay f32).
+    /// How the weights are stored (1-d tensors and norms stay f32): f32, f16, bf16, q8_0; one K-quant for
+    /// every weight, q4_k, q5_k or q6_k; or one of llama.cpp's mixtures of them, q4_k_s, q4_k_m, q5_k_s or
+    /// q5_k_m (the output matrix, half of the attention `v` and FFN `down` weights in a higher one).
     #[arg(long, default_value = "f16")]
     pub outtype: String,
+    /// An importance matrix (`opokay imatrix`'s, or llama.cpp's, GGUF or the older `.dat`) the K-quants
+    /// weigh their error by.
+    #[arg(long)]
+    pub imatrix: Option<PathBuf>,
     /// The model's name in the file (by default the directory's).
     #[arg(long)]
     pub name: Option<String>,
@@ -41,9 +48,14 @@ pub struct ConvertArgs {
 }
 
 pub fn run(args: &ConvertArgs) -> Result<()> {
-    let ty = OutType::parse(&args.outtype)?;
+    let mix = Mix::parse(&args.outtype)?;
+    let imatrix = args.imatrix.as_deref().map(Imatrix::load).transpose()?;
+    if let Some(m) = &imatrix {
+        eprintln!("[importance matrix: {} tensors, {} chunks]", m.len(), m.chunks);
+    }
     let started = std::time::Instant::now();
-    let bytes = convert(&args.model_dir, &args.out, ty, args.name.as_deref(), !args.no_chat_template)?;
+    let bytes =
+        convert_with(&args.model_dir, &args.out, mix, imatrix.as_ref(), args.name.as_deref(), !args.no_chat_template)?;
     eprintln!(
         "[wrote {} ({:.2} GiB) in {:.1} s]",
         args.out.display(),
@@ -53,12 +65,96 @@ pub fn run(args: &ConvertArgs) -> Result<()> {
     Ok(())
 }
 
-/// Writes the checkpoint in `dir` to `out` as `ty`; returns the file's size.
-pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_template: bool) -> Result<u64> {
+/// What the weights are stored as: one type for all of them, or one of llama.cpp's mixtures of K-quants
+/// (`llama-quantize`'s `Q4_K_S`, ...), which keep the output matrix and some of the layers' weights in a
+/// higher one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mix {
+    Pure(OutType),
+    Q4KS,
+    Q4KM,
+    Q5KS,
+    Q5KM,
+}
+
+impl From<OutType> for Mix {
+    fn from(t: OutType) -> Self {
+        Mix::Pure(t)
+    }
+}
+
+impl Mix {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "q4_k_s" | "q4ks" => Mix::Q4KS,
+            "q4_k_m" | "q4km" => Mix::Q4KM,
+            "q5_k_s" | "q5ks" => Mix::Q5KS,
+            "q5_k_m" | "q5km" => Mix::Q5KM,
+            other => Mix::Pure(OutType::parse(other)?),
+        })
+    }
+
+    /// `general.file_type` (`llama_ftype`).
+    fn file_type(self) -> u32 {
+        match self {
+            Mix::Pure(t) => t.file_type(),
+            Mix::Q4KS => 14,
+            Mix::Q4KM => 15,
+            Mix::Q5KS => 16,
+            Mix::Q5KM => 17,
+        }
+    }
+
+    /// The type most weights have.
+    fn base(self) -> OutType {
+        match self {
+            Mix::Pure(t) => t,
+            Mix::Q4KS | Mix::Q4KM => OutType::Q4K,
+            Mix::Q5KS | Mix::Q5KM => OutType::Q5K,
+        }
+    }
+}
+
+/// What the choice of a weight's type depends on besides the weight: how many there are of the ones the
+/// mixtures give more bits (llama.cpp counts `attn_v` and `ffn_down` tensors), and whether the output
+/// matrix is the embedding table.
+#[derive(Debug, Clone, Copy)]
+struct Counts {
+    attn_v: usize,
+    ffn_down: usize,
+    tied: bool,
+}
+
+/// llama.cpp's `use_more_bits`: the first eighth of the layers, the last eighth, and every third of the rest.
+fn use_more_bits(i: usize, n: usize) -> bool {
+    i < n / 8 || i >= 7 * n / 8 || (i - n / 8) % 3 == 2
+}
+
+/// Writes the checkpoint in `dir` to `out` as `ty` (a type, or a [`Mix`]); returns the file's size.
+#[cfg(test)]
+pub fn convert(dir: &Path, out: &Path, ty: impl Into<Mix>, name: Option<&str>, chat_template: bool) -> Result<u64> {
+    convert_with(dir, out, ty.into(), None, name, chat_template)
+}
+
+/// [`convert`], the K-quants weighing their error by `imatrix` where it has an entry for the tensor.
+pub fn convert_with(
+    dir: &Path,
+    out: &Path,
+    ty: Mix,
+    imatrix: Option<&Imatrix>,
+    name: Option<&str>,
+    chat_template: bool,
+) -> Result<u64> {
     let config = read_json(&dir.join("config.json"))?;
     let hp = Hyper::read(&config)?;
     let weights = Weights::open(dir).with_context(|| format!("reading the weights in {}", dir.display()))?;
     let plan = plan_tensors(&weights, &hp)?;
+    let counts = Counts {
+        attn_v: plan.iter().filter(|t| t.gguf_name.ends_with(".attn_v.weight")).count(),
+        ffn_down: plan.iter().filter(|t| t.gguf_name.ends_with(".ffn_down.weight")).count(),
+        tied: hp.tied,
+    };
+    let mut without = 0;
 
     let mut w = GgufWriter::new();
     let total: usize = plan.iter().map(|t| t.shape.iter().product::<usize>()).sum();
@@ -67,12 +163,16 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
     w.add("general.type", Meta::Str("model".into()));
     w.add("general.name", Meta::Str(model_name));
     w.add("general.size_label", Meta::Str(size_label(total)));
-    hp.add_to(&mut w, ty);
+    hp.add_to(&mut w, ty.file_type());
     w.add("general.quantization_version", Meta::U32(QUANT_VERSION));
     Tokenizer::read(dir, &config, hp.vocab_size, chat_template, hp.arch)?.add_to(&mut w);
 
     for t in plan {
-        let (name, shape, dtype) = (t.gguf_name.clone(), t.shape.clone(), t.ty(ty));
+        let (name, shape, dtype) = (t.gguf_name.clone(), t.shape.clone(), t.ty(ty, counts));
+        let weights_of = imatrix.and_then(|m| m.get(&name)).map(<[f32]>::to_vec);
+        if imatrix.is_some() && weights_of.is_none() && matches!(dtype, OutType::Q4K | OutType::Q5K | OutType::Q6K) {
+            without += 1;
+        }
         let tensor = weights.get(&t.hf_name)?;
         // (llama.cpp permutes a Llama's q and k rows for its rope; Qwen2's it leaves alone)
         let heads = hp.arch.permutes_qk().then(|| permuted_heads(&name, &hp)).flatten();
@@ -84,12 +184,17 @@ pub fn convert(dir: &Path, out: &Path, ty: OutType, name: Option<&str>, chat_tem
             if let Some(heads) = heads {
                 permute_rows(&mut values, rows, cols, heads);
             }
-            encode(dtype, &values)
+            encode_rows(dtype, &values, cols, weights_of.as_deref())
         })?;
     }
     if let Some(factors) = &hp.rope_factors {
         let factors = factors.clone();
         w.add_tensor("rope_freqs.weight", &[factors.len()], OutType::F32, move || encode(OutType::F32, &factors))?;
+    }
+    if without > 0 {
+        eprintln!(
+            "[{without} K-quantized tensors have no entry in the importance matrix and are quantized without it]"
+        );
     }
     w.write(out)?;
     Ok(std::fs::metadata(out)?.len())
@@ -309,7 +414,7 @@ impl Hyper {
         self.head_dim.unwrap_or(self.hidden / self.heads)
     }
 
-    fn add_to(&self, w: &mut GgufWriter, ty: OutType) {
+    fn add_to(&self, w: &mut GgufWriter, file_type: u32) {
         let a = self.arch.name();
         w.add(&format!("{a}.block_count"), Meta::U32(self.layers as u32));
         w.add(&format!("{a}.context_length"), Meta::U32(self.context as u32));
@@ -332,7 +437,7 @@ impl Hyper {
             w.add(&format!("{a}.attention.key_length"), Meta::U32(d as u32));
             w.add(&format!("{a}.attention.value_length"), Meta::U32(d as u32));
         }
-        w.add("general.file_type", Meta::U32(ty.file_type()));
+        w.add("general.file_type", Meta::U32(file_type));
     }
 }
 
@@ -344,21 +449,50 @@ struct Planned {
 }
 
 impl Planned {
-    /// 1-d tensors and norms stay f32, as the converter keeps them; a weight whose rows are
-    /// not whole Q8_0 blocks falls back to f16, as it does.
-    fn ty(&self, out: OutType) -> OutType {
+    /// The layer a GGUF name (`blk.N.…`) is in.
+    fn layer(&self) -> Option<usize> {
+        self.gguf_name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+    }
+
+    /// 1-d tensors and norms stay f32, as the converter keeps them. The rest is `mix`'s: for the
+    /// mixtures what llama.cpp's `llama_tensor_get_type` chooses for a dense model without experts
+    /// (the 70B's `attn_v` bump and the falcon rules are left out). A weight whose rows are not whole
+    /// blocks of its type falls to Q8_0 if they are whole blocks of that, else to f16 (llama.cpp
+    /// has Q5_0 and Q5_1 in between, which this does not write).
+    fn ty(&self, mix: Mix, counts: Counts) -> OutType {
         if self.shape.len() <= 1 || self.gguf_name.ends_with("_norm.weight") {
-            OutType::F32
-        } else if !out.fits(*self.shape.last().unwrap()) {
-            OutType::F16
+            return OutType::F32;
+        }
+        let cols = *self.shape.last().unwrap();
+        let name = self.gguf_name.as_str();
+        let (i, base) = (self.layer().unwrap_or(0), mix.base());
+        let wanted = match mix {
+            Mix::Pure(_) => base,
+            _ if name == "output.weight" || (counts.tied && name == "token_embd.weight") => {
+                if !cols.is_multiple_of(256) { OutType::Q8_0 } else { OutType::Q6K }
+            }
+            Mix::Q4KM | Mix::Q5KM if name.ends_with(".attn_v.weight") && use_more_bits(i, counts.attn_v) => {
+                OutType::Q6K
+            }
+            Mix::Q4KM | Mix::Q5KM if name.ends_with(".ffn_down.weight") && use_more_bits(i, counts.ffn_down) => {
+                OutType::Q6K
+            }
+            Mix::Q4KS if name.ends_with(".attn_v.weight") && i < 4 => OutType::Q5K,
+            Mix::Q4KS if name.ends_with(".ffn_down.weight") && i < counts.ffn_down / 8 => OutType::Q5K,
+            _ => base,
+        };
+        if wanted.fits(cols) {
+            wanted
+        } else if OutType::Q8_0.fits(cols) && matches!(wanted, OutType::Q4K | OutType::Q5K | OutType::Q6K) {
+            OutType::Q8_0
         } else {
-            out
+            OutType::F16
         }
     }
 }
 
 /// llama.cpp's name for a checkpoint's tensor, or None for what is left out.
-fn gguf_name(hf: &str) -> Result<Option<String>> {
+pub(crate) fn gguf_name(hf: &str) -> Result<Option<String>> {
     if hf.ends_with(".rotary_emb.inv_freq") || hf.ends_with(".attention.masked_bias") || hf.ends_with(".attention.bias")
     {
         return Ok(None);
@@ -749,17 +883,47 @@ mod tests {
     }
 
     #[test]
-    fn a_q8_0_weight_with_a_short_row_falls_back_to_f16() {
+    fn the_type_of_a_weight_follows_the_mixture_and_the_shape_of_its_rows() {
         let t = |name: &str, shape: &[usize]| Planned {
             hf_name: String::new(),
             gguf_name: name.into(),
             shape: shape.to_vec(),
         };
-        assert_eq!(t("blk.0.attn_q.weight", &[4, 64]).ty(OutType::Q8_0), OutType::Q8_0);
-        assert_eq!(t("blk.0.attn_q.weight", &[4, 48]).ty(OutType::Q8_0), OutType::F16);
-        assert_eq!(t("blk.0.attn_q.bias", &[48]).ty(OutType::Q8_0), OutType::F32);
-        assert_eq!(t("blk.0.attn_norm.weight", &[64]).ty(OutType::F16), OutType::F32);
-        assert_eq!(t("token_embd.weight", &[10, 64]).ty(OutType::Bf16), OutType::Bf16);
+        const C0: Counts = Counts { attn_v: 1, ffn_down: 1, tied: false };
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 64]).ty(OutType::Q8_0.into(), C0), OutType::Q8_0);
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 48]).ty(OutType::Q8_0.into(), C0), OutType::F16);
+        assert_eq!(t("blk.0.attn_q.bias", &[48]).ty(OutType::Q8_0.into(), C0), OutType::F32);
+        // (Q4_K takes rows of 256: a Q8_0-sized row falls back to f16)
+        let c = Counts { attn_v: 8, ffn_down: 8, tied: false };
+        let (q4, mix) = (Mix::Pure(OutType::Q4K), Mix::Q4KM);
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 256]).ty(q4, c), OutType::Q4K);
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 64]).ty(q4, c), OutType::Q8_0);
+        assert_eq!(t("blk.0.attn_q.weight", &[4, 48]).ty(q4, c), OutType::F16);
+        // (Q4_K_M: the output matrix in Q6_K, `attn_v` in Q6_K for the first and last eighth of the layers
+        // and every third of the middle ones, the rest in Q4_K)
+        assert_eq!(t("output.weight", &[4, 256]).ty(mix, c), OutType::Q6K);
+        assert_eq!(t("token_embd.weight", &[4, 256]).ty(mix, c), OutType::Q4K);
+        assert_eq!(t("token_embd.weight", &[4, 256]).ty(mix, Counts { tied: true, ..c }), OutType::Q6K);
+        let v: Vec<OutType> = (0..8).map(|i| t(&format!("blk.{i}.attn_v.weight"), &[4, 256]).ty(mix, c)).collect();
+        assert_eq!(
+            v,
+            [
+                OutType::Q6K,
+                OutType::Q4K,
+                OutType::Q4K,
+                OutType::Q6K,
+                OutType::Q4K,
+                OutType::Q4K,
+                OutType::Q6K,
+                OutType::Q6K
+            ]
+        );
+        assert_eq!(t("blk.0.ffn_down.weight", &[4, 256]).ty(Mix::Q4KS, c), OutType::Q5K);
+        assert_eq!(t("blk.1.ffn_down.weight", &[4, 256]).ty(Mix::Q4KS, c), OutType::Q4K);
+        assert_eq!(t("blk.3.attn_v.weight", &[4, 256]).ty(Mix::Q4KS, c), OutType::Q5K);
+        assert_eq!(t("blk.4.attn_v.weight", &[4, 256]).ty(Mix::Q4KS, c), OutType::Q4K);
+        assert_eq!(t("blk.0.attn_norm.weight", &[64]).ty(OutType::F16.into(), C0), OutType::F32);
+        assert_eq!(t("token_embd.weight", &[10, 64]).ty(OutType::Bf16.into(), C0), OutType::Bf16);
     }
 
     #[test]

@@ -64,7 +64,8 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
 
 ```sh
 cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # OpenAI 互換サーバ (127.0.0.1:8080)
-./target/release/opokay convert HF_DIR -o MODEL.gguf [--outtype q8_0] [--no-chat-template]   # Qwen2 / Qwen2.5 / Llama の HF のディレクトリを GGUF に (Python 無し、HISTORY 8.85、8.111)
+./target/release/opokay convert HF_DIR -o MODEL.gguf [--outtype q8_0|q4_k_m|q4_k_s|q5_k_m|q5_k_s|q4_k|q5_k|q6_k] [--imatrix IM.gguf] [--no-chat-template]   # Qwen2 / Qwen2.5 / Llama の HF のディレクトリを GGUF に (Python 無し、HISTORY 8.85、8.111。K-quant は llama.cpp とバイト一致、HISTORY 8.119)
+./target/release/opokay imatrix HF_DIR_or_GGUF TEXT.txt -o IM.gguf [--ctx 512] [--chunks N]   # 重要度行列 (CPU、llama.cpp の形式、HISTORY 8.119)
 ./target/release/opokay chat HF_DIR --lora ADAPTER_DIR "..."   # Qwen2 / Qwen2.5 に LoRA の adapter を読み込み時に足す (merge しない、HISTORY 8.86)
 ./target/release/opokay summarize MODEL.gguf BOOK.epub -o SUMMARY.md   # PDF / EPUB / テキストの要約 (--dry-run で分け方だけ)
 ./target/release/opokay review MODEL.gguf ARTICLE.md [--prompt P.md]   # 自分のプロンプトで読ませる (既定は技術記事の下読み)

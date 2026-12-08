@@ -8,7 +8,14 @@ use rayon::prelude::*;
 pub struct Mat {
     pub n: usize,
     pub k: usize,
+    /// Tells this matrix from the others of the model (to attribute what runs through it).
+    pub id: usize,
     data: Data,
+}
+
+fn next_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 enum Data {
@@ -36,7 +43,7 @@ impl Mat {
         } else {
             Data::Quant(t.clone())
         };
-        Ok(Mat { n, k, data })
+        Ok(Mat { n, k, id: next_id(), data })
     }
 
     /// The rows of `parts` in order, in one matrix (bf16 if they all are, f32 otherwise).
@@ -64,7 +71,7 @@ impl Mat {
                 Data::F32(v)
             }
         };
-        Ok(Mat { n, k, data })
+        Ok(Mat { n, k, id: next_id(), data })
     }
 
     pub fn bytes(&self) -> usize {

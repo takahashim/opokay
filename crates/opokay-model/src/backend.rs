@@ -112,6 +112,15 @@ pub trait QwenOps {
 
     fn name(&self) -> String;
 
+    /// Whether the backend wants the names of the weights it is given ([`Backend::name_weight`]), to
+    /// attribute what it sees of each to its name (the importance matrix of a quantization).
+    fn collects_imatrix(&self) -> bool {
+        false
+    }
+    /// The checkpoint's names of the tensors a loaded weight is made of (more than one for a stacked
+    /// weight, whose parts read the same input).
+    fn name_weight(&mut self, _w: &Self::Weight, _names: Vec<String>) {}
+
     /// A matrix `[n, k]`.
     fn load_matrix(&mut self, t: &TensorRef) -> Result<Self::Weight>;
     /// A matrix made of the rows of `parts` in order (they share `k` and their format), so

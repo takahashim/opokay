@@ -15,6 +15,7 @@
 mod batch;
 mod convert;
 mod doc;
+mod imatrix;
 mod load;
 mod ocr;
 mod review;
@@ -70,6 +71,11 @@ enum Cmd {
     Convert {
         #[command(flatten)]
         args: convert::ConvertArgs,
+    },
+    /// An importance matrix for the K-quantizers from a model run on a text (the input of `convert --imatrix`).
+    Imatrix {
+        #[command(flatten)]
+        args: imatrix::ImatrixArgs,
     },
     /// The model behind a pipe: JSON requests on stdin, JSON answers on stdout (for the Ruby
     /// commands in `ruby/`; see `worker.rs`).
@@ -195,5 +201,6 @@ fn main() -> anyhow::Result<()> {
         Cmd::Worker { load } => worker::run(&load),
         Cmd::Ocr { args } => ocr::run(&args),
         Cmd::Convert { args } => convert::run(&args),
+        Cmd::Imatrix { args } => imatrix::run(&args),
     }
 }

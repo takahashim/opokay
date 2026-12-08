@@ -6,6 +6,7 @@ pub mod ggml;
 pub mod gguf;
 pub mod gguf_write;
 pub mod hub;
+pub mod imatrix;
 pub mod iq_tables;
 pub mod kv;
 pub mod layout;

@@ -42,7 +42,7 @@ subgroups, matrix cores 16x16)`. A software adapter such as llvmpipe is refused 
 cargo build --release -p opokay
 opokay chat MODEL.gguf [--think] [--greedy] [-n N] ["a question"]   # turns from stdin without a question
 opokay serve MODEL.gguf [--addr 127.0.0.1:8080]                     # OpenAI-compatible /v1/chat/completions
-opokay convert HF_DIR -o MODEL.gguf [--outtype f16|bf16|q8_0|f32]   # a Qwen2 / Qwen2.5 or Llama checkpoint as one GGUF file, without Python
+opokay convert HF_DIR -o MODEL.gguf [--outtype f16|bf16|q8_0|q4_k_m|q4_k_s|q5_k_m|q5_k_s|q4_k|q5_k|q6_k|f32] [--imatrix FILE]   # a Qwen2 / Qwen2.5 or Llama checkpoint as one GGUF file, without Python
 opokay chat HF_DIR --lora ADAPTER_DIR ["a question"]               # a Qwen2 / Qwen2.5 model with a LoRA adapter applied as it loads (no merged copy)
 opokay summarize MODEL.gguf BOOK.epub [-o SUMMARY.md]               # a summary of a PDF, EPUB or text file
 opokay review MODEL.gguf ARTICLE.md [--prompt PROMPT.md] [-o OUT.md] # a reading with a prompt of one's own

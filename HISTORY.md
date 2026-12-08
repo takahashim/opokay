@@ -3707,3 +3707,36 @@ Qwen4-35B-A3B (HF `qwen4_moe`、GGUF `qwen4exp`、2026-12-03 公開) を足す�
 **まだないこと**: 実物の GGUF の読み込み (分割ファイル、行の切り出し、`from_gguf`)、tokenizer の pre-tokenizer `qwen4`、チャットテンプレート (`Format::of` は Qwen3.5 のものを仮に使う、HF と未照合)、
 GPU (`Qwen4Ops` の既定が断る)、MTP、投機と rollback (PLE の状態と indexer の鍵は `restore_checkpoint` で戻らない)、2,048 位置を超える文脈での実物との照合 (極小モデルの予算 8 でしか選択を確かめていない)、
 `indexed_attention` と PLE の速さ (群の鍵を毎回作り直す)。
+
+### 8.119 K-quant の量子化 (Q4_K / Q5_K / Q6_K、混合、imatrix) を `convert` に (2026-12-08)
+
+`llama-quantize` に当たるものが無かった (`quantize.rs` は Q4_K と Q2_K の参照実装だけで、MTP 層と出力行列の読み込み時の写しに使っていた)。`opokay convert` に K-quant を足した。
+
+**量子化器**: `opokay-core/src/quantize.rs` に Q5_K、Q6_K、重要度つき (imatrix) の Q4_K / Q5_K / Q6_K を足した (`quantize_k(型, 値, 1 行の値の数, 重要度)`)。重要度が無ければ llama.cpp の `quantize_row_*_ref`、あれば `quantize_row_*_impl` (`make_qkx3_quants`、`make_qp_quants`、`make_qx_quants`) の写し。
+- **llama.cpp のバイトと一致**: `tests/golden/gen_quant.py` が llama.cpp の `libggml-base.so` の `ggml_quantize_chunk` を ctypes で呼び、12 行 × 768 値 (外れ値、全部 0 のブロック、一定のブロックを含む) を Q4_K / Q5_K / Q6_K、重要度なしとありで量子化した結果を `tests/golden/quant/` に置く。`k_quants_are_llama_cpps_bytes` が **6 通りすべて 36 ブロックずつバイト一致** (初回は Q4_K の 2 ブロックが 1 バイトずれた: `f32::max` は 0 と -0 のどちらを返すか決まっておらず、全部 0 のブロックの `dmin` が -0 になっていた。`if v > max` に直して一致)。
+- IQ4_NL (型番号 20、32 値 18 バイト、読むだけ) も `ggml.rs` に足した (Qwen4 の n-gram の表の型)。
+
+**型の割り当て** (`--outtype`): `f32`、`f16`、`bf16`、`q8_0`、1 つの型だけ `q4_k` / `q5_k` / `q6_k`、混合 `q4_k_s` / `q4_k_m` / `q5_k_s` / `q5_k_m`。混合は llama.cpp の `llama_tensor_get_type` の、experts の無い密なモデルの分 (`src/llama-quant.cpp` を読んで写した): 出力行列 (tied なら埋め込み) は Q6_K、`attn_v` と `ffn_down` は `use_more_bits` の層 (最初と最後の 1/8 と、残りの 3 層に 1 つ) を Q6_K (S は `attn_v` の最初の 4 層と `ffn_down` の最初の 1/8 を Q5_K)、あとは Q4_K / Q5_K。**写していないもの**: 70B の `attn_v`、falcon、experts の規則。256 で割れない行は llama.cpp では Q5_0 / Q5_1 に落とすが、ここでは Q8_0 (それも無理なら f16)。`general.file_type` は 14〜18 (llama_ftype)。
+
+**imatrix**: `opokay imatrix MODEL TEXT -o OUT.gguf [--ctx 512] [--chunks N]` が、モデル (HF のディレクトリか GGUF) を f32 の CPU で動かし、重みごとに入力の各列の二乗の平均を集める (`Cpu::collecting_imatrix`: `matmul` の入力を、読み込み時に付けた名前で足し合わせる。出力行列も)。1 チャンクごとに別の系列として走らせ、BOS を持つモデル (Llama 3) は各チャンクの先頭に置く。出力は llama.cpp の GGUF 形式 (`NAME.in_sum2`、`NAME.counts`、`imatrix.*`)。`opokay convert --imatrix FILE` と、読み取りは llama.cpp の GGUF 形式と古い `.dat`。
+
+**確かめたこと** (Llama-3.2-1B-Instruct、unsloth の HF チェックポイント): imatrix は `llama.cpp/docs` の 5 つの文書 (約 86 KB) の 512 トークン 12 チャンクで作った (CPU で 74 秒)。113 の重み (16 層 × 7 と、tied の出力)。perplexity は別の 5 つの文書 (約 71 KB、512 トークンの窓、`llama-perplexity` の `-c 512`、誤差は ±0.45 だが同じ窓での比較) で、変換したファイルを **llama.cpp が読んで** 測った:
+
+| 型 | ファイル | perplexity |
+|---|---|---|
+| f16 | 2.48 GB | 12.949 |
+| q8_0 | 1.32 GB | 12.928 |
+| q5_k_m (imatrix) | 0.91 GB | 13.004 |
+| q4_k_m | 0.81 GB | 13.273 |
+| q4_k_m (imatrix) | 0.81 GB | 13.224 |
+| q4_k_s | 0.78 GB | 13.504 |
+| q4_k_s (imatrix) | 0.78 GB | 13.216 |
+| q4_k (全部 Q4_K、imatrix なし) | 0.70 GB | 13.797 |
+
+imatrix で q4_k_s は 13.50 から 13.22 (混合 q4_k_m と並ぶ)、q4_k_m は 13.27 から 13.22。**校正と評価の文書が同じ種類 (英語の技術文書) で小さいので、imatrix の効きを一般には言えない。** 順序 (f16 < q8_0 ≈ q5_k_m < q4_k_m < q4_k_s < q4_k) は 1 つの評価文書でのもの。
+
+**llama.cpp 本物との突き合わせ** (新しい llama.cpp を `~/git/llama.cpp-new` に clone して build した: 12/8 の main (4e79b8616) で、Vulkan、`llama-quantize` / `llama-imatrix` / `llama-perplexity` / `llama-server` つき。古い `~/git/llama.cpp` は触っていない):
+- **`llama-quantize` と全テンソルがバイト一致**: 同じ f32 の GGUF (`opokay convert --outtype f32`) を入力にして、`llama-quantize` (Q4_K_M、Q4_K_S、Q5_K_M、imatrix なしと、上の imatrix ありの 5 通り) と `opokay convert --outtype q4_k_m ...` の出力を `gguf-py` で比べた。**147 テンソルすべてで型もバイトも一致** (ファイルの大きさは 192 バイトだけ違う: メタデータ)。型の割り当て (出力 = tied の埋め込みを Q6_K、`attn_v` と `ffn_down`) を含む。
+- **imatrix も `llama-imatrix` と揃う**: 同じ文書、`-c 512 --chunks 12` で `llama-imatrix` (CPU) が作った行列と opokay のを、テンソルごとに比べた。**相関は最小 0.9991、中央値 0.99996、列の平均の合計の差は最大 0.5%** (blk.8.attn_output)、中央値 0.07% (BOS の置き方がチャンクの先頭で違う: opokay は BOS の後に 511 トークン、llama.cpp は 512 トークンの先頭を BOS で置き換える)。**`llama-imatrix` は tied の出力行列 (`token_embd.weight`) の項を書かない** (113 に対して 112)。opokay は書き、`convert` はそれを使って Q6_K にする (llama.cpp は重要度なしで量子化する)。
+
+**まだないこと**: MoE と DeltaNet のモデルの型の割り当て (HF からの `convert` は Qwen2 / Llama だけ)、GGUF から GGUF への再量子化、Q2_K / Q3_K / IQ 系を出すこと、imatrix の MoE (エキスパートごとの行列)。
