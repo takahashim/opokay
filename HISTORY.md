@@ -3774,3 +3774,15 @@ imatrix で q4_k_s は 13.50 から 13.22 (混合 q4_k_m と並ぶ)、q4_k_m は
 
 **まだないこと**: チャットテンプレート (`Format::of` が仮)、MTP (`blk.40.nextn.*`)、投機と rollback (PLE の履歴と畳み込みの状態、indexer の鍵の巻き戻し。`restore_checkpoint` は PLE を戻さない)、`chat` / `serve`、2,051 位置以降の attention と選別の速さ、GPU の greedy の llama.cpp との照合 (perplexity だけ)。
 
+### 8.122 Qwen4 のチャットテンプレートと summarize / review (2026-12-08)
+
+`Format::Qwen4` を足した (`chat.rs`)。Qwen4 のテンプレート (GGUF の `tokenizer.chat_template`) は Qwen3.5 のものと別物で、tool と画像を除くと次の形: 先頭に常に `<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n` (effort は xhigh / high / low、思考なしは off)、system と user の turn はそのまま、assistant の turn は履歴でも `<think>{reasoning}</think>{content}` (reasoning と content は trim、`preserve_thinking` が偽なら最後の user より前の reasoning は空)、生成の開始は `<|im_start|>assistant\n<think>` (off なら `</think>` まで)。HF (transformers の main) の `apply_chat_template` が 16 通りの会話 (effort の全値、`enable_thinking`、system が途中にある場合、reasoning の有無と `preserve_thinking`、前後の空白) で出した文字列と**一字一句一致** (`tests/golden/qwen4_chat.jsonl`、作り方は `gen_chat_qwen4.py`、テストは `chat::tests::qwen4_template_matches_hf`)。`--effort` は `high` も受ける (`medium` と同じ。Qwen4 の名前)。opokay の既定の effort (xhigh) は Qwen4 の既定 (high) と違う。ids の照合は未 (HF 側のトークナイザが手元にない。GGUF のトークナイザは 8.120 で llama.cpp と照合済み)。
+
+**summarize / review が動く** (35B-A3B と同じ経路、GPU、MTP なし。文書は llama.cpp の docs の英語の文書 5 つを繋いだ 18,005 トークンで、書籍ではない):
+- `summarize` (2 部分に分けて、全体を作る): 部分 1 は 11,986 トークンを 85.9 秒 (プリフィル 160 tok/s)、部分 2 は 6,019 トークンを 45.1 秒 (183 tok/s)、全体は 630 トークンを読んで 17.8 秒 (デコード 31 tok/s は文脈が短く出力が多い分)、合計 3 分 1 秒 (読み込み 30.6 秒を含む)。日本語の要約は文書の内容を押さえていたが、「多种」(簡体字) が 2 回混じった (モデルの癖)。
+- `review` (既定のプロンプト、思考なし): 2,649 トークンを読み始めるまで 15.2 秒 (209 tok/s)、1,059 トークンを出して全体 73.3 秒 (デコード 18.2 tok/s)、合計 1 分 51 秒。
+- `chat` の 1 回の応答も動く (プロンプト 34 トークン、17.1 tok/s)。
+- Qwen4 はデコード 17〜19 tok/s、プリフィルは 12k トークンの一括で 160 tok/s (8.121 の `qwen_timing` の 169 と同じ)。書籍の長さ (数万トークン) では 2,051 位置を超えた所の attention が支配的 (8.121 の残課題)。
+
+**まだないこと**: MTP と投機、Qwen4 に合った thinking の制御 (effort の既定)、書籍での品質の比較 (35B-A3B / Gemma / 27B との)、`serve` の試験。
+

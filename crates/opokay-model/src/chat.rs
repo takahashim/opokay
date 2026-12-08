@@ -53,9 +53,10 @@ impl std::str::FromStr for Effort {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "xhigh" => Ok(Effort::XHigh),
-            "medium" => Ok(Effort::Medium),
+            // (`high`: Qwen4's name for it)
+            "medium" | "high" => Ok(Effort::Medium),
             "low" => Ok(Effort::Low),
-            _ => bail!("unknown reasoning effort {s:?} (expected xhigh, medium or low)"),
+            _ => bail!("unknown reasoning effort {s:?} (expected xhigh, medium (high) or low)"),
         }
     }
 }
@@ -66,6 +67,9 @@ pub enum Format {
     /// Qwen3.5 / Qwen3.8 (`<|im_start|>`, `<think>`).
     #[default]
     Qwen,
+    /// Qwen4 (`<|im_start|>`, `<think>`, a system turn that says the reasoning effort first, every
+    /// assistant turn with its `<think>..</think>`).
+    Qwen4,
     /// Gemma 4 (`<|turn>`, `<|channel>thought`). `empty_thought`: the model's turn opens with
     /// an empty thought channel when thinking is off, as its template has it
     /// ([`gemma4_empty_thought`]).
@@ -88,8 +92,8 @@ impl Format {
         match &cfg.family {
             crate::Family::Gemma4(g) => Format::Gemma4 { empty_thought: g.empty_thought },
             crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
-            // (Qwen4's template is not checked against HF's yet: Qwen3.5's is a stand-in)
-            crate::Family::Qwen35(_) | crate::Family::Qwen4(_) => Format::Qwen,
+            crate::Family::Qwen35(_) => Format::Qwen,
+            crate::Family::Qwen4(_) => Format::Qwen4,
             crate::Family::Llama { knowledge, .. } => Format::Llama { knowledge: *knowledge },
         }
     }
@@ -98,6 +102,7 @@ impl Format {
     pub fn name(self) -> &'static str {
         match self {
             Format::Qwen => "qwen",
+            Format::Qwen4 => "qwen4",
             Format::Gemma4 { .. } => "gemma4",
             Format::Qwen2 { .. } => "qwen2",
             Format::Llama { .. } => "llama",
@@ -107,7 +112,7 @@ impl Format {
     /// The tokens that end a reply.
     pub fn stop_tokens(self) -> &'static [&'static str] {
         match self {
-            Format::Qwen | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
+            Format::Qwen | Format::Qwen4 | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
             Format::Gemma4 { .. } => &["<turn|>", "<eos>"],
             Format::Llama { .. } => &["<|eot_id|>", "<|end_of_text|>"],
         }
@@ -120,7 +125,7 @@ impl Format {
             // (no thinking: a `</think>` in the text is the text's)
             Format::Qwen2 { .. } | Format::Llama { .. } => return (None, text.trim().to_string()),
             // (the prompt ends with `<think>`)
-            Format::Qwen => (&[], "</think>"),
+            Format::Qwen | Format::Qwen4 => (&[], "</think>"),
             Format::Gemma4 { .. } => (&["<|channel>", "thought"], "<channel|>"),
         };
         match text.split_once(end) {
@@ -178,6 +183,7 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
         Format::Gemma4 { empty_thought } => return render_gemma4(messages, opts, empty_thought),
         Format::Qwen2 { system } => return Ok(render_qwen2(messages, opts, system)),
         Format::Llama { knowledge } => return Ok(render_llama(messages, opts, knowledge)),
+        Format::Qwen4 => return Ok(render_qwen4(messages, opts)),
         Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
@@ -239,6 +245,43 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
         out += if opts.enable_thinking { "<think>\n" } else { "<think>\n\n</think>\n\n" };
     }
     Ok(out)
+}
+
+/// Qwen4's template (its `chat_template` without tools, tool calls and media): a system turn that
+/// says the reasoning effort (`off` without thinking) comes first, then every message as it is
+/// (the reasoning and the content of an assistant turn trimmed, the reasoning of the turns before
+/// the last user message left out unless `preserve_thinking`), and the assistant's turn to come
+/// open at its thinking (closed when the effort is off).
+fn render_qwen4(messages: &[Message], opts: &ChatOptions) -> String {
+    let effort = match (opts.enable_thinking, opts.effort) {
+        (false, _) => "off",
+        (true, Effort::XHigh) => "xhigh",
+        (true, Effort::Medium) => "high",
+        (true, Effort::Low) => "low",
+    };
+    let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n");
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            Role::System => out += &format!("<|im_start|>system\n{}<|im_end|>\n", m.content),
+            Role::User => out += &format!("<|im_start|>user\n{}<|im_end|>\n", m.content),
+            Role::Assistant => {
+                let reasoning = if !opts.preserve_thinking && last_user.is_some_and(|l| i < l) {
+                    ""
+                } else {
+                    trim(m.reasoning.as_deref().unwrap_or(""))
+                };
+                out += &format!("<|im_start|>assistant\n<think>{reasoning}</think>{}<|im_end|>\n", trim(&m.content));
+            }
+        }
+    }
+    if opts.add_generation_prompt {
+        out += "<|im_start|>assistant\n<think>";
+        if effort == "off" {
+            out += "</think>";
+        }
+    }
+    out
 }
 
 /// The system prompt Qwen2.5's template puts first when the conversation has none (what a
@@ -598,5 +641,47 @@ mod tests {
     #[test]
     fn python_strip() {
         assert_eq!(trim("\u{1f} a \u{3000}\n"), "a");
+    }
+
+    /// Qwen4's template as HF renders it (`tests/golden/qwen4_chat.jsonl`, `gen_chat_qwen4.py`).
+    #[test]
+    fn qwen4_template_matches_hf() {
+        let golden = include_str!("../../../tests/golden/qwen4_chat.jsonl");
+        let mut n = 0;
+        for line in golden.lines() {
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            let messages: Vec<Message> = c["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    let content = m["content"].as_str().unwrap();
+                    match m["role"].as_str().unwrap() {
+                        "system" => Message::system(content),
+                        "user" => Message::user(content),
+                        _ => {
+                            let a = Message::assistant(content);
+                            match m["reasoning_content"].as_str() {
+                                Some(r) => a.with_reasoning(r),
+                                None => a,
+                            }
+                        }
+                    }
+                })
+                .collect();
+            // (no effort given: `high`; `off` or enable_thinking false: not thinking)
+            let effort = c["effort"].as_str().unwrap_or("high");
+            let opts = ChatOptions {
+                format: Format::Qwen4,
+                enable_thinking: c["enable_thinking"].as_bool().unwrap_or(true) && effort != "off",
+                effort: if effort == "off" { Effort::XHigh } else { effort.parse().unwrap() },
+                preserve_thinking: c["preserve_thinking"].as_bool().unwrap(),
+                add_generation_prompt: c["add_generation_prompt"].as_bool().unwrap(),
+                today: None,
+            };
+            assert_eq!(render(&messages, &opts).unwrap(), c["text"].as_str().unwrap(), "{}", c["messages"]);
+            n += 1;
+        }
+        assert_eq!(n, 16);
     }
 }

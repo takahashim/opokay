@@ -97,7 +97,7 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
     let (context, format) = ready_rx.recv().context("the engine thread ended")??;
     let stops = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
     let (think_end, think_start) = match format {
-        Format::Qwen => (tok.token_id("</think>"), None),
+        Format::Qwen | Format::Qwen4 => (tok.token_id("</think>"), None),
         // (no thinking)
         Format::Qwen2 { .. } | Format::Llama { .. } => (None, None),
         Format::Gemma4 { .. } => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
