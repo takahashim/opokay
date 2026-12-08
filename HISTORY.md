@@ -3947,4 +3947,8 @@ llama.cpp-new の `src/models/inkling2*.cpp`、`conversion/inkling2.py` を読�
   トークナイザは `gpt2` (BPE) で pre が `inkling2` (新しい前処理の正規表現)、語彙 200,058 (埋め込みは 201,024 行)、チャットテンプレートはトークンに `<|message_user|>` などを使う新しい形。
 - 極小の乱数モデルを HF で作る `tests/golden/gen_inkling2_tiny.py` を書いた (8 層、ブロック 2 層、ループは 2〜5 層を 3 回、窓 8、相対バイアスの範囲 16、クリップが効く設定、対数スケールが 8 位置から効く):
   HF 側は動いた (651,648 パラメータ、訪問 16 回、logits 40 x 500)。次は Rust の CPU の参照実装を書き、この出力と 1e-6 台で比べる。
+- **CPU の参照実装** (`crates/opokay-model/src/inkling2.rs`、f32、HF の式をそのまま写した 1 ファイル。`Model` / `Backend` の外で独自の状態を持つ。重みは HF のディレクトリの名前で読む。GGUF と `Backend` の演算への分け直しはこれから):
+  極小モデル (`tests/golden/inkling2_tiny`、3.8 MB) の 16 回の層の訪問の出力と logits が **HF と相対誤差 5.6e-7 (最初の訪問) 〜 1.5e-5 (最後) で一致** (`cargo test --release -p opokay-model --test inkling2`)。
+  誤差は滑らかに増える (f32 同士の足し算の順序の違い。内積を f64 で足しても減らないので、こちらの丸めではない)。式が違えば桁で飛ぶので、式は合っていると読む。
+  プロンプトを 7、1、12、1、1、18 トークンに分けて流しても、1 回で流した logits と**ビット単位で同じ** (畳み込みの履歴とキーの引き継ぎ)。
 

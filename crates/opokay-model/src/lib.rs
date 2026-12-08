@@ -11,6 +11,7 @@ pub mod cpu;
 mod cpu_qwen4;
 pub mod drafts;
 pub mod engine;
+pub mod inkling2;
 pub mod model;
 pub mod ops;
 pub mod repl;
