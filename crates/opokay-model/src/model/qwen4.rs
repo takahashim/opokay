@@ -41,14 +41,15 @@ pub(super) fn layers<B: Backend>(
         let (mixed, inject) = b.hc_mix(&res, &layer.hc_attn, eps);
         let y = match (&layer.mixer, &layer.idx) {
             (Mixer::Linear { qkv, z, ba, out, small }, _) => {
-                let (qkv, z, ba) = (b.matmul(&mixed, qkv), b.matmul(&mixed, z), b.matmul(&mixed, ba));
+                let [qkv, z, ba] =
+                    <[_; 3]>::try_from(b.matmul_many(&mixed, &[qkv, z, ba])).ok().expect("three products");
                 let core = b.deltanet(store, lin, &qkv, &z, &ba, small);
                 lin += 1;
                 b.matmul(&core, out)
             }
             (Mixer::Full { q, k, v, o, q_norm: Some(qn), k_norm: Some(kn), .. }, Some(idx)) => {
-                let (q, k, v) = (b.matmul(&mixed, q), b.matmul(&mixed, k), b.matmul(&mixed, v));
-                let iqk = b.matmul(&mixed, &idx.qk);
+                let [q, k, v, iqk] =
+                    <[_; 4]>::try_from(b.matmul_many(&mixed, &[q, k, v, &idx.qk])).ok().expect("four products");
                 let att = b.indexed_attention(store, full, &q, &k, &v, qn, kn, idx, &iqk);
                 full += 1;
                 b.matmul(&att, o)

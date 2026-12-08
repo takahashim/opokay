@@ -183,6 +183,11 @@ pub trait QwenOps {
     }
     /// `x · wᵀ`.
     fn matmul(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
+    /// `x · wᵀ` for each of `ws`, the same as one [`QwenOps::matmul`] each (a backend may share
+    /// what the products do with `x`).
+    fn matmul_many(&mut self, x: &Self::Tensor, ws: &[&Self::Weight]) -> Vec<Self::Tensor> {
+        ws.iter().map(|w| self.matmul(x, w)).collect()
+    }
     /// `silu(g) * u` where `[g | u] = x · wᵀ` for a matrix stacked as `[gate; up]`.
     fn matmul_glu(&mut self, x: &Self::Tensor, w: &Self::Weight) -> Self::Tensor;
     /// [`QwenOps::matmul_glu`] with the activation `act`.

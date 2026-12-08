@@ -515,6 +515,11 @@ impl GpuBackend {
         let gemv = self.gemv;
         self.g().matmul(x, w, gemv)
     }
+    /// `x · wᵀ` for each of `ws` (the rows rounded once for those that round alike).
+    pub fn matmul_many(&mut self, x: &Tensor, ws: &[&Weight]) -> Vec<Tensor> {
+        let gemv = self.gemv;
+        self.g().matmul_many(x, ws, gemv)
+    }
     /// `silu(gate) * up` of rows `[gate | up]`.
     pub fn swiglu(&mut self, x: &Tensor) -> Tensor {
         self.g().swiglu(x)

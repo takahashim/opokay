@@ -64,6 +64,33 @@ impl Gpu {
         self.record(x, m, &steps)
     }
 
+    /// `x · w^T` for each of `ws`: the products that round the rows of `x` the same way take
+    /// the integer planes of the first one's rounding (the same bits as each alone).
+    pub(crate) fn matmul_many(&mut self, x: &Tensor, ws: &[&Weight], gemv: Gemv) -> Vec<Tensor> {
+        let mut shared: Option<(steps::Quantize, Tensor, Tensor)> = None;
+        let mut out = Vec::with_capacity(ws.len());
+        for w in ws {
+            let m = w.matrix();
+            assert_eq!(x.cols, m.k, "matmul inner dim");
+            let steps = steps::matmul(&self.case(x, m, gemv), &self.caps, &self.tuning);
+            let y = match steps.quantize {
+                Some(q) => {
+                    if !matches!(&shared, Some((sq, ..)) if *sq == q) {
+                        let xq = self.tensor(q.rows, q.planes * m.k / 4);
+                        let xs = self.tensor(q.rows, m.k / 8);
+                        self.dispatch(q.kernel, &[xq.buf(), x.buf(), xs.buf()], &q.imm, q.groups);
+                        shared = Some((q, xq, xs));
+                    }
+                    let (_, xq, xs) = shared.as_ref().expect("the planes just made");
+                    self.record_planes(x, m, &steps, Some((xq, xs)))
+                }
+                None => self.record(x, m, &steps),
+            };
+            out.push(y);
+        }
+        out
+    }
+
     /// [`Gpu::matmul`] with each row's result as it is alone, whatever the other rows of the
     /// pass (the f32 GEMV of `gemv_f32` up to 16 rows, kept for the small routers of the
     /// mixtures of experts: on the other f32 kernels a row's bits change with the pass, and a

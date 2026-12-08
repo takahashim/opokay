@@ -3839,3 +3839,11 @@ imatrix で q4_k_s は 13.50 から 13.22 (混合 q4_k_m と並ぶ)、q4_k_m は
 
 次に残る塊 (4,096 のプリフィル、`OPOKAY_PROFILE=2`): `gemmint q8` の各形が合わせて約 20%、`qw_recurrence` 8%、`xquant1` 7.6% (hc の 8192 列の入力 `normed` が `down` と `inject` で 2 回丸められる分を含む)、HC の要素ごとの演算 13% (`group_norm` に丸めを足せば `xquant` 2 回分の読みが減る見積もり: 80 回 x 約 3 ms で 2〜3%)。どれも 1 つで 1〜3% で、桁が変わるのはデコードの MTP (blk.40.nextn) の投機。
 
+### 8.126 Qwen4: 同じ入力の行列積で活性値の丸めを共有 (2026-12-08)
+
+`QwenOps::matmul_many(x, &[w..])` を足した (既定は 1 つずつの `matmul`、GPU は `Gpu::matmul_many`): 同じ丸め (`steps::Quantize` が等しい) の積は、最初の積が作った int8 の面 (planes) を使い回す。ビットは 1 つずつ丸めたときと同じ。使い所は DeltaNet の `qkv` / `z` / `ba` (3 つ)、attention の `q` / `k` / `v` / indexer の `qk` (4 つ)、hyper-connection の `down` と `inject` (どちらも 8192 列の `normed`、2 つ)。層あたりの `xquant` が 3〜4 回ぶん減る。
+
+結果 (780M): プリフィル 4,096 が 425 → 約 440 tok/s (3 回: 441.3 / 441.2 / 433.7)。perplexity は 3.7364 のまま、op のテスト 7 本は通る。
+
+試していない: `q4_group_norm` に丸めを足して `normed` の f32 の読みをなくす案 (80 回 x 約 3 ms の見積もりで 2〜3%、丸めの算術を group norm の中にそっくり写す必要がある)。
+

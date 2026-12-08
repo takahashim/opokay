@@ -63,7 +63,15 @@ impl Qwen4Ops for QwenGpu {
             y
         };
         // silu(down . normed / hc), then the gate sigmoid(up . that)
-        let low = self.matmul(&normed, &w.down);
+        // (`down` and `inject` read the same rows: rounded once)
+        let (low, inject) = match &w.inject {
+            Some(iw) => {
+                let mut both = self.gpu.matmul_many(&normed, &[&w.down, iw]);
+                let inject = both.pop();
+                (both.pop().expect("down"), inject)
+            }
+            None => (self.matmul(&normed, &w.down), None),
+        };
         self.hc_act(&low, 0, hc);
         let gate = self.matmul(&low, &w.up);
         self.hc_act(&gate, 1, hc);
@@ -79,11 +87,9 @@ impl Qwen4Ops for QwenGpu {
             );
             y
         };
-        let inject = w.inject.as_ref().map(|iw| {
-            let t = self.matmul(&normed, iw);
-            self.hc_act(&t, 2, hc);
-            t
-        });
+        if let Some(t) = &inject {
+            self.hc_act(t, 2, hc);
+        }
         (mixed, inject)
     }
 

@@ -661,6 +661,10 @@ impl QwenOps for QwenGpu {
         self.gpu.matmul(x, w)
     }
 
+    fn matmul_many(&mut self, x: &Tensor, ws: &[&Weight]) -> Vec<Tensor> {
+        self.gpu.matmul_many(x, ws)
+    }
+
     fn matmul_glu(&mut self, x: &Tensor, w: &Weight) -> Tensor {
         self.gpu.matmul_glu(x, w)
     }
