@@ -135,6 +135,13 @@ pub enum Weight {
     Lookup {
         t: TensorRef,
     },
+    /// An embedding table `[V, H]` whose bf16 copy is too large for one buffer (Gemma 4 31B's
+    /// is 2.8 GB) left in the file: `Gpu::embed` decodes the pass's rows on the host and
+    /// rounds them to bf16, the values an uploaded bf16 table gives (so the output does not
+    /// depend on whether the device's buffers are large enough).
+    EmbeddingHost {
+        t: TensorRef,
+    },
 }
 
 impl Weight {
@@ -282,6 +289,12 @@ impl MatrixPlan {
 
 /// The values of `t` as bf16: borrowed from the file when they are stored so, else
 /// converted.
+/// Whether a table of `numel` values, as bf16, is too large for one buffer of `max_buffer`
+/// bytes.
+pub(crate) fn embedding_on_host(numel: usize, max_buffer: u64) -> bool {
+    (numel * 2) as u64 > max_buffer
+}
+
 fn bf16_of(t: &TensorRef) -> std::borrow::Cow<'_, [u16]> {
     match t.as_bf16() {
         Some(b) => std::borrow::Cow::Borrowed(b),
@@ -325,6 +338,11 @@ impl Gpu {
             let q = opokay_core::layout::q4k_from_q4_k(t.bytes());
             let table = self.upload_weight("embedding-q4k", &q.data);
             return Ok(Weight::Embedding { table, h, fmt: Format::Q4K });
+        }
+        // (one buffer: within what a kernel may bind and what the device allocates)
+        if embedding_on_host(t.numel(), self.rec.dev.max_binding().min(self.rec.dev.max_buffer())) {
+            t.prefetch();
+            return Ok(Weight::EmbeddingHost { t: t.clone() });
         }
         let table = self.upload_weight("embedding", bytemuck::cast_slice(&bf16_of(t)));
         Ok(Weight::Embedding { table, h, fmt: Format::Bf16 })
@@ -503,6 +521,7 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
+    use super::embedding_on_host;
     use opokay_core::ggml::GgmlType;
     use opokay_core::layout;
 
@@ -582,5 +601,16 @@ mod tests {
         );
         assert_eq!(Convert(Quant::Q8).largest_buffer(GgmlType::Bf16, 4, 256), 4 * 256);
         assert_eq!(Convert(Quant::Q4).largest_buffer(GgmlType::Q6K, 4, 256), 4 * 256 / 2);
+    }
+
+    #[test]
+    fn an_embedding_table_goes_to_the_host_only_when_its_bf16_copy_exceeds_a_buffer() {
+        let max = 2_147_483_647u64;
+        // Gemma 4 31B: 262,144 x 5,376 (2.8 GB as bf16), 26B-A4B: x 2,816 (1.5 GB)
+        assert!(embedding_on_host(262_144 * 5_376, max));
+        assert!(!embedding_on_host(262_144 * 2_816, max));
+        // the limit itself fits
+        assert!(!embedding_on_host(max as usize / 2, max));
+        assert!(embedding_on_host(max as usize / 2 + 1, max));
     }
 }

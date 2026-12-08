@@ -580,6 +580,24 @@ fn embedding_rows_match_the_table() {
     assert_eq!(got, want);
 }
 
+/// An embedding table too large for a buffer stays in the file, and its rows come out as an
+/// uploaded bf16 table's would: the file's values rounded to bf16.
+#[test]
+#[ignore]
+fn oversized_embedding_rows_match_a_bf16_table() {
+    let mut gpu = GpuBackend::new().unwrap();
+    let (rows, h) = (4, 512);
+    let ids = [3u32, 0, 2, 2];
+    for ty in [GgmlType::Q6K, GgmlType::Q4_0, GgmlType::Q8_0] {
+        let bytes = ggml_blocks(ty, rows, h, 13);
+        let all = opokay_core::ggml::dequantize(ty, &bytes, rows * h);
+        let bf: Vec<u8> = all.iter().flat_map(|&v| opokay_core::bf16::f32_to_bf16(v).to_le_bytes()).collect();
+        let want = gpu.debug_embed(&bf, GgmlType::Bf16, h, &ids);
+        let got = gpu.debug_embed_host(&bytes, ty, h, &ids);
+        assert_eq!(got, want, "{ty:?}: host rows differ from the bf16 table's");
+    }
+}
+
 /// A mixture-of-experts layer against the host: the router's top experts, their products,
 /// the softmax weights and the shared expert's gate.
 #[test]

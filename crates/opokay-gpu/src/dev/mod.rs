@@ -161,7 +161,6 @@ impl Dev {
     }
 
     /// The largest buffer the device allocates.
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     pub(crate) fn max_buffer(&self) -> u64 {
         match self {
             Dev::Wgpu(d) => d.device.limits().max_buffer_size,

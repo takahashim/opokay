@@ -419,6 +419,26 @@ impl GpuBackend {
         g.to_host(&y)
     }
 
+    /// Test hook: the rows `ids` of a `[V, h]` table of any type, taken from the file as an
+    /// oversized embedding table is (`Weight::EmbeddingHost`).
+    #[doc(hidden)]
+    pub fn debug_embed_host(&mut self, bytes: &[u8], dtype: GgmlType, h: usize, ids: &[u32]) -> Vec<f32> {
+        let rows = bytes.len() / dtype.bytes_for(h);
+        let t = opokay_core::TensorRef::from_bytes(vec![rows, h], dtype, bytes.to_vec());
+        let mut g = self.g();
+        let table = Weight::EmbeddingHost { t };
+        let pass = PassMeta {
+            ids: ids.to_vec(),
+            pos: vec![0; ids.len()],
+            kv_slot: vec![0; ids.len()],
+            pt_off: vec![0; ids.len()],
+            pages: Vec::new(),
+        };
+        g.begin_pass(&pass);
+        let y = g.embed(&table);
+        g.to_host(&y)
+    }
+
     #[doc(hidden)]
     pub fn max_buffer_size(&self) -> u64 {
         self.g().rec.dev.max_buffer()

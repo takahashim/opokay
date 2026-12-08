@@ -6,7 +6,7 @@ mod moe;
 pub use moe::MoeArgs;
 
 use anyhow::Result;
-use opokay_core::{PAGE, PassMeta};
+use opokay_core::{PAGE, PassMeta, TensorRef};
 
 use crate::commands::grid;
 use crate::kernels::{AddNormKind, KernelId};
@@ -89,6 +89,9 @@ impl Gpu {
     }
 
     pub(crate) fn embed(&mut self, table: &Weight) -> Tensor {
+        if let Weight::EmbeddingHost { t } = table {
+            return self.host_rows(t, true);
+        }
         let Weight::Embedding { table, h, fmt } = table else { panic!("embed needs the embedding table") };
         let y = self.tensor(self.pass.rows, *h);
         let ids = self.meta_buf(MetaBuf::Ids);
@@ -113,10 +116,21 @@ impl Gpu {
     /// of Gemma 4 E4B's per-layer inputs is 22 MB).
     pub(crate) fn lookup(&mut self, table: &Weight) -> Tensor {
         let Weight::Lookup { t } = table else { panic!("lookup needs a lookup table") };
+        self.host_rows(t, false)
+    }
+
+    /// The pass's rows of a table in the file, decoded on the host (and `bf16`: rounded to
+    /// bf16) and copied to a tensor.
+    fn host_rows(&mut self, t: &TensorRef, bf16: bool) -> Tensor {
         let h = t.shape[1];
         let mut rows = Vec::with_capacity(self.pass.rows * h);
         for &id in &self.pass.ids {
             rows.extend_from_slice(&t.row_f32(id as usize));
+        }
+        if bf16 {
+            for v in &mut rows {
+                *v = opokay_core::bf16::bf16_to_f32(opokay_core::bf16::f32_to_bf16(*v));
+            }
         }
         let y = self.tensor(self.pass.rows, h);
         self.upload_ordered(MetaBuf::Lookup, bytemuck::cast_slice(&rows));

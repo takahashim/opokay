@@ -389,7 +389,7 @@ impl QwenOps for QwenGpu {
             Weight::Matrix(m) => m.stored_bytes(),
             Weight::Vector(b) | Weight::Embedding { table: b, .. } => b.size() as usize,
             // (in the file, not on the GPU)
-            Weight::Lookup { .. } => 0,
+            Weight::Lookup { .. } | Weight::EmbeddingHost { .. } => 0,
         }
     }
 
