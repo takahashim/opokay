@@ -106,7 +106,7 @@ pub fn run(load: &LoadArgs) -> Result<()> {
                     a.snapshots = n as usize;
                 }
                 let t = Instant::now();
-                return with_model(&a, Serve { ctx, rx, load_id: id, start: t, kv: a.kv(), slots: a.slots })
+                return with_model(&a, Serve { ctx, rx, load_id: id, start: t, slots: a.slots })
                     .inspect_err(|e| emit(json!({"event": "fatal", "message": format!("{e:#}")})));
             }
             Some("shutdown") => return Ok(()),
@@ -299,16 +299,15 @@ struct Serve {
     rx: Receiver<Line>,
     load_id: Value,
     start: Instant,
-    kv: usize,
     slots: usize,
 }
 
 impl OnModel for Serve {
     type Out = ();
     fn run<B: Backend>(self, mut engine: Engine<B>) -> Result<()> {
-        let Serve { ctx, rx, load_id, start, kv, slots } = self;
+        let Serve { ctx, rx, load_id, start, slots } = self;
         emit(json!({
-            "id": load_id, "event": "loaded", "kv_tokens": kv, "slots": slots,
+            "id": load_id, "event": "loaded", "kv_tokens": engine.model.context(), "slots": slots,
             "mtp": engine.model.has_mtp(), "seconds": start.elapsed().as_secs_f64(),
         }));
         let (etx, erx) = channel::<(u64, Event)>();

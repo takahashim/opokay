@@ -416,7 +416,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
 - `opokay chat MODEL [--think] [--greedy] [--temp T ...] [-n N] [--file BOOK] [PROMPT]` (`--file`: 文書を summarize と同じに開いて
   (スキャンは OCR の結果、`titles.tsv` のタイトル) システムプロンプトに入れ、その文書について対話する。KV は文書 + 8,192 トークン、
   返答は `-n` がなければ 2,048 トークンまで。システムプロンプトの状態はターンをまたいで使い回す)、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
-  オプション: `--cpu`、`--kv-tokens` (32768。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
+  オプション: `--cpu`、`--kv-tokens` (32768。GPU で、重み (ファイルの大きさ) とこの大きさの KV が GPU のメモリに収まらないときは、収まる大きさに下げて表示する。HISTORY 8.114。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
   `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と

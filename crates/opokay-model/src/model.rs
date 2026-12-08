@@ -360,6 +360,13 @@ impl<B: Backend> Model<B> {
         }
     }
 
+    /// Bytes of KV cache one token takes (K and V of every layer that keeps its own) for the
+    /// model at `path`, from its configuration alone: to size the cache before loading.
+    pub fn kv_token_bytes(path: &Path, f16: bool) -> Result<usize> {
+        let cfg = if path.is_dir() { Config::from_hf_dir(path)? } else { Config::from_gguf(&Gguf::open(path)?)? };
+        Ok(cfg.kv_arenas() * 2 * cfg.kv_dim() * if f16 { 2 } else { 4 })
+    }
+
     /// Tokens a sequence may reach (prompt and reply together).
     pub fn context(&self) -> usize {
         self.pool.kv.max_pos()

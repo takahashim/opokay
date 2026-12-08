@@ -42,6 +42,55 @@ fn gpu_memory() -> Option<(u64, u64)> {
     (total > 0).then_some((used, total))
 }
 
+/// The GPU's memory a process should keep within, and what it is called.
+fn gpu_total() -> Option<(u64, &'static str)> {
+    match gpu_memory() {
+        Some((_, total)) => Some((total, "GTT and VRAM")),
+        None => GpuBackend::memory_budget().map(|total| (total, "Metal's recommended working set")),
+    }
+}
+
+/// Room kept beyond what a KV cache sized by [`fit_kv`] is counted to take: the state slots,
+/// the output head's copy, the MTP layer.
+const FIT_SLACK: u64 = 1 << 30;
+
+/// The tokens of a KV cache that fits, when `want` tokens (`per_token` bytes each) with the
+/// weights (`weights` bytes), a pass's temporaries and what other processes hold (`before`)
+/// would be more than `total` bytes: a multiple of 1024 that does, or `None` when `want`
+/// fits already or not even 2048 tokens do (the warning then says so).
+fn fit_kv(want: usize, per_token: u64, weights: u64, total: u64, before: u64) -> Option<usize> {
+    let fixed = weights + PASS_MARGIN + before;
+    if fixed + want as u64 * per_token <= total {
+        return None;
+    }
+    let free = total.checked_sub(fixed + FIT_SLACK)?;
+    let fit = (free / per_token.max(1)) as usize / 1024 * 1024;
+    (2048..want).contains(&fit).then_some(fit)
+}
+
+/// `a` with `--kv-tokens` filled in by [`fit_kv`] when it was not given and the default
+/// cache would not fit in the GPU's memory with the model's weights (the file's size).
+fn with_fitted_kv(a: &LoadArgs, before: u64) -> LoadArgs {
+    let mut a = a.clone();
+    if a.kv_tokens.is_some() || a.model.is_dir() {
+        return a;
+    }
+    let (Some((total, _)), Ok(file), Ok(per_token)) =
+        (gpu_total(), std::fs::metadata(&a.model), Model::<QwenGpu>::kv_token_bytes(&a.model, !a.kv_f32))
+    else {
+        return a;
+    };
+    if let Some(kv) = fit_kv(a.kv(), per_token as u64, file.len(), total, before) {
+        eprintln!(
+            "[the default KV cache of {} tokens would not fit in the GPU's memory with the weights: {kv} tokens \
+             (--kv-tokens to choose)]",
+            a.kv()
+        );
+        a.kv_tokens = Some(kv);
+    }
+    a
+}
+
 /// What a pass's temporary buffers may add after loading (27B: about 0.6 GiB over a summary
 /// in 512-row passes with the MTP head, HISTORY 8.65), with room to spare.
 const PASS_MARGIN: u64 = 3 << 29;
@@ -54,13 +103,7 @@ const PASS_MARGIN: u64 = 3 << 29;
 /// On macOS, Metal's recommended working set stands for the GPU's memory (what other
 /// processes hold is not counted: `before` is 0).
 fn warn_on_gpu_memory(a: &LoadArgs, before: u64) {
-    let (total, what) = match gpu_memory() {
-        Some((_, total)) => (total, "GTT and VRAM"),
-        None => match GpuBackend::memory_budget() {
-            Some(total) => (total, "Metal's recommended working set"),
-            None => return,
-        },
-    };
+    let Some((total, what)) = gpu_total() else { return };
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let made = GpuBackend::live_bytes();
     let need = made + PASS_MARGIN + before;
@@ -129,6 +172,8 @@ pub fn with_model<F: OnModel>(a: &LoadArgs, f: F) -> Result<F::Out> {
     } else {
         // (what other processes hold on the GPU before this one allocates)
         let before = gpu_memory().map_or(0, |(used, _)| used);
+        let a = &with_fitted_kv(a, before);
+        let opts = Options { kv_tokens: a.kv(), ..opts };
         let mut backend = QwenGpu::new(GpuBackend::new()?, Quant::Auto);
         backend.output_quant = a.output_quant;
         backend.kv_f16 = !a.kv_f32;
@@ -206,4 +251,36 @@ pub fn file_system(
     ));
     let tokens = tok.encode(&s).len();
     Ok((s, tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_kv_cache_that_fits_is_left_alone() {
+        // 9B: 16 full layers x 2 x 1024 x 2 bytes per token, 5.4 GiB of weights, 32.3 GiB
+        assert_eq!(fit_kv(32768, 131_072, 5 * GIB + GIB / 2, 32 * GIB + GIB / 3, 0), None);
+    }
+
+    #[test]
+    fn gemma_31b_gets_a_cache_that_fits_with_its_weights() {
+        // 60 layers x 2 x 4096 x 2 bytes = 983,040 bytes a token; 17.65 GB of weights
+        let (per_token, weights, total) = (983_040u64, 17_651_001_568u64, 34_680_000_000u64);
+        let kv = fit_kv(32768, per_token, weights, total, 100_000_000).unwrap();
+        assert_eq!(kv % 1024, 0);
+        assert!((8192..32768).contains(&kv), "{kv}");
+        // what it takes, the weights and the margins fit, and one more step would not (the slack)
+        assert!(weights + kv as u64 * per_token + PASS_MARGIN + 100_000_000 + FIT_SLACK <= total);
+        assert!(weights + (kv as u64 + 1024) * per_token + PASS_MARGIN + 100_000_000 + FIT_SLACK > total);
+    }
+
+    #[test]
+    fn nothing_is_chosen_when_not_even_a_small_cache_fits() {
+        assert_eq!(fit_kv(32768, 983_040, 33 * GIB, 32 * GIB, 0), None);
+        // (2048 tokens of 31B's would fit in 2 GiB, but the slack leaves less than that)
+        assert_eq!(fit_kv(32768, 983_040, 30 * GIB, 32 * GIB, 0), None);
+    }
 }
