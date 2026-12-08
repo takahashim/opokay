@@ -931,6 +931,7 @@ mod tests {
             crate::qwen::shaders_q4::PLE_GATE.to_string(),
             crate::qwen::shaders_q4::PLE_CONV.to_string(),
             crate::qwen::shaders_q4::PLE_STATE.to_string(),
+            crate::qwen::shaders_q4::PLE_CKPT.to_string(),
             crate::qwen::shaders_q4::IDX_PREP.to_string(),
             crate::qwen::shaders_q4::IDX_POOL.to_string(),
             crate::qwen::shaders_q4::idx_score(4),

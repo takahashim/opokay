@@ -166,6 +166,8 @@ pub struct Model<B: Backend> {
     /// The sequences' KV pages and state slots, and the snapshots.
     pool: SeqPool,
     mtp: Option<Mtp<B::Weight>>,
+    /// Qwen4's MTP block (instead of `mtp`).
+    mtp4: Option<qwen4::Mtp4<B::Weight>>,
     /// The KV layer of the MTP head (after those of the full-attention layers).
     mtp_full: usize,
     /// Sequences generating at once (`Options::slots`): with the MTP head, up to
@@ -403,7 +405,7 @@ impl<B: Backend> Model<B> {
     /// The layers the store keeps state for: the model's, and the MTP head's KV.
     fn store_cfg(&self) -> Config {
         let mut cfg = self.cfg.clone();
-        if self.mtp.is_some() {
+        if self.mtp.is_some() || self.mtp4.is_some() {
             cfg.layers.push(LayerKind::Full);
         }
         cfg
@@ -420,10 +422,14 @@ impl<B: Backend> Model<B> {
     /// [`Model::load_mtp`], with the head's matrices quantized again to `requant` (Q4_K: a
     /// lighter head, so cheaper drafts) before the backend loads them.
     pub fn load_mtp_as(&mut self, path: &Path, requant: Option<opokay_core::ggml::GgmlType>) -> Result<()> {
-        ensure!(self.cfg.moe.is_none(), "an MTP head for a mixture-of-experts model is not supported");
         self.drop_snapshots();
         ensure!(self.pool.idle(), "free every state first");
         let gguf = !path.is_dir() && opokay_core::gguf::is_gguf(path);
+        if self.cfg.qwen4().is_some() {
+            ensure!(gguf && requant.is_none(), "Qwen4's MTP block is read from the model's GGUF file as it is");
+            return self.load_mtp_q4(path);
+        }
+        ensure!(self.cfg.moe.is_none(), "an MTP head for a mixture-of-experts model is not supported");
         let map: HashMap<String, TensorRef> = if gguf {
             Gguf::open(path)?.tensors.into_iter().collect()
         } else {
@@ -525,25 +531,50 @@ impl<B: Backend> Model<B> {
             main += l.per_layer.as_ref().map_or(0, |p| size(&[&p.gate, &p.proj]));
         }
         main += self.per_layer.as_ref().map_or(0, |p| size(&[&p.proj]));
-        let head =
-            self.mtp.as_ref().map_or(0, |m| size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]));
+        // (Qwen4: what a token reads of a layer: its mixer, indexer, two hyper-connections, the
+        // router, the shared expert and `used` of the experts)
+        let q4_layer = |l: &qwen4::Q4Layer<B::Weight>| {
+            let hc = |h: &crate::backend::HcWeights<B::Weight>| {
+                size(&[&h.down, &h.up]) + h.inject.as_ref().map_or(0, |w| size(&[w]))
+            };
+            let mixer = match &l.mixer {
+                Mixer::Linear { qkv, z, ba, out, .. } => size(&[qkv, z, ba, out]),
+                Mixer::Full { q, k, v, o, .. } => size(&[q, k, v, o]),
+                Mixer::Attn { .. } => 0,
+            };
+            let ffn = match &l.ffn {
+                Ffn::Moe { experts: e, gate_up, down } => {
+                    size(&[&e.router, gate_up, down]) + size(&[&e.gate_up, &e.down]) * e.used / e.experts
+                }
+                _ => 0,
+            };
+            mixer + ffn + hc(&l.hc_attn) + hc(&l.hc_ffn) + l.idx.as_ref().map_or(0, |i| size(&[&i.qk]))
+        };
+        if let Some(w) = &self.q4 {
+            main += w.layers.iter().map(q4_layer).sum::<usize>();
+        }
+        let head = match (&self.mtp, &self.mtp4) {
+            (Some(m), _) => size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]),
+            (_, Some(m)) => q4_layer(&m.layer) + size(&[&m.fc_e, &m.fc_h, &m.head.down, &m.head.up]),
+            _ => 0,
+        };
         (head, size(&[self.head.for_drafts()]), main)
     }
 
     /// Whether the layers' feed-forward is a mixture of experts (Qwen3.5-35B-A3B, Gemma 4).
     pub fn is_moe(&self) -> bool {
-        self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe { .. } | Ffn::Gemma { .. }))
+        self.q4.is_some() || self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe { .. } | Ffn::Gemma { .. }))
     }
 
     /// Whether the MTP head is loaded.
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.mtp4.is_some()
     }
 
     /// The most sequences a speculative round ([`Model::spec_rounds`]) may take at once (the
     /// store keeps the DeltaNet checkpoints of that many runs).
     pub fn spec_seqs(&self) -> usize {
-        if self.mtp.is_some() { self.seqs.min(SPEC_SEQS) } else { 1 }
+        if self.has_mtp() { self.seqs.min(SPEC_SEQS) } else { 1 }
     }
 
     /// Feeds `ids` (one pass: at most `chunk` tokens) and returns the logits of `rows` and the
@@ -602,8 +633,30 @@ impl<B: Backend> Model<B> {
         let rows = meta.ids.len();
         let b = &mut self.backend;
         b.begin_pass(&Pass { meta, slot, ckpt: false });
-        let m = self.mtp.as_ref().context("no MTP head loaded")?;
         let eps = self.cfg.rms_norm_eps;
+        if let Some(m) = &self.mtp4 {
+            // (each stream: fc_e · enorm(embedding) + fc_h · hnorm(h)'s stream)
+            let (hc, hid) = (self.cfg.qwen4().map_or(1, |q| q.hc), self.cfg.hidden_size);
+            let e = b.embed(&self.embed);
+            let en = b.rmsnorm(&e, &m.enorm, eps);
+            let hn = b.rmsnorm(h, &m.hnorm, eps);
+            let ye = b.matmul(&en, &m.fc_e);
+            let mut res = b.repeat_cols(&ye, hc);
+            let streams = b.reshape(hn, hid);
+            let yh = b.matmul(&streams, &m.fc_h);
+            let yh = b.reshape(yh, hc * hid);
+            b.add_assign(&mut res, &yh);
+            let mut full = self.mtp_full;
+            let res = qwen4::layer(b, &mut self.store, &m.layer, (&mut 0, &mut full), res, eps);
+            let last = if lasts.len() == rows { res } else { b.select_rows(&res, &lasts) };
+            if !logits {
+                return Ok((None, last));
+            }
+            let x = qwen4::head(b, &m.head, &last, eps);
+            let logits = b.matmul(&x, self.head.for_drafts());
+            return Ok((Some(b.to_host(&logits)), last));
+        }
+        let m = self.mtp.as_ref().context("no MTP head loaded")?;
         let e = b.embed(&self.embed);
         let en = b.rmsnorm(&e, &m.enorm, eps);
         let hn = b.rmsnorm(h, &m.hnorm, eps);
@@ -1118,7 +1171,10 @@ impl<B: Backend> Model<B> {
         let out = &out[..];
         if trace || keep_h {
             // (Qwen4's last hyper-connection has normed `x` already)
-            let xn = if q4 { x } else { b.rmsnorm(&x, &self.final_norm, eps) };
+            let xn = match &self.q4 {
+                Some(w) => qwen4::head(b, &w.head, &x, eps),
+                None => b.rmsnorm(&x, &self.final_norm, eps),
+            };
             if trace {
                 hidden.push(b.to_host(&xn));
             }
@@ -1130,13 +1186,17 @@ impl<B: Backend> Model<B> {
                     self.head.logits(b, &sel)
                 }
             };
-            return Ok((logits, hidden, keep_h.then_some(xn)));
+            // (the MTP block reads Qwen4's streams, not what its head mixes of them)
+            return Ok((logits, hidden, keep_h.then_some(if q4 { x } else { xn })));
         }
-        let xn = match (q4, out == all) {
-            (true, true) => x,
-            (true, false) => b.select_rows(&x, out),
-            (false, true) => b.rmsnorm(&x, &self.final_norm, eps),
-            (false, false) => {
+        let xn = match (&self.q4, out == all) {
+            (Some(w), true) => qwen4::head(b, &w.head, &x, eps),
+            (Some(w), false) => {
+                let sel = b.select_rows(&x, out);
+                qwen4::head(b, &w.head, &sel, eps)
+            }
+            (None, true) => b.rmsnorm(&x, &self.final_norm, eps),
+            (None, false) => {
                 let sel = b.select_rows(&x, out);
                 b.rmsnorm(&sel, &self.final_norm, eps)
             }

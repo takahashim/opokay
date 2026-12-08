@@ -117,10 +117,16 @@ impl Qwen4Ops for QwenGpu {
         let q4 = store.q4.as_mut().expect("Qwen4's state");
         // the table rows each token takes (hashed from it and the tokens before it), on the host
         let mut emb = vec![0f32; rows * p.embed_dim];
-        for &(r0, n, slot) in &self.run_list {
+        for (ri, &(r0, n, slot)) in self.run_list.iter().enumerate() {
             let ids = &mut q4.ple_ids[slot as usize];
             let mut hist = ids.clone();
             hist.extend_from_slice(&self.pass_ids[r0..r0 + n]);
+            if self.ckrows > 0 {
+                // (the ids after each of the first rows, for a rollback to it)
+                for j in 0..n.min(opokay_model::MAX_CHECKPOINTS) {
+                    q4.ple_ids_ck[ri * opokay_model::MAX_CHECKPOINTS + j] = hist[j + 1..j + 1 + ctx].to_vec();
+                }
+            }
             for tt in 0..n {
                 for (head, &row) in p.rows_of(&hist, ctx + tt).iter().enumerate() {
                     let at = (r0 + tt) * p.embed_dim + head * row_dim;
@@ -159,6 +165,15 @@ impl Qwen4Ops for QwenGpu {
             &[wide as u32, p.conv_kernel as u32, p.ngram as u32, total as u32],
             grid(total.div_ceil(256) as u32),
         );
+        if self.ckrows > 0 {
+            let ck = q4.ple_ck.as_ref().expect("the PLE layer's checkpoints");
+            g.dispatch(
+                ModelKernel::Q4PleCkpt,
+                &[ck, conv, normed.buf(), &runs],
+                &[wide as u32, ((p.conv_kernel - 1) * p.ngram) as u32, opokay_model::MAX_CHECKPOINTS as u32],
+                (wide.div_ceil(256) as u32, (self.run_list.len() * opokay_model::MAX_CHECKPOINTS) as u32),
+            );
+        }
         g.dispatch(
             ModelKernel::Q4PleState,
             &[conv, normed.buf(), &runs],

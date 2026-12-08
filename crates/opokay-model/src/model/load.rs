@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, ensure};
 use opokay_core::{KvCache, PAGE, TensorRef};
 
-use super::qwen4::{Q4Layer, Q4Weights};
+use super::qwen4::{self, Q4Layer, Q4Weights};
 use super::{Ffn, Layer, Mixer, Model, Options, OutputHead, PerLayer, PerLayerInputs, SeqPool, Source};
 use crate::backend::{Act, AttnSpec, Backend, DeltaNetWeights, HcWeights, IndexerWeights, MoeWeights, PleWeights};
 use crate::config::{Config, Gemma4, LayerKind, Moe};
@@ -454,6 +454,35 @@ impl<B: Backend> Loader<'_, B> {
 }
 
 impl<B: Backend> Model<B> {
+    /// Loads Qwen4's MTP block (`blk.N.*` after the model's layers, and `blk.N.nextn.*`) from the
+    /// model's GGUF file.
+    pub(super) fn load_mtp_q4(&mut self, path: &std::path::Path) -> Result<()> {
+        let map = opokay_core::gguf::Gguf::open(path)?.tensors.into_iter().collect();
+        let s = Source { map, gguf: true, plain_norm: false };
+        let cfg = self.cfg.clone();
+        let q = cfg.qwen4().context("a Qwen4 model")?;
+        let (n, h) = (cfg.num_layers(), cfg.hidden_size);
+        let g = format!("blk.{n}.");
+        let mut ld = Loader { s: &s, b: &mut self.backend, bytes: 0 };
+        let layer = ld.qwen4_layer(&cfg, "", n, LayerKind::Full)?;
+        let fc = s.get("", &format!("{g}nextn.eh_proj.weight"))?;
+        ensure!(fc.shape == [h, 2 * h], "the MTP block's eh_proj has shape {:?}", fc.shape);
+        let (fc_e, fc_h) = fc.split_cols(h)?;
+        let enorm = ld.vector(&s.norm("", &format!("{g}nextn.enorm.weight"))?)?;
+        let hnorm = ld.vector(&s.norm("", &format!("{g}nextn.hnorm.weight"))?)?;
+        let mtp = qwen4::Mtp4 {
+            layer,
+            fc_e: ld.mat(&fc_e)?,
+            fc_h: ld.mat(&fc_h)?,
+            enorm,
+            hnorm,
+            head: ld.hc("", &format!("{g}nextn.hc_head"), q.hc, q.hc_lowrank, false)?,
+        };
+        self.mtp4 = Some(mtp);
+        self.mtp_full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
+        self.rebuild_store()
+    }
+
     pub(super) fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
         let mut ld = Loader { s: &s, b: &mut b, bytes: 0 };
         let hf = if cfg.is_plain_stack() { "model." } else { "model.language_model." };
@@ -522,6 +551,7 @@ impl<B: Backend> Model<B> {
             store,
             pool: SeqPool::new(kv, slots, opts.snapshots),
             mtp: None,
+            mtp4: None,
             mtp_full: 0,
             seqs: opts.slots.max(1),
             weight_bytes,

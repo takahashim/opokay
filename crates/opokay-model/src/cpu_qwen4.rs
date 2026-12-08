@@ -5,7 +5,7 @@ use opokay_core::PAGE;
 use rayon::prelude::*;
 
 use crate::backend::{HcWeights, IndexerWeights, PleWeights, Qwen4Ops, QwenOps};
-use crate::cpu::{Cpu, Store, Tensor, Weight, attend_set, ensure_len, rope_neox, rope_table, tensor};
+use crate::cpu::{Cpu, PleState, Store, Tensor, Weight, attend_set, ensure_len, rope_neox, rope_table, tensor};
 use crate::ops::{dot, matmul, rmsnorm_row, sigmoid, silu};
 
 /// RMSNorm over each group of `h` values of `x` on its own, scaled by `1 + w` (`w` as long as `x`).
@@ -80,7 +80,7 @@ impl Qwen4Ops for Cpu {
         let (table, conv_w) = (w.table.mat(), w.conv.vec());
         let hist_rows = (kern - 1) * dil;
         let mut out = res.data.clone();
-        for (r0, n) in self.pass.runs() {
+        for (ri, (r0, n)) in self.pass.runs().into_iter().enumerate() {
             let st = &mut store.ple[self.pass.slot[r0] as usize];
             // the tokens before the run's first, then the run's
             let mut hist = st.ids.clone();
@@ -120,6 +120,15 @@ impl Qwen4Ops for Cpu {
                     let acc: f32 =
                         (0..kern).map(|j| conv_w[c * kern + j] * seq[(i - (kern - 1 - j) * dil) * wide + c]).sum();
                     out[(r0 + t) * wide + c] += gated[t * wide + c] + silu(acc);
+                }
+            }
+            if self.pass.ckpt {
+                // (the state after each of the first rows, for a rollback to it)
+                for j in 0..n.min(crate::backend::MAX_CHECKPOINTS) {
+                    store.ple_ck[ri * crate::backend::MAX_CHECKPOINTS + j] = PleState {
+                        conv: seq[(j + 1) * wide..(j + 1 + hist_rows) * wide].to_vec(),
+                        ids: hist[j + 1..j + 1 + ctx].to_vec(),
+                    };
                 }
             }
             st.conv = seq[n * wide..].to_vec();

@@ -332,3 +332,47 @@ fn indexed_attention_long_matches_cpu() {
 fn deltanet_matches_cpu() {
     compare("deltanet", deltanet_ops::<QwenGpu>, deltanet_ops::<Cpu>);
 }
+
+/// A verified pass and a rollback to each kept length leave the state as feeding the tokens one at
+/// a time does (the PLE layer's convolution and ids, the DeltaNet states, the KV).
+fn rollback_matches_plain<B: opokay_model::Backend>(backend: B) {
+    use opokay_model::{Options, argmax};
+    let mut model = Model::load(&dir(), backend, Options { kv_tokens: 512, slots: 1, snapshots: 0 }).unwrap();
+    let ids: Vec<u32> = (0..40).map(|i| (i * 7919 % 500) as u32 + 2).collect();
+    let mut st = model.new_state().unwrap();
+    let mut logits = model.forward(&mut st, &ids, false, false).unwrap().logits;
+    let (mut toks, mut plain) = (vec![], vec![]);
+    for _ in 0..7 {
+        let t = argmax(&logits);
+        toks.push(t);
+        logits = model.forward(&mut st, &[t], false, false).unwrap().logits;
+        plain.push(logits.clone());
+    }
+    model.free_state(st);
+    let vocab = model.cfg.vocab_size;
+    for keep in 1..7 {
+        let mut st = model.new_state().unwrap();
+        model.forward(&mut st, &ids, false, false).unwrap();
+        let (rows, _) = model.verify(&mut st, &toks).unwrap();
+        for j in 0..7 {
+            let (a, b) = (&rows[j * vocab..(j + 1) * vocab], &plain[j]);
+            assert!(
+                a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-4 * y.abs().max(1.0)),
+                "row {j} of the verified pass"
+            );
+        }
+        model.rollback(&mut st, 7, keep);
+        let l = model.forward(&mut st, &[toks[keep]], false, false).unwrap().logits;
+        assert!(
+            l.iter().zip(&plain[keep]).all(|(x, y)| (x - y).abs() <= 1e-4 * y.abs().max(1.0)),
+            "the token fed after a rollback to {keep}"
+        );
+        model.free_state(st);
+    }
+}
+
+#[test]
+#[ignore]
+fn rollback_matches_plain_on_gpu() {
+    rollback_matches_plain(QwenGpu::new(GpuBackend::new().unwrap(), Quant::Auto));
+}

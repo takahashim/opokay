@@ -34,7 +34,7 @@ pub struct QwenGpu {
     runs: usize,
     longest_run: usize,
     /// Rows of the pass whose state is kept (`Pass::ckpt`).
-    ckrows: usize,
+    pub(super) ckrows: usize,
     /// The pass being recorded: its token ids and positions, and its runs `(first row, rows,
     /// state slot)` (Qwen4's PLE layer and indexer read them on the host).
     pub(super) pass_ids: Vec<u32>,
@@ -79,6 +79,11 @@ pub(super) struct Q4Store {
     /// The last `ngram - 1` token ids of each slot's sequence (the segment end's id before the
     /// first), kept on the host: the PLE layer hashes them into table rows there.
     pub ple_ids: Vec<Vec<u32>>,
+    /// `[run * MAX_CHECKPOINTS + row][(kernel - 1) * ngram][hc * hidden]`: the convolution state
+    /// after the first rows of the runs of the last pass with checkpoints, and (on the host)
+    /// the ids.
+    pub ple_ck: Option<Buf>,
+    pub ple_ids_ck: Vec<Vec<u32>>,
 }
 
 impl QwenGpu {
@@ -523,7 +528,12 @@ impl QwenOps for QwenGpu {
                 });
                 let ple_ids =
                     (0..slots).map(|_| q.ple.as_ref().map_or(Vec::new(), |p| vec![p.eos; p.ngram - 1])).collect();
-                Q4Store { ik, pk, ple_conv, ple_ids }
+                let ple_ck = q.ple.as_ref().map(|p| {
+                    let rows = ((p.conv_kernel - 1) * p.ngram) as u64;
+                    g.rec.dev.storage("ple-checkpoints", n * rows * (q.hc * cfg.hidden_size) as u64 * 4)
+                });
+                let ple_ids_ck = vec![Vec::new(); n as usize];
+                Q4Store { ik, pk, ple_conv, ple_ids, ple_ck, ple_ids_ck }
             });
             Ok(QwenStore {
                 cfg: cfg.clone(),
@@ -584,6 +594,13 @@ impl QwenOps for QwenGpu {
     fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, run: usize, row: usize) {
         assert!(run < store.ck_runs && row < MAX_CHECKPOINTS, "a checkpoint the store keeps");
         let row = run * MAX_CHECKPOINTS + row;
+        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
+            && let (Some(buf), Some(ck), Some(p)) = (&q4.ple_conv, &q4.ple_ck, q.ple.as_ref())
+        {
+            let n = ((p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4) as u64;
+            self.gpu.g().rec.dev.copy(ck, row as u64 * n, buf, slot as u64 * n, n);
+            q4.ple_ids[slot as usize] = q4.ple_ids_ck[row].clone();
+        }
         let (conv, rec) = store.cfg.state_sizes();
         let (conv, rec) = ((conv * 4) as u64, (rec * 4) as u64);
         let mut g = self.gpu.g();

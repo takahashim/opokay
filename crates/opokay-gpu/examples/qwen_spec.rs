@@ -1,7 +1,9 @@
 //! Greedy decoding with MTP drafts against plain greedy decoding: the same tokens, and how
 //! much faster.
 //!
-//! `cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage] [--mtp-q4k]`
+//! `cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage] [--mtp-q4k] [--long FILE CHARS]`
+//!
+//! `--long FILE CHARS`: the first CHARS characters of FILE, then a request to summarize them, as the only prompt.
 
 use std::time::Instant;
 
@@ -15,8 +17,17 @@ fn main() -> anyhow::Result<()> {
     let (model_path, mtp_path) = (std::path::PathBuf::from(&args[0]), std::path::PathBuf::from(&args[1]));
     let n: usize = args.get(2).filter(|a| !a.starts_with("--")).map_or(200, |s| s.parse().unwrap());
     let tok = repl::tokenizer(&model_path)?;
+    let long = args.iter().position(|a| a == "--long").map(|i| {
+        let text = std::fs::read_to_string(&args[i + 1]).expect("the --long file");
+        let chars: usize = args[i + 2].parse().expect("CHARS");
+        format!("{}\n\n上の文書を日本語で三行に要約してください。", text.chars().take(chars).collect::<String>())
+    });
     let gpu = QwenGpu::new(GpuBackend::new()?, Quant::Auto);
-    let mut model = Model::load(&model_path, gpu, Options { kv_tokens: 4096, slots: 1, snapshots: 0 })?;
+    let mut model = Model::load(
+        &model_path,
+        gpu,
+        Options { kv_tokens: if long.is_some() { 12288 } else { 4096 }, slots: 1, snapshots: 0 },
+    )?;
     let requant = args.iter().any(|a| a == "--mtp-q4k").then_some(opokay_core::ggml::GgmlType::Q4K);
     model.load_mtp_as(&mtp_path, requant)?;
     println!("a draft costs {:.3} of a step", model.draft_cost());
@@ -25,18 +36,24 @@ fn main() -> anyhow::Result<()> {
     }
     model.backend.gpu.precompile();
     let stop = tok.token_id("<|im_end|>").unwrap();
-    let prompts = [
-        "東京の特徴を三つ、簡潔に挙げてください。",
-        "Write a Python function that returns the n-th Fibonacci number, with a short explanation.",
-        "日本の四季について、それぞれ二文ずつ説明してください。",
-        "Explain the difference between TCP and UDP in a few paragraphs.",
-    ];
+    let prompts: Vec<String> = if let Some(l) = &long {
+        vec![l.clone()]
+    } else {
+        [
+            "東京の特徴を三つ、簡潔に挙げてください。",
+            "Write a Python function that returns the n-th Fibonacci number, with a short explanation.",
+            "日本の四季について、それぞれ二文ずつ説明してください。",
+            "Explain the difference between TCP and UDP in a few paragraphs.",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
     let opts = ChatOptions { enable_thinking: false, ..Default::default() };
     // (a first run warms the kernels up)
     model.generate(&[1, 2, 3], 4)?;
     println!("{:>8} {:>8} {:>8} {:>8} {:>8}", "drafts", "tokens", "tok/s", "accept", "same");
     for p in prompts {
-        let ids = tok.encode(&render(&[Message::user(p)], &opts)?);
+        let ids = tok.encode(&render(&[Message::user(&p)], &opts)?);
         // Plain greedy (timed after the prompt).
         let mut st = model.new_state()?;
         let mut logits = model.forward(&mut st, &ids, false, false)?.logits;

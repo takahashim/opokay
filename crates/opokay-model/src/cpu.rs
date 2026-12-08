@@ -84,6 +84,8 @@ pub struct Store {
     slots: Vec<Vec<LinState>>,
     /// Qwen4: `[slot]`
     pub(crate) ple: Vec<PleState>,
+    /// Qwen4: `[row]` (as `ckpt`) the PLE states after the rows of the last pass with `Pass::ckpt`.
+    pub(crate) ple_ck: Vec<PleState>,
     /// `[row][DeltaNet layer]`: the states after the rows of the last pass with `Pass::ckpt`.
     ckpt: Vec<Vec<LinState>>,
 }
@@ -218,6 +220,10 @@ impl QwenOps for Cpu {
             kv_pages,
             slots: (0..slots).map(|_| slot()).collect(),
             ple: (0..slots).map(|_| PleState::new(cfg)).collect(),
+            ple_ck: vec![
+                PleState::default();
+                if cfg.qwen4().is_some() { crate::backend::MAX_CHECKPOINTS * ck_runs.max(1) } else { 0 }
+            ],
             ckpt: (0..crate::backend::MAX_CHECKPOINTS * ck_runs.max(1)).map(|_| slot()).collect(),
         })
     }
@@ -239,6 +245,9 @@ impl QwenOps for Cpu {
     fn restore_checkpoint(&mut self, store: &mut Store, slot: u32, run: usize, row: usize) {
         let i = run * crate::backend::MAX_CHECKPOINTS + row;
         store.slots[slot as usize].clone_from_slice(&store.ckpt[i]);
+        if !store.ple_ck.is_empty() {
+            store.ple[slot as usize] = store.ple_ck[i].clone();
+        }
     }
 
     fn copy_kv_page(&mut self, store: &mut Store, src: u32, dst: u32) {

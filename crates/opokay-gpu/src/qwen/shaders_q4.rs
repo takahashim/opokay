@@ -190,6 +190,35 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// `out = res + gated + silu(conv)`, the causal depthwise convolution (kernel `kern`, taps `dil`
 /// rows apart) over the run's rows of `normed` after the `hist = (kern - 1) * dil` rows of its
 /// state (`st`: `[slot][hist][wide]`).
+/// The PLE convolution state after each of the first `maxck` rows of each run, for a rollback
+/// to one of them (before [`PLE_STATE`] moves the state to the run's end): one workgroup row
+/// per (run, row), `ck[(run * maxck + row) * hist + k]` = row `row + 1 + k` of the state and the run.
+pub const PLE_CKPT: &str = r#"
+struct P { wide: u32, hist: u32, maxck: u32, _a: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> ck: array<f32>;
+@group(0) @binding(1) var<storage, read> st: array<f32>;
+@group(0) @binding(2) var<storage, read> normed: array<f32>;
+@group(0) @binding(3) var<storage, read> runs: array<vec4<u32>>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x;
+    if (c >= p.wide) { return; }
+    let ri = gid.y / p.maxck;
+    let j = gid.y % p.maxck;
+    let run = runs[ri];
+    if (j >= run.y) { return; }
+    for (var k = 0u; k < p.hist; k++) {
+        let e = j + 1u + k;
+        var v: f32;
+        if (e < p.hist) { v = st[(run.z * p.hist + e) * p.wide + c]; }
+        else { v = normed[(run.x + e - p.hist) * p.wide + c]; }
+        ck[(gid.y * p.hist + k) * p.wide + c] = v;
+    }
+}
+"#;
+
 pub const PLE_CONV: &str = r#"
 struct P { wide: u32, kern: u32, dil: u32, total: u32 }
 var<immediate> p: P;
