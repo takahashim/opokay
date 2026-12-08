@@ -779,6 +779,7 @@ impl Config {
             "gemma4" => return Self::from_gguf_gemma4(g),
             "qwen2" => return Self::from_gguf_qwen2(g),
             "llama" => return Self::from_gguf_llama(g),
+            "qwen4exp" => return Self::from_gguf_qwen4(g),
             _ => {}
         }
         ensure!(
@@ -825,6 +826,104 @@ impl Config {
                 v_dim: u("ssm.inner_size")? / v_heads,
                 conv_kernel: u("ssm.conv_kernel")?,
                 v_order: VOrder::Tiled,
+            }),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// From the `qwen4exp.*` metadata of a GGUF file: llama.cpp's converter writes what HF's
+    /// `config.json` has of a `Qwen4ExpForConditionalGeneration`, and the PLE's hash constants and
+    /// table layout (which HF derives itself) as they are. The MTP block counts in `block_count`.
+    fn from_gguf_qwen4(g: &Gguf) -> Result<Self> {
+        let m = ArchMeta { g, arch: "qwen4exp" };
+        let (num, u) = (|k: &str| m.num(k), |k: &str| m.usize(k));
+        let nextn = num("nextn_predict_layers").unwrap_or(0.0) as usize;
+        let n_layers = u("block_count")? - nextn;
+        let recurrent = m.list("attention.recurrent_layers")?;
+        ensure!(recurrent.len() >= n_layers, "attention.recurrent_layers lists {} layers", recurrent.len());
+        let layers: Vec<LayerKind> =
+            recurrent[..n_layers].iter().map(|&r| if r != 0.0 { LayerKind::Linear } else { LayerKind::Full }).collect();
+        // (the compress ratio of the layers that have an indexer; the same for all of them)
+        let ratios = m.list("attention.compress_ratios")?;
+        let mut ratio = 0;
+        for (i, &kind) in layers.iter().enumerate() {
+            let r = ratios.get(i).copied().unwrap_or(0.0) as usize;
+            ensure!((kind == LayerKind::Full) == (r > 0), "layer {i}: a compress ratio {r} for a {kind:?} layer");
+            ensure!(ratio == 0 || r == 0 || r == ratio, "compress ratios differ between layers");
+            ratio = ratio.max(r);
+        }
+        let embd = gguf_tensor(g, "token_embd.weight").context("token_embd.weight missing")?;
+        let v_heads = u("ssm.time_step_rank")?;
+        let hidden = u("embedding_length")?;
+        let ple = match m.list("ple.layers") {
+            Ok(ids) if !ids.is_empty() => {
+                ensure!(ids.len() == 1, "more than one PLE layer is not supported");
+                let layer = ids[0] as usize;
+                ensure!(layers.get(layer) == Some(&LayerKind::Linear), "the PLE layer must be a linear-attention one");
+                let ints = |k: &str| -> Result<Vec<i64>> { Ok(m.list(k)?.iter().map(|&v| v as i64).collect()) };
+                let (ngram, heads_per_ngram) = (u("ple.ngram_size")?, u("ple.heads_per_ngram")?);
+                let heads = (ngram - 1) * heads_per_ngram;
+                let (multipliers, offsets, vocab) =
+                    (ints("ple.layer_multipliers")?, ints("ple.head_offsets")?, ints("ple.head_vocab_sizes")?);
+                ensure!(
+                    multipliers.len() == ngram && offsets.len() == heads && vocab.len() == heads,
+                    "PLE constants of {} multipliers, {} offsets and {} sizes for {ngram}-grams of {heads} heads",
+                    multipliers.len(),
+                    offsets.len(),
+                    vocab.len()
+                );
+                Some(Ple {
+                    layer,
+                    embed_dim: u("embedding_length_per_layer_input")? * heads,
+                    ngram,
+                    heads_per_ngram,
+                    conv_kernel: u("ple.conv_kernel")?,
+                    eos: u("ple.eos_token_id")? as u32,
+                    multipliers,
+                    head_offsets: offsets.iter().map(|&v| v as usize).collect(),
+                    head_vocab: vocab.iter().map(|&v| v as usize).collect(),
+                })
+            }
+            _ => None,
+        };
+        let head_dim = u("attention.key_length")?;
+        let cfg = Config {
+            hidden_size: hidden,
+            intermediate_size: 0,
+            vocab_size: embd.shape[0],
+            rms_norm_eps: num("attention.layer_norm_rms_epsilon")? as f32,
+            layers,
+            num_heads: u("attention.head_count")?,
+            num_kv_heads: u("attention.head_count_kv")?,
+            head_dim,
+            rotary_dim: u("rope.dimension_count")?,
+            rope_theta: num("rope.freq_base")?,
+            tie_embeddings: gguf_tensor(g, "output.weight").is_none(),
+            moe: Some(Moe {
+                experts: u("expert_count")?,
+                used: u("expert_used_count")?,
+                expert_ff: u("expert_feed_forward_length")?,
+                shared_ff: u("expert_shared_feed_forward_length")?,
+            }),
+            family: Family::Qwen4(Qwen4 {
+                delta: DeltaNet {
+                    k_heads: u("ssm.group_count")?,
+                    v_heads,
+                    k_dim: u("ssm.state_size")?,
+                    v_dim: u("ssm.inner_size")? / v_heads,
+                    conv_kernel: u("ssm.conv_kernel")?,
+                    v_order: VOrder::Tiled,
+                },
+                // (every Qwen4 model gates the DeltaNet output with sigmoid; the file does not say)
+                sigmoid_gate: true,
+                hc: u("hyper_connection.count")?,
+                hc_lowrank: u("hyper_connection.low_rank")?,
+                idx_heads: u("attention.indexer.head_count")?,
+                idx_dim: u("attention.indexer.key_length")?,
+                budget: u("attention.indexer.top_k")?,
+                ratio,
+                ple,
             }),
         };
         cfg.validate()?;

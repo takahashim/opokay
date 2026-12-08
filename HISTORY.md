@@ -3740,3 +3740,19 @@ imatrix で q4_k_s は 13.50 から 13.22 (混合 q4_k_m と並ぶ)、q4_k_m は
 - **imatrix も `llama-imatrix` と揃う**: 同じ文書、`-c 512 --chunks 12` で `llama-imatrix` (CPU) が作った行列と opokay のを、テンソルごとに比べた。**相関は最小 0.9991、中央値 0.99996、列の平均の合計の差は最大 0.5%** (blk.8.attn_output)、中央値 0.07% (BOS の置き方がチャンクの先頭で違う: opokay は BOS の後に 511 トークン、llama.cpp は 512 トークンの先頭を BOS で置き換える)。**`llama-imatrix` は tied の出力行列 (`token_embd.weight`) の項を書かない** (113 に対して 112)。opokay は書き、`convert` はそれを使って Q6_K にする (llama.cpp は重要度なしで量子化する)。
 
 **まだないこと**: MoE と DeltaNet のモデルの型の割り当て (HF からの `convert` は Qwen2 / Llama だけ)、GGUF から GGUF への再量子化、Q2_K / Q3_K / IQ 系を出すこと、imatrix の MoE (エキスパートごとの行列)。
+
+### 8.120 Qwen4-35B-A3B の実物の GGUF を CPU で読んで、llama.cpp と照合 (2026-12-08)
+
+8.118 の CPU の参照実装に、実物の GGUF の読み込みを足し、unsloth/Qwen4-35B-A3B-GGUF の UD-Q4_K_M (2 ファイル、本体 23.7 GB + n-gram の表 11.5 GB、計約 35 GB。ユーザーの了承を得て取得) で llama.cpp と照合した。
+
+**読み込み**: `Gguf::open_split` (`split.count` が 2 以上なら `-NNNNN-of-MMMMM.gguf` の残りを開いてテンソルを足す)、`Config::from_gguf_qwen4` (`qwen4exp.*` のメタデータ: `attention.recurrent_layers`、`compress_ratios`、`hyper_connection.*`、`attention.indexer.*`、`ple.*` の定数と表の配置は GGUF にある値をそのまま)、`IQ4_NL` (表の型、`per_layer_token_embd.weight` は 160,003,584 行 × 128 の IQ4_NL)、融合したテンソルの切り分け (`TensorRef::rows`: `hc_*_down_inject` を down の 256 行と inject の 4 行に、`attn_qkv_gate` を qkv の 8192 行と z の 4096 行に、`ssm_beta_alpha` は b と a のまま、indexer の q と k は積んで 1 つに)、tokenizer の pre-tokenizer `qwen4` (HF の `pretokenize_regex` が Qwen3.5 と同じ式)。norm の重みは llama.cpp が 1 を足しているので読むとき引く (indexer と PLE の norm も `+1`、DeltaNet の `ssm_norm` は足されない)。CPU の MoE をスレッドに散らした (各要素の和の順序は 1 スレッドと同じ)。読み込みは 15 秒、重みは 34,223 MB (表は mmap)。
+
+**照合** (`examples/greedy`、`examples/ppl`。ローカルの llama.cpp は 11/8 版で `qwen4` を知らないので、12/8 の main を別に build して使った、8.119):
+- **perplexity** (`llama.cpp/docs` の英語の文書 5 つ、512 トークンでなく指定の窓、前半を飛ばして後半を採点): 窓 128 の 3 チャンクは opokay 5.1572、llama.cpp の CPU 5.1770、Vulkan (層 15 以降のエキスパートだけ CPU) 5.0462。**窓 4,096 の 1 チャンク (2,048 を超えるので indexer が選別する): opokay 3.7346、llama.cpp の CPU 3.7324 (差 0.06%)、Vulkan 3.7599。** llama.cpp 自身の CPU と Vulkan が窓 128 で 2.5% ずれるので、opokay の差はそれより小さい。
+- **greedy** (トークン ID を直接渡す。4 つのプロンプト、24 トークンずつ): 1 つは 24 個とも一致 (`Q: What is 17 times 23?\nA:` → 391)、残りの 3 つは 4〜5 トークン目か最初で分かれる。分かれた所の確率は近く (上位 2 つの差 0.05〜0.2、1 つは opokay が 0.5 上)、**llama.cpp の CPU と Vulkan の間でも同じ所で順位が入れ替わる** (3 つの分かれ目のうち 3 つで両者の 1 位が違う)。このモデルは数値のゆれに敏感で、**一字一句の一致は言えない**。
+- 速さ (CPU の f32 参照、Ryzen 7 8745H): プリフィル約 7〜8 トークン/秒 (窓 4,096 は 601 秒)、デコード 1 トークン 0.3〜0.4 秒。実用には GPU が要る。
+
+**テスト**: 極小モデルの `cargo test --release -p opokay-model --test qwen4` は GGUF の経路を持たない (HF の形だけ)。GGUF の読み込みは実物でだけ確かめた (35 GB はテストに入れない)。
+
+**まだないこと**: GPU (`Qwen4Ops` の実装)、チャットテンプレート (HF の `tokenizer-compat/chat_template.jinja` と未照合)、MTP (`blk.40.nextn.*`)、投機と rollback (PLE の状態と indexer の鍵)、`opokay chat` / `serve` の対応。
+

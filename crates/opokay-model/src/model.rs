@@ -356,7 +356,7 @@ impl<B: Backend> Model<B> {
             let plain_norm = cfg.is_plain_stack();
             Self::build(cfg, Source { map, gguf: false, plain_norm }, backend, opts)
         } else {
-            let g = Gguf::open(path)?;
+            let g = Gguf::open_split(path)?;
             let cfg = Config::from_gguf(&g)?;
             let map = g.tensors.into_iter().collect();
             Self::build(cfg, Source { map, gguf: true, plain_norm: false }, backend, opts)

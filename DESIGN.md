@@ -112,7 +112,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
 - **Qwen4-35B-A3B** (HF `qwen4_moe`、GGUF `qwen4exp`、HISTORY 8.118): qwen35moe の層 (DeltaNet 30、attention 10、256 エキスパートの MoE) に 4 つ足したもの。残差が 4 本 (hyper-connections: 層ごとに 2 回、
   ブロックの入力は 4 本のゲート付き平均、出力は本ごとの係数で足し戻す。最後の混合器が出力 norm の代わり)、attention は indexer が選んだ群 (4 位置ずつ、上位 512 群と途中の群) だけを見る (QSA、2,048 位置までは通常の attention)、
   層 1 に 3-gram のハッシュ埋め込み (PLE、表は 1.6 億行)、DeltaNet の出力ゲートが sigmoid。**CPU の参照実装だけ** (HF のチェックポイントの形、極小モデルで HF と 1e-6 台で一致、`Backend` の拡張 `Qwen4Ops`)。
-  GGUF、GPU、MTP、チャットテンプレートは未。
+  実物の GGUF (UD-Q4_K_M) も CPU で読めて llama.cpp と照合済み (HISTORY 8.120)。GPU、MTP、チャットテンプレートは未。
 - MTP 層は Qwen3.5 の GGUF (手元の 0.8B、2B、4B、9B) には入っていない。9B の分は HF の safetensors から `mtp.*` だけを範囲指定で
   取り寄せて `~/.cache/opokay/Qwen3.5-9B-mtp.safetensors` に置いた (HISTORY 8.15)。
 

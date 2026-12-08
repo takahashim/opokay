@@ -25,6 +25,7 @@ pub enum GgmlType {
     Q4K,
     Q5K,
     Q6K,
+    Iq4Nl,
     Iq4Xs,
     Iq3Xxs,
     Iq3S,
@@ -33,7 +34,7 @@ pub enum GgmlType {
 
 /// Every type with its `ggml_type` number in a file's tensor info: [`GgmlType::id`] and
 /// [`GgmlType::from_id`] are the two directions of this one table.
-const IDS: [(GgmlType, u32); 17] = [
+const IDS: [(GgmlType, u32); 18] = [
     (GgmlType::F32, 0),
     (GgmlType::F16, 1),
     (GgmlType::Q4_0, 2),
@@ -46,6 +47,7 @@ const IDS: [(GgmlType, u32); 17] = [
     (GgmlType::Q4K, 12),
     (GgmlType::Q5K, 13),
     (GgmlType::Q6K, 14),
+    (GgmlType::Iq4Nl, 20),
     (GgmlType::Iq3Xxs, 18),
     (GgmlType::Iq3S, 21),
     (GgmlType::Iq2S, 22),
@@ -82,6 +84,7 @@ impl GgmlType {
             GgmlType::Q4K => "Q4_K",
             GgmlType::Q5K => "Q5_K",
             GgmlType::Q6K => "Q6_K",
+            GgmlType::Iq4Nl => "IQ4_NL",
             GgmlType::Iq4Xs => "IQ4_XS",
             GgmlType::Iq3Xxs => "IQ3_XXS",
             GgmlType::Iq3S => "IQ3_S",
@@ -104,6 +107,7 @@ impl GgmlType {
             GgmlType::Q4K => (256, 144),
             GgmlType::Q5K => (256, 176),
             GgmlType::Q6K => (256, 210),
+            GgmlType::Iq4Nl => (32, 18),
             GgmlType::Iq4Xs => (256, 136),
             GgmlType::Iq3Xxs => (256, 98),
             GgmlType::Iq3S => (256, 110),
@@ -268,6 +272,14 @@ fn dequant_block(t: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Iq4Nl => {
+            // (as ggml's dequantize_row_iq4_nl: a block of 32 with one scale)
+            let d = h(b, 0);
+            for j in 0..16 {
+                y[j] = d * IQ4_VALUES[(b[2 + j] & 0xF) as usize] as f32;
+                y[j + 16] = d * IQ4_VALUES[(b[2 + j] >> 4) as usize] as f32;
+            }
+        }
         GgmlType::Iq4Xs => {
             // (as ggml's dequantize_row_iq4_xs)
             let d = h(b, 0);
@@ -383,5 +395,21 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), IDS.len(), "a number is given to two types");
         assert!(GgmlType::from_id(4).is_err());
+    }
+
+    #[test]
+    fn iq4_nl_is_a_block_of_32_with_one_scale() {
+        // (ggml's dequantize_row_iq4_nl: the low nibbles are the first 16 values, the high ones the last 16)
+        let mut b = vec![0u8; 18];
+        b[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        for j in 0..16 {
+            b[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        let y = dequantize(GgmlType::Iq4Nl, &b, 32);
+        for j in 0..16 {
+            assert_eq!(y[j], 0.5 * IQ4_VALUES[j] as f32);
+            assert_eq!(y[j + 16], 0.5 * IQ4_VALUES[15 - j] as f32);
+        }
+        assert_eq!(GgmlType::Iq4Nl.bytes_for(64), 36);
     }
 }

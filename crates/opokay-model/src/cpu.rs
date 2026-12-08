@@ -362,7 +362,6 @@ impl QwenOps for Cpu {
         let (h, ff) = (x.cols, down.k);
         let f = activation(w.act);
         let mut out = shared.map_or_else(|| vec![0f32; x.rows * h], |s| s.data.clone());
-        let mut row = vec![0f32; h.max(ff)];
         for r in 0..x.rows {
             let l = &logits.data[r * logits.cols..(r + 1) * logits.cols];
             let xr = &x.data[r * h..(r + 1) * h];
@@ -373,18 +372,27 @@ impl QwenOps for Cpu {
             }
             for (e, p) in route(&l[..w.experts], w.used) {
                 let p = p * w.expert_scale.as_ref().map_or(1.0, |s| s.vec()[e]);
+                // (the rows of an expert's matrices are independent: spread over the threads, each
+                // element summed in the same order as in one thread)
                 let act: Vec<f32> = (0..ff)
-                    .map(|i| {
-                        gu.row_into(e * 2 * ff + i, &mut row[..h]);
-                        let g = dot(xr, &row[..h]);
-                        gu.row_into(e * 2 * ff + ff + i, &mut row[..h]);
-                        f(g) * dot(xr, &row[..h])
-                    })
+                    .into_par_iter()
+                    .map_init(
+                        || vec![0f32; h],
+                        |row, i| {
+                            gu.row_into(e * 2 * ff + i, row);
+                            let g = dot(xr, row);
+                            gu.row_into(e * 2 * ff + ff + i, row);
+                            f(g) * dot(xr, row)
+                        },
+                    )
                     .collect();
-                for (c, v) in o.iter_mut().enumerate() {
-                    down.row_into(e * h + c, &mut row[..ff]);
-                    *v += p * dot(&act, &row[..ff]);
-                }
+                o.par_iter_mut().enumerate().for_each_init(
+                    || vec![0f32; ff],
+                    |row, (c, v)| {
+                        down.row_into(e * h + c, row);
+                        *v += p * dot(&act, row);
+                    },
+                );
             }
         }
         tensor(x.rows, h, out)

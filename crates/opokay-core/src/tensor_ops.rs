@@ -18,6 +18,21 @@ impl TensorRef {
         Some(TensorRef { len: rows * self.dtype.bytes_for(k), shape: vec![rows, k], ..self.clone() })
     }
 
+    /// Rows `from..to` of a matrix, without copying (rows are contiguous). Fails when this is not a
+    /// matrix with those rows, or its rows are not whole blocks.
+    pub fn rows(&self, from: usize, to: usize) -> Result<TensorRef> {
+        let &[n, k] = &self.shape[..] else { bail!("cutting rows needs a matrix, not shape {:?}", self.shape) };
+        ensure!(from <= to && to <= n, "rows {from}..{to} of a matrix of {n} rows");
+        ensure!(k.is_multiple_of(self.dtype.block().0), "rows of {k} values are not whole {:?} blocks", self.dtype);
+        let row = self.dtype.bytes_for(k);
+        Ok(TensorRef {
+            start: self.start + from * row,
+            len: (to - from) * row,
+            shape: vec![to - from, k],
+            ..self.clone()
+        })
+    }
+
     /// The columns `[0, at)` and `[at, k)` of a matrix, as two matrices in its format (copied
     /// into memory); `at` must fall on a block boundary.
     pub fn split_cols(&self, at: usize) -> Result<(TensorRef, TensorRef)> {
@@ -129,6 +144,15 @@ impl TensorRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_a_view_of_the_same_bytes() {
+        let t = TensorRef::from_f32(vec![4, 2], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(t.rows(1, 3).unwrap().to_f32_vec(), [2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(t.rows(1, 3).unwrap().shape, [2, 2]);
+        assert_eq!(t.rows(4, 4).unwrap().shape, [0, 2]);
+        assert!(t.rows(3, 5).is_err() && t.rows(2, 1).is_err());
+    }
 
     #[test]
     fn llama_unpermute_restores_the_checkpoint_rows() {

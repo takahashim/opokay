@@ -326,13 +326,14 @@ impl Tokenizer {
         let pre = g.meta.get("tokenizer.ggml.pre").and_then(Meta::as_str).unwrap_or("");
         let arch = g.meta.get("general.architecture").and_then(Meta::as_str);
         let pattern = match pre {
-            "qwen35" => PATTERN,
+            // (Qwen4's `pretokenize_regex` is Qwen3.5's)
+            "qwen35" | "qwen4" => PATTERN,
             "qwen2" => QWEN2_PATTERN,
             "llama-bpe" => LLAMA_PATTERN,
             // (a file from before llama.cpp wrote `pre`, spring 2024: Qwen1.5's. llama.cpp then
             // splits as GPT-2 does and warns; this splits as the model's own tokenizer does)
             "" if arch == Some("qwen2") => QWEN2_PATTERN,
-            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35, qwen2 or llama-bpe)"),
+            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35, qwen4, qwen2 or llama-bpe)"),
         };
         let GgufVocab { vocab, added, .. } = GgufVocab::read(g)?;
         let merges = gguf_array(g, "tokenizer.ggml.merges")?

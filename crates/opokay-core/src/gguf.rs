@@ -93,6 +93,17 @@ pub struct Gguf {
     pub tensors: Vec<(String, TensorRef)>,
 }
 
+/// The names of the `count` files of a split model, from any one of them: `-NNNNN-of-MMMMM.gguf`.
+fn split_names(path: &Path, count: usize) -> Result<Vec<std::path::PathBuf>> {
+    let name = path.file_name().and_then(|n| n.to_str()).context("a GGUF file name")?;
+    let stem = name.strip_suffix(".gguf").context("a split GGUF file's name ends in .gguf")?;
+    let (head, tail) = stem.rsplit_once("-of-").with_context(|| format!("{name} is not named -NNNNN-of-MMMMM.gguf"))?;
+    let (base, _) = head.rsplit_once('-').with_context(|| format!("{name} is not named -NNNNN-of-MMMMM.gguf"))?;
+    ensure!(tail.len() == 5 && tail.parse::<usize>().ok() == Some(count), "{name}: the metadata says {count} parts");
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    Ok((1..=count).map(|i| dir.join(format!("{base}-{i:05}-of-{count:05}.gguf"))).collect())
+}
+
 /// True when `path` is a GGUF file (by its magic).
 pub fn is_gguf(path: &Path) -> bool {
     use std::io::Read;
@@ -172,6 +183,24 @@ impl Gguf {
         // mmap-based loader.
         let mmap = Arc::new(unsafe { Mmap::map(&file)? });
         Self::from_backing(Backing::Mmap(mmap)).with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// A model that may be split in files (`NAME-00001-of-00003.gguf`, the metadata's `split.count`):
+    /// the metadata of the first and the tensors of every part, in order. Any part can be named; a
+    /// file that is not split opens as [`Gguf::open`].
+    pub fn open_split(path: &Path) -> Result<Self> {
+        let g = Self::open(path)?;
+        let count = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        if count <= 1 {
+            return Ok(g);
+        }
+        let parts = split_names(path, count)?;
+        // (the metadata lives in the first part, whichever one was named)
+        let mut all = Self::open(&parts[0])?;
+        for part in &parts[1..] {
+            all.tensors.extend(Self::open(part)?.tensors);
+        }
+        Ok(all)
     }
 
     /// Parses a GGUF file already in memory (the browser reads the file the user chose).
@@ -297,6 +326,18 @@ mod tests {
             Ok(_) => panic!("{name}: opened"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    #[test]
+    fn the_parts_of_a_split_model_are_named_from_any_one_of_them() {
+        let want: Vec<std::path::PathBuf> =
+            (1..=3).map(|i| format!("/m/Q-UD-Q4_K_M-0000{i}-of-00003.gguf").into()).collect();
+        for part in &want {
+            assert_eq!(split_names(part, 3).unwrap(), want);
+        }
+        assert!(split_names(Path::new("/m/model.gguf"), 3).is_err());
+        // (a file that says another number of parts than its metadata)
+        assert!(split_names(&want[0], 2).is_err());
     }
 
     #[test]
