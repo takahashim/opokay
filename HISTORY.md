@@ -3835,3 +3835,7 @@ imatrix で q4_k_s は 13.50 から 13.22 (混合 q4_k_m と並ぶ)、q4_k_m は
 
 結果 (780M): 4,096 のプリフィル 392 → 425 tok/s、12,288 は 339 → 381 tok/s。デコードの attention の分は約 0.8 ms (attention を飛ばすと 50.8、ありで 51.6 ms)。op のテスト (通常版、長い版) は 1e-6 以内のまま、perplexity は 3.7364 (2 回、同じ)。
 
+**llama.cpp との比較** (同じ日、`~/git/llama.cpp-new` の Vulkan (build 4e79b8616) に `llama-bench` を足してビルド、UD-Q4_K_M、`-p 512,4096 -n 32 -r 1`): pp512 339.8、pp4096 335.3、tg32 19.67 tok/s。opokay は `qwen_timing` でプリフィル 512 / 4,096 = 424 / 425 tok/s (1.25 / 1.27 倍)、デコード 19.4 tok/s (文脈 4,096 の後、全行列の出力)、`--two-stage` (chat と serve の既定) で 21.8 tok/s (文脈 16)。llama.cpp は 1 回ずつの測定。
+
+次に残る塊 (4,096 のプリフィル、`OPOKAY_PROFILE=2`): `gemmint q8` の各形が合わせて約 20%、`qw_recurrence` 8%、`xquant1` 7.6% (hc の 8192 列の入力 `normed` が `down` と `inject` で 2 回丸められる分を含む)、HC の要素ごとの演算 13% (`group_norm` に丸めを足せば `xquant` 2 回分の読みが減る見積もり: 80 回 x 約 3 ms で 2〜3%)。どれも 1 つで 1〜3% で、桁が変わるのはデコードの MTP (blk.40.nextn) の投機。
+
