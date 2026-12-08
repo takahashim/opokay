@@ -3930,4 +3930,9 @@ unsloth/Llama-3.1-8B-Instruct (HF の bf16、4 ファイル 約 16 GB)。32 層�
   分かれたのは、GPU 既定がフィボナッチ (1 つ目の分かれ目 47 文字目) と光合成 (47 文字目)、llama.cpp が光合成 (47 文字目、GPU と同じ語を選ぶ)。Q8_0 の GPU はフィボナッチで 115 文字目まで同じ。
   分かれ目の次トークンを CPU の f32 で調べた (`examples/greedy --ids`、分かれる手前までの列を渡す): フィボナッチは 1 位と 2 位の対数確率の差が 0.051、光合成は **0.002** (どちらもほぼ同点)。int8 のプリフィル GEMM の丸めで並びが入れ替わる所と読める。8.111 の 1B、8.117 の 3B と同じ傾向 (3B は GPU 既定 3 / 6、llama.cpp 5 / 6)。
 - **速さ** (`opokay chat`、780M、bf16 の HF のディレクトリ): プリフィル 56 トークンが 169 tok/s、デコード 10.3 tok/s。CPU (f32、`--cpu`) のデコードは 3.8 tok/s。
+- **GPU 対 CPU** (`qwen_vs_cpu`、HF のディレクトリ、f32 のカーネル、538 秒): 15 件のうち 11 件が通る。`gpu_matches_cpu` (隠れ状態の相対誤差 32 層目で 5.7e-6、logits 3.9e-6、argmax 40 / 40、greedy 16 / 16)、`long_context_decode_matches_cpu`、`chunked_prefill`、`two_sequences_in_one_pass`、`rows_of_a_pass`、`resumed_from_a_snapshot`、`rollback`、`pruned_pass`、`coop_attention`、`last_row_of_a_prompt`、`qwen2_default_gpu_matches_hf` を含む。
+  通らない 4 件のうち 3 件 (`mtp_*`、`speculation_of_many_sequences_matches`) は 8.117 と同じ (`mtp.*` テンソルがないのに読みに行く。テストが skip すべき)。
+  **新しく通らないのは `two_stage_head_keeps_the_top`**: 乱数のトークン 40 個のプロンプトで、粗い写し (Q2_K) の候補に、全体の上位 20 のうちの 1 つが入らない (`a top-20 token is not a candidate`)。3B では通っていた (8.117)。
+  2 段の出力は GPU の既定 (`--exact-head` で切る) で、MTP のないモデルでも効いているので、上の greedy は 2 段の出力のまま測っていた。フィボナッチと光合成を `--exact-head` で測り直したが、分かれる位置は同じ (47 文字目)。分かれ目は 2 段の出力のせいではない。
+  乱数の列 (平らな分布) は粗い写しに厳しい想定の試験で、実際の文での上位 1 つは greedy の一致 (4 / 6 は GPU の丸めの分) で見ているが、8B の 2 段の出力が実文の上位 20 を落とす割合は測っていない。
 
