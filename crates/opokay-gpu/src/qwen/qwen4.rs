@@ -233,10 +233,10 @@ impl Qwen4Ops for QwenGpu {
             let scale: f32 = 1.0 / (hd as f32).sqrt();
             let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
             g.dispatch(
-                ModelKernel::Q4IdxAttn { hd, maxk: (nb + 1) * ratio - 1, f16: store.kv.f16 },
+                ModelKernel::Q4IdxAttn { hd, g: nh / nkv, f16: store.kv.f16 },
                 &[o.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
                 &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32],
-                (nh as u32, t as u32),
+                (nkv as u32, t as u32),
             );
             o
         }

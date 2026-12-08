@@ -488,15 +488,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
-/// The indexed attention of each (head, row): the row's keys are all of its positions when it has
-/// at most `nb` complete groups, else the positions of its `nb` selected groups (`sel`) and of the
-/// group it is in; plain softmax attention over them, then the output gate `sigmoid(gate)` (the
-/// second half of each head's `[q, gate]` row of `qa`). `MAXK` is the most keys a row has.
+/// The indexed attention of each (KV head, row), for the `G` query heads that share the KV head:
+/// the row's keys are all of its positions when it has at most `nb` complete groups, else the
+/// positions of its `nb` selected groups (`sel`) and of the group it is in. The keys go in chunks of
+/// 256, a lane scoring one key for the `G` heads (the key is read once), then each head's running
+/// maximum (a tree of 32 lanes), the weights, and the values (lane `d` accumulates dimension `d` of
+/// the `G` outputs: a value is read once); then the output gate `sigmoid(gate)` (the second half of
+/// each head's `[q, gate]` row of `qa`). `HD <= 256`, `G <= 8`. The loops over the heads are written
+/// out (see [`crate::qwen::shaders::attention`]).
 pub const IDX_ATTN: &str = r#"
 struct P { nh: u32, nkv: u32, ratio: u32, nb: u32, scale: f32, page: u32, _a: u32, _b: u32 }
 var<immediate> p: P;
 const HD: u32 = HDu;
-const MAXK: u32 = MAXKu;
+const G: u32 = Gu;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
 @group(0) @binding(2) var<storage, read> kc: KVTYPE;
@@ -505,91 +509,130 @@ const MAXK: u32 = MAXKu;
 @group(0) @binding(5) var<storage, read> sel: array<u32>;
 @group(0) @binding(6) var<storage, read> rmeta: array<vec4<u32>>;
 @group(0) @binding(7) var<storage, read> pages: array<u32>;
-var<workgroup> qs: array<f32, 256>;
-var<workgroup> sc: array<f32, MAXKu>;
-var<workgroup> slots: array<u32, MAXKu>;
+var<workgroup> qs: array<f32, QSLEN>;
+var<workgroup> sc: array<f32, SCLEN>;
+var<workgroup> slots: array<u32, 256>;
 var<workgroup> red: array<f32, 256>;
 
 KV_READ
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let h = wg.x;
+    let kvh = wg.x;
     let r = wg.y;
     let m = rmeta[r];
-    let kvh = h / (p.nh / p.nkv);
+    let h0 = kvh * G;
     let kvd = p.nkv * HD;
     let len = m.x + 1u;
     let complete = len / p.ratio;
     var n = len;
     if (complete > p.nb) { n = p.nb * p.ratio + len - complete * p.ratio; }
-    if (li < HD) { qs[li] = q[(r * p.nh + h) * HD + li]; }
+    for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
     workgroupBarrier();
-    var mx = -3.0e38;
-    for (var j = li; j < n; j += 256u) {
-        var pos = j;
-        if (complete > p.nb) {
-            if (j < p.nb * p.ratio) { pos = sel[r * p.nb + j / p.ratio] * p.ratio + j % p.ratio; }
-            else { pos = complete * p.ratio + (j - p.nb * p.ratio); }
+    STATE
+    for (var ck = 0u; ck < n; ck += 256u) {
+        let j = ck + li;
+        if (j < n) {
+            var pos = j;
+            if (complete > p.nb) {
+                if (j < p.nb * p.ratio) { pos = sel[r * p.nb + j / p.ratio] * p.ratio + j % p.ratio; }
+                else { pos = complete * p.ratio + (j - p.nb * p.ratio); }
+            }
+            let slot = pages[m.z + pos / p.page] * p.page + pos % p.page;
+            slots[li] = slot;
+            let base = slot * kvd + kvh * HD;
+            DOT_INIT
+            for (var i = 0u; i < HD; i += 2u) {
+                let kk = read_k(base + i);
+                DOT_ACC
+            }
+            SC_STORE
+        } else {
+            slots[li] = 0u;
+            SC_INVALID
         }
-        let slot = pages[m.z + pos / p.page] * p.page + pos % p.page;
-        slots[j] = slot;
-        let base = slot * kvd + kvh * HD;
-        var d = 0.0;
-        for (var i = 0u; i < HD; i += 2u) {
-            let kk = read_pair(0u, base + i);
-            d += qs[i] * kk.x + qs[i + 1u] * kk.y;
+        workgroupBarrier();
+        // (each head's maximum over the chunk: a tree over 32 lanes)
+        if (li < G * 32u) {
+            let hh = li / 32u;
+            var v = -3.0e38;
+            for (var k = 0u; k < 8u; k++) { v = max(v, sc[hh * 256u + li % 32u + 32u * k]); }
+            red[li] = v;
         }
-        d = d * p.scale;
-        sc[j] = d;
-        mx = max(mx, d);
-    }
-    red[li] = mx;
-    workgroupBarrier();
-    for (var st = 128u; st > 0u; st >>= 1u) {
-        if (li < st) { red[li] = max(red[li], red[li + st]); }
+        workgroupBarrier();
+        for (var s = 16u; s > 0u; s >>= 1u) {
+            if (li < G * 32u && li % 32u < s) { red[li] = max(red[li], red[li + s]); }
+            workgroupBarrier();
+        }
+        RESCALE
+        // (the weights, by the lane that scored the key)
+        WEIGHTS
+        workgroupBarrier();
+        if (li < HD) {
+            let jn = min(256u, n - ck);
+            for (var jj = 0u; jj < jn; jj++) {
+                let v = read_v(slots[jj] * kvd + kvh * HD + li);
+                ACCUM
+            }
+        }
         workgroupBarrier();
     }
-    let top = red[0];
-    workgroupBarrier();
-    var s = 0.0;
-    for (var j = li; j < n; j += 256u) {
-        let e = exp(sc[j] - top);
-        sc[j] = e;
-        s += e;
-    }
-    red[li] = s;
-    workgroupBarrier();
-    for (var st = 128u; st > 0u; st >>= 1u) {
-        if (li < st) { red[li] += red[li + st]; }
-        workgroupBarrier();
-    }
-    let total = red[0];
     if (li < HD) {
-        var acc = 0.0;
-        for (var j = 0u; j < n; j++) {
-            acc += sc[j] * read_one(slots[j] * kvd + kvh * HD + li);
-        }
-        let gv = qa[((r * p.nh + h) * 2u + 1u) * HD + li];
-        o[(r * p.nh + h) * HD + li] = acc / total * (1.0 / (1.0 + exp(-gv)));
+        OUTPUT
     }
 }
 "#;
 
-/// [`IDX_ATTN`] for a head size and KV arenas in f32 or in f16 pairs (as `qk_prep`).
-pub fn idx_attn(hd: usize, maxk: usize, f16: bool) -> String {
-    let src = IDX_ATTN.replace("HDu", &format!("{hd}u")).replace("MAXKu", &format!("{maxk}u"));
+/// [`IDX_ATTN`] for a head size, `g` query heads per KV head, and KV arenas in f32 or in f16 pairs
+/// (as `qk_prep`).
+pub fn idx_attn(hd: usize, g: usize, f16: bool) -> String {
+    assert!((1..=8).contains(&g) && hd <= 256 && hd.is_multiple_of(2), "indexed attention for {g} heads of {hd}");
+    let each = |f: &dyn Fn(usize) -> String| (0..g).map(f).collect::<Vec<_>>().join("\n");
+    let src = IDX_ATTN
+        .replace("HDu", &format!("{hd}u"))
+        .replace("Gu", &format!("{g}u"))
+        .replace("QSLEN", &(g * hd).to_string())
+        .replace("SCLEN", &(g * 256).to_string())
+        .replace("STATE", &each(&|h| format!("var m{h} = -3.0e38; var l{h} = 0.0; var a{h} = 0.0;")))
+        .replace("DOT_INIT", &each(&|h| format!("var d{h} = 0.0;")))
+        .replace(
+            "DOT_ACC",
+            &each(&|h| format!("d{h} += qs[{h}u * HD + i] * kk.x + qs[{h}u * HD + i + 1u] * kk.y;")),
+        )
+        .replace("SC_STORE", &each(&|h| format!("sc[{h}u * 256u + li] = d{h} * p.scale;")))
+        .replace("SC_INVALID", &each(&|h| format!("sc[{h}u * 256u + li] = -3.0e38;")))
+        .replace(
+            "RESCALE",
+            &each(&|h| {
+                format!(
+                    "let mn{h} = max(m{h}, red[{h}u * 32u]);\n        let c{h} = exp(m{h} - mn{h});\n        a{h} *= c{h}; l{h} *= c{h}; m{h} = mn{h};"
+                )
+            }),
+        )
+        .replace("WEIGHTS", &each(&|h| format!("sc[{h}u * 256u + li] = exp(sc[{h}u * 256u + li] - m{h});")))
+        .replace(
+            "ACCUM",
+            &each(&|h| format!("let w{h} = sc[{h}u * 256u + jj]; a{h} += w{h} * v; l{h} += w{h};")),
+        )
+        .replace(
+            "OUTPUT",
+            &each(&|h| {
+                format!(
+                    "let gv{h} = qa[((r * p.nh + h0 + {h}u) * 2u + 1u) * HD + li];\n        o[(r * p.nh + h0 + {h}u) * HD + li] = a{h} / l{h} * (1.0 / (1.0 + exp(-gv{h})));"
+                )
+            }),
+        );
     if f16 {
         src.replace("KVTYPE", "array<u32>").replace(
             "KV_READ",
-            "fn read_pair(w: u32, i: u32) -> vec2<f32> { if (w == 0u) { return unpack2x16float(kc[i / 2u]); } return unpack2x16float(vc[i / 2u]); }
-fn read_one(i: u32) -> f32 { let v = unpack2x16float(vc[i / 2u]); if ((i & 1u) == 0u) { return v.x; } return v.y; }",
+            "fn read_k(i: u32) -> vec2<f32> { return unpack2x16float(kc[i / 2u]); }
+fn read_v(i: u32) -> f32 { let v = unpack2x16float(vc[i / 2u]); if ((i & 1u) == 0u) { return v.x; } return v.y; }",
         )
     } else {
         src.replace("KVTYPE", "array<f32>").replace(
             "KV_READ",
-            "fn read_pair(w: u32, i: u32) -> vec2<f32> { return vec2<f32>(kc[i], kc[i + 1u]); }
-fn read_one(i: u32) -> f32 { return vc[i]; }",
+            "fn read_k(i: u32) -> vec2<f32> { return vec2<f32>(kc[i], kc[i + 1u]); }
+fn read_v(i: u32) -> f32 { return vc[i]; }",
         )
     }
 }

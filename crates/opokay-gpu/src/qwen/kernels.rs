@@ -63,7 +63,7 @@ pub(crate) enum ModelKernel {
     GmAttnCombine,
     /// Qwen4: the hyper-connections (`Q4RepeatCols`, `Q4GroupNorm`, `Q4HcAct`, `Q4HcMix`,
     /// `Q4HcCombine`), the PLE layer (`Q4PleGate`, `Q4PleConv`, `Q4PleState`) and the indexed
-    /// attention (`Q4Idx*`; head size `hd`, `maxk` keys at most, KV in f16 or not).
+    /// attention (`Q4Idx*`; head size `hd`, `g` query heads per KV head, KV in f16 or not).
     Q4RepeatCols,
     Q4GroupNorm,
     Q4HcAct,
@@ -78,7 +78,7 @@ pub(crate) enum ModelKernel {
     Q4IdxSelect,
     Q4IdxAttn {
         hd: usize,
-        maxk: usize,
+        g: usize,
         f16: bool,
     },
 }
@@ -121,7 +121,7 @@ impl ModelKernel {
             Q4IdxPool => "q4_idx_pool".into(),
             Q4IdxScore => "q4_idx_score".into(),
             Q4IdxSelect => "q4_idx_select".into(),
-            Q4IdxAttn { hd, maxk, f16 } => format!("q4_idx_attn_d{hd}_k{maxk}{}", kv(f16)),
+            Q4IdxAttn { hd, g, f16 } => format!("q4_idx_attn_d{hd}_g{g}{}", kv(f16)),
         }
     }
 
@@ -196,7 +196,7 @@ impl ModelKernel {
             Q4IdxPool => q4::IDX_POOL.into(),
             Q4IdxScore => q4::IDX_SCORE.into(),
             Q4IdxSelect => q4::IDX_SELECT.into(),
-            Q4IdxAttn { hd, maxk, f16 } => q4::idx_attn(hd, maxk, f16),
+            Q4IdxAttn { hd, g, f16 } => q4::idx_attn(hd, g, f16),
         }
     }
 
