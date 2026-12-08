@@ -191,7 +191,8 @@ fn parse(body: &Value) -> Result<Parsed> {
         Some("none" | "minimal") => opts.enable_thinking = false,
         Some("low") => opts.effort = Effort::Low,
         Some("medium") => opts.effort = Effort::Medium,
-        Some("high" | "xhigh") => opts.effort = Effort::XHigh,
+        Some("high") => opts.effort = Effort::Auto,
+        Some("xhigh") => opts.effort = Effort::XHigh,
         Some(e) => bail!("unknown reasoning_effort {e:?}"),
     }
     if let Some(t) = body.pointer("/chat_template_kwargs/enable_thinking").and_then(Value::as_bool) {

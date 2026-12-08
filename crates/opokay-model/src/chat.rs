@@ -43,6 +43,8 @@ impl Message {
 /// How much the model is asked to think (only when thinking is enabled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
+    /// None asked (`high`): the model's own default (Qwen3.5: the `xhigh` instruction; Qwen4: `high`).
+    Auto,
     XHigh,
     Medium,
     Low,
@@ -53,10 +55,10 @@ impl std::str::FromStr for Effort {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "xhigh" => Ok(Effort::XHigh),
-            // (`high`: Qwen4's name for it)
-            "medium" | "high" => Ok(Effort::Medium),
+            "high" => Ok(Effort::Auto),
+            "medium" => Ok(Effort::Medium),
             "low" => Ok(Effort::Low),
-            _ => bail!("unknown reasoning effort {s:?} (expected xhigh, medium (high) or low)"),
+            _ => bail!("unknown reasoning effort {s:?} (expected xhigh, high, medium or low)"),
         }
     }
 }
@@ -158,7 +160,7 @@ impl Default for ChatOptions {
         ChatOptions {
             format: Format::Qwen,
             enable_thinking: true,
-            effort: Effort::XHigh,
+            effort: Effort::Auto,
             preserve_thinking: true,
             add_generation_prompt: true,
             today: None,
@@ -187,7 +189,7 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
         Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
-        (true, Effort::XHigh) => XHIGH,
+        (true, Effort::XHigh | Effort::Auto) => XHIGH,
         (true, Effort::Low) => LOW,
         _ => "",
     };
@@ -256,7 +258,7 @@ fn render_qwen4(messages: &[Message], opts: &ChatOptions) -> String {
     let effort = match (opts.enable_thinking, opts.effort) {
         (false, _) => "off",
         (true, Effort::XHigh) => "xhigh",
-        (true, Effort::Medium) => "high",
+        (true, Effort::Medium | Effort::Auto) => "high",
         (true, Effort::Low) => "low",
     };
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n");
@@ -674,7 +676,7 @@ mod tests {
             let opts = ChatOptions {
                 format: Format::Qwen4,
                 enable_thinking: c["enable_thinking"].as_bool().unwrap_or(true) && effort != "off",
-                effort: if effort == "off" { Effort::XHigh } else { effort.parse().unwrap() },
+                effort: if effort == "off" { Effort::Auto } else { effort.parse().unwrap() },
                 preserve_thinking: c["preserve_thinking"].as_bool().unwrap(),
                 add_generation_prompt: c["add_generation_prompt"].as_bool().unwrap(),
                 today: None,

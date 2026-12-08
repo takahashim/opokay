@@ -152,3 +152,37 @@ fn rollback_matches_plain<B: opokay_model::Backend>(backend: B) {
 fn rollback_matches_plain_on_cpu() {
     rollback_matches_plain(opokay_model::Cpu::new());
 }
+
+/// A snapshot resumed by a later prompt continues as the sequence it was taken from does (the
+/// KV pages, forked and copied on write, the DeltaNet and PLE states).
+fn resume_matches_plain<B: opokay_model::Backend>(backend: B) {
+    use opokay_model::{Options, argmax};
+    let mut model = Model::load(&dir(), backend, Options { kv_tokens: 512, slots: 3, snapshots: 2 }).unwrap();
+    let ids: Vec<u32> = (0..40).map(|i| (i * 7919 % 500) as u32 + 2).collect();
+    let mut st = model.new_state().unwrap();
+    let mut logits = model.forward(&mut st, &ids, false, false).unwrap().logits;
+    let mut toks = ids.clone();
+    for _ in 0..3 {
+        let t = argmax(&logits);
+        toks.push(t);
+        logits = model.forward(&mut st, &[t], false, false).unwrap().logits;
+    }
+    assert!(model.snapshot(&st).unwrap());
+    // the original goes on
+    let next = argmax(&logits);
+    let want = model.forward(&mut st, &[next], false, false).unwrap().logits;
+    model.free_state(st);
+    // a prompt that starts with the snapshot's tokens continues it
+    let mut prompt = toks.clone();
+    prompt.push(next);
+    let mut st = model.resume(&prompt).unwrap();
+    assert_eq!(st.pos, toks.len(), "resumed from the snapshot");
+    let got = model.forward(&mut st, &[next], false, false).unwrap().logits;
+    assert!(got.iter().zip(&want).all(|(x, y)| (x - y).abs() <= 1e-4 * y.abs().max(1.0)), "the resumed sequence");
+    model.free_state(st);
+}
+
+#[test]
+fn resume_matches_plain_on_cpu() {
+    resume_matches_plain(opokay_model::Cpu::new());
+}
