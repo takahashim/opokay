@@ -215,10 +215,11 @@ impl Qwen4Ops for QwenGpu {
                 return self.gated_attention(store, full, 0, q, k, v, Some(q_norm), Some(k_norm));
             }
             let qo = qk_prep(&mut g, store, full, q, k, v, Some(q_norm), Some(k_norm));
+            assert!(ih <= 4 && id <= 256, "the indexer score kernel is for at most 4 heads of at most 256");
             let stride = max_len / ratio + 1;
             let (sc, sel) = (g.tensor(t, stride), g.tensor(t, nb));
             g.dispatch(
-                ModelKernel::Q4IdxScore,
+                ModelKernel::Q4IdxScore { ih },
                 &[sc.buf(), iq.buf(), &st.pk[full], &rows, &pages],
                 &[ih as u32, id as u32, ratio as u32, nb as u32, stride as u32, PAGE as u32],
                 (stride.div_ceil(128) as u32, t as u32),

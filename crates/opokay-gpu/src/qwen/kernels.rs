@@ -74,7 +74,9 @@ pub(crate) enum ModelKernel {
     Q4PleState,
     Q4IdxPrep,
     Q4IdxPool,
-    Q4IdxScore,
+    Q4IdxScore {
+        ih: usize,
+    },
     Q4IdxSelect,
     Q4IdxAttn {
         hd: usize,
@@ -119,7 +121,7 @@ impl ModelKernel {
             Q4PleState => "q4_ple_state".into(),
             Q4IdxPrep => "q4_idx_prep".into(),
             Q4IdxPool => "q4_idx_pool".into(),
-            Q4IdxScore => "q4_idx_score".into(),
+            Q4IdxScore { ih } => format!("q4_idx_score_h{ih}"),
             Q4IdxSelect => "q4_idx_select".into(),
             Q4IdxAttn { hd, g, f16 } => format!("q4_idx_attn_d{hd}_g{g}{}", kv(f16)),
         }
@@ -156,7 +158,7 @@ impl ModelKernel {
             Q4PleState => &[false, true, true],
             Q4IdxPrep => &[false, false, true, true, true, true],
             Q4IdxPool => &[false, true, true, true, true, true, true],
-            Q4IdxScore => &[false, true, true, true, true],
+            Q4IdxScore { .. } => &[false, true, true, true, true],
             Q4IdxSelect => &[false, true, true],
             Q4IdxAttn { .. } => &[false, true, true, true, true, true, true, true],
         }
@@ -194,7 +196,7 @@ impl ModelKernel {
             Q4PleState => q4::PLE_STATE.into(),
             Q4IdxPrep => q4::IDX_PREP.into(),
             Q4IdxPool => q4::IDX_POOL.into(),
-            Q4IdxScore => q4::IDX_SCORE.into(),
+            Q4IdxScore { ih } => q4::idx_score(ih),
             Q4IdxSelect => q4::IDX_SELECT.into(),
             Q4IdxAttn { hd, g, f16 } => q4::idx_attn(hd, g, f16),
         }

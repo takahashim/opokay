@@ -363,7 +363,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 /// The score of each group complete before a row, for the rows that have more than `nb` of
 /// them: `sum over heads of max(iq_h . pooled key, 0) / sqrt(id)`. One workgroup per (128
-/// groups, row).
+/// groups, row), for `ih` heads (see [`idx_score`]).
 pub const IDX_SCORE: &str = r#"
 struct P { ih: u32, id: u32, ratio: u32, nb: u32, stride: u32, page: u32, _a: u32, _b: u32 }
 var<immediate> p: P;
@@ -373,6 +373,8 @@ var<immediate> p: P;
 @group(0) @binding(3) var<storage, read> rmeta: array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read> pages: array<u32>;
 var<workgroup> qs: array<f32, 1024>;
+var<workgroup> ks: array<f32, 4224>;
+var<workgroup> ats: array<u32, 128>;
 
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -381,21 +383,45 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let complete = (m.x + 1u) / p.ratio;
     if (complete <= p.nb) { return; }
     for (var i = li; i < p.ih * p.id; i += 128u) { qs[i] = iq[r * p.ih * p.id + i]; }
-    workgroupBarrier();
     let g = wg.x * 128u + li;
-    if (g >= complete) { return; }
-    let pos = g * p.ratio;
-    let slot = pages[m.z + pos / p.page] * p.page + pos % p.page;
-    let at = (slot / p.ratio) * p.id;
-    var acc = 0.0;
-    for (var h = 0u; h < p.ih; h++) {
-        var d = 0.0;
-        for (var i = 0u; i < p.id; i++) { d += qs[h * p.id + i] * pk[at + i]; }
-        acc += max(d, 0.0);
+    // (the pooled key of each group of the tile; a group past the last one reads the first)
+    var at = 0u;
+    if (g < complete) {
+        let pos = g * p.ratio;
+        let slot = pages[m.z + pos / p.page] * p.page + pos % p.page;
+        at = (slot / p.ratio) * p.id;
     }
-    sc[r * p.stride + g] = acc / sqrt(f32(p.id));
+    ats[li] = at;
+    // (the keys go through the workgroup memory 32 dimensions at a time, the 128 lanes reading
+    // 32 consecutive floats of a key each; a key's row is 33 long, so the lanes' own reads do not
+    // meet in a bank)
+    DECL
+    for (var c = 0u; c < p.id; c += 32u) {
+        workgroupBarrier();
+        let w = min(32u, p.id - c);
+        for (var i = li; i < 128u * w; i += 128u) {
+            ks[(i / w) * 33u + i % w] = pk[ats[i / w] + c + i % w];
+        }
+        workgroupBarrier();
+        for (var i = 0u; i < w; i++) {
+            let kv = ks[li * 33u + i];
+            ACC
+        }
+    }
+    if (g >= complete) { return; }
+    sc[r * p.stride + g] = (SUM) / sqrt(f32(p.id));
 }
 "#;
+
+/// [`IDX_SCORE`] for `ih` indexer heads (at most 4; the loop over them written out).
+pub fn idx_score(ih: usize) -> String {
+    assert!((1..=4).contains(&ih), "indexer score for {ih} heads");
+    let each = |f: &dyn Fn(usize) -> String, sep: &str| (0..ih).map(f).collect::<Vec<_>>().join(sep);
+    IDX_SCORE
+        .replace("DECL", &each(&|h| format!("var d{h} = 0.0;"), " "))
+        .replace("ACC", &each(&|h| format!("d{h} += qs[{h}u * p.id + c + i] * kv;"), "\n            "))
+        .replace("SUM", &each(&|h| format!("max(d{h}, 0.0)"), " + "))
+}
 
 /// The `nb` best groups of each row with more than `nb` complete ones, in ascending order (a tie
 /// goes to the lower group), as `sel[r * nb + i]`. The scores are not negative: the bits of an f32
