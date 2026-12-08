@@ -44,6 +44,10 @@ preset() {
     qwen35-35b)
         MODEL_PATH=$(gguf unsloth--Qwen3.5-35B-A3B-GGUF Qwen3.5-35B-A3B-Q4_K_M.gguf)
         COMMON=(); SUMMARY=(--parallel 3); REVIEW=() ;;
+    qwen4-35b)
+        # (2 files: the model and the n-gram table; the first is given; the MTP block is in the same file)
+        MODEL_PATH=$(ls "$HUB"/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-Q4_K_M/*00001-of-00002.gguf 2>/dev/null | head -1)
+        COMMON=(--mtp "$MODEL_PATH"); SUMMARY=(--parallel 3); REVIEW=() ;;
     qwen38-27b)
         MODEL_PATH=$(gguf lmstudio-community--Qwen3.8-27B-GGUF Qwen3.8-27B-Q4_K_M.gguf)
         COMMON=(--mtp "$MODEL_PATH"); SUMMARY=(--parallel 3); REVIEW=() ;;
@@ -65,6 +69,7 @@ preset() {
 models() {
     cat <<'EOF'
 qwen35-35b   Qwen3.5-35B-A3B Q4_K_M (MoE)       summary --parallel 3, review 1 at a time
+qwen4-35b    Qwen4-35B-A3B UD-Q4_K_M with its MTP   summary --parallel 3, review 1 at a time
 qwen38-27b   Qwen3.8-27B Q4_K_M with its MTP    summary --parallel 3, review 1 at a time
 gemma4-26b   Gemma 4 26B-A4B QAT Q4_0 (MoE)     KV 32768 (summary 2 side by side), review in parts of 24000 tokens
 qwen35-9b    Qwen3.5-9B Q4_K_S with the MTP     summary --parallel 3, review 1 at a time
