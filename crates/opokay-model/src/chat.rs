@@ -85,7 +85,11 @@ pub enum Format {
     /// on opens every conversation with a system turn saying it and today's date (`None`: Llama
     /// 3's own template, with no such turn); it is read once and kept for the life of the process
     /// (`Config::from_hf_dir`).
-    Llama { knowledge: Option<&'static str> },
+    ///
+    /// `default_system` is for the Swallow kind of template (a Llama 3.1 continued in Japanese,
+    /// [`llama_default_system`]): no knowledge turn, a system turn always (the conversation's, or
+    /// this one), and `<|begin_of_text|>` once more before the first message after it.
+    Llama { knowledge: Option<&'static str>, default_system: Option<&'static str> },
 }
 
 impl Format {
@@ -96,7 +100,9 @@ impl Format {
             crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
             crate::Family::Qwen35(_) => Format::Qwen,
             crate::Family::Qwen4(_) => Format::Qwen4,
-            crate::Family::Llama { knowledge, .. } => Format::Llama { knowledge: *knowledge },
+            crate::Family::Llama { knowledge, default_system, .. } => {
+                Format::Llama { knowledge: *knowledge, default_system: *default_system }
+            }
         }
     }
 
@@ -184,7 +190,9 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
     match opts.format {
         Format::Gemma4 { empty_thought } => return render_gemma4(messages, opts, empty_thought),
         Format::Qwen2 { system } => return Ok(render_qwen2(messages, opts, system)),
-        Format::Llama { knowledge } => return Ok(render_llama(messages, opts, knowledge)),
+        Format::Llama { knowledge, default_system } => {
+            return Ok(render_llama(messages, opts, knowledge, default_system));
+        }
         Format::Qwen4 => return Ok(render_qwen4(messages, opts)),
         Format::Qwen => {}
     }
@@ -332,6 +340,23 @@ pub fn llama_knowledge_date(template: &str) -> Option<&'static str> {
     (!date.is_empty()).then(|| keep(date.to_string()))
 }
 
+/// The default system prompt of a Swallow-kind Llama template: `{% set system_message = '…'|trim %}`
+/// for a conversation with no system message, in a template that also puts the BOS before its
+/// first message (`bos_token + content`); `None` for the others (Llama 3's and 3.1's).
+pub fn llama_default_system(template: &str) -> Option<&'static str> {
+    if !template.contains("bos_token + content") {
+        return None;
+    }
+    const SET: &str = "system_message = ";
+    template.match_indices(SET).find_map(|(at, _)| {
+        let rest = &template[at + SET.len()..];
+        let q = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let body = &rest[1..];
+        let text = &body[..body.find(q)?];
+        (!text.trim().is_empty()).then(|| keep(text.to_string()))
+    })
+}
+
 /// A Qwen2-family template (its `chat_template` without tools): ChatML, a system turn first (the
 /// `default` one when there is no system message), every message as it is (not trimmed), no
 /// thinking. A system message after the first is a turn like the others.
@@ -367,8 +392,32 @@ fn render_qwen2(messages: &[Message], opts: &ChatOptions, default: Option<&str>)
 /// turn. From 3.1 on (`knowledge`), the first message, if a system one, is not a turn of its own
 /// but follows `Cutting Knowledge Date` and `Today Date` in a system turn that every conversation
 /// begins with.
-fn render_llama(messages: &[Message], opts: &ChatOptions, knowledge: Option<&str>) -> String {
+fn render_llama(
+    messages: &[Message],
+    opts: &ChatOptions,
+    knowledge: Option<&str>,
+    default_system: Option<&str>,
+) -> String {
     let mut out = String::from("<|begin_of_text|>");
+    if let Some(default) = default_system {
+        // (Swallow's: the system turn is the first message's or the default, and the first
+        // message after it starts with the BOS again, as its template writes it)
+        let (system, rest) = match messages.split_first() {
+            Some((m, rest)) if m.role == Role::System => (trim(&m.content), rest),
+            _ => (trim(default), messages),
+        };
+        out += &format!("<|start_header_id|>system<|end_header_id|>\n\n{system}<|eot_id|>");
+        for (i, m) in rest.iter().enumerate() {
+            if i == 0 {
+                out += "<|begin_of_text|>";
+            }
+            out += &llama_turn(m);
+        }
+        if opts.add_generation_prompt {
+            out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        }
+        return out;
+    }
     let rest = match knowledge {
         None => messages,
         Some(knowledge) => {
@@ -384,17 +433,21 @@ fn render_llama(messages: &[Message], opts: &ChatOptions, knowledge: Option<&str
         }
     };
     for m in rest {
-        let role = match m.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        };
-        out += &format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", trim(&m.content));
+        out += &llama_turn(m);
     }
     if opts.add_generation_prompt {
         out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
     }
     out
+}
+
+fn llama_turn(m: &Message) -> String {
+    let role = match m.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    };
+    format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", trim(&m.content))
 }
 
 /// The date by the clock in UTC, as `strftime("%d %b %Y")`.
@@ -531,7 +584,8 @@ mod tests {
 
     #[test]
     fn llama3_turns_are_trimmed() {
-        let opts = ChatOptions { format: Format::Llama { knowledge: None }, ..Default::default() };
+        let opts =
+            ChatOptions { format: Format::Llama { knowledge: None, default_system: None }, ..Default::default() };
         let m =
             [Message::system(" Be brief.\n"), Message::user("Hi"), Message::assistant("Hello"), Message::user("Bye")];
         assert_eq!(
@@ -555,7 +609,7 @@ mod tests {
     #[test]
     fn llama31_opens_with_the_knowledge_and_the_date() {
         let opts = ChatOptions {
-            format: Format::Llama { knowledge: Some("December 2023") },
+            format: Format::Llama { knowledge: Some("December 2023"), default_system: None },
             today: Some("05 Dec 2026".into()),
             ..Default::default()
         };
@@ -585,6 +639,38 @@ mod tests {
         let t = r#"{{- "Cutting Knowledge Date: December 2023\n" }}{{- "Today Date: " + date_string + "\n\n" }}"#;
         assert_eq!(llama_knowledge_date(t), Some("December 2023"));
         assert_eq!(llama_knowledge_date(r#"{{ '<|start_header_id|>' + message['role'] }}"#), None);
+    }
+
+    #[test]
+    fn swallow_always_opens_with_a_system_turn_and_repeats_the_bos() {
+        // (Llama-3.1-Swallow-8B-Instruct-v0.5's template, the part that matters)
+        let t = r#"{{- bos_token }}{%- if messages[0]['role'] == 'system' %}{%- set system_message = messages[0]['content']|trim %}{%- else %}{%- set system_message = 'あなたは誠実で優秀な日本人のアシスタントです。'|trim %}{%- endif %}{% if loop.index0 == 0 %}{% set content = bos_token + content %}{% endif %}"#;
+        let default = llama_default_system(t).unwrap();
+        assert_eq!(default, "あなたは誠実で優秀な日本人のアシスタントです。");
+        assert_eq!(llama_default_system(&t.replace("bos_token + content", "content")), None);
+        let opts = ChatOptions {
+            format: Format::Llama { knowledge: None, default_system: Some(default) },
+            ..Default::default()
+        };
+        let head = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n";
+        assert_eq!(
+            render(&[Message::user(" Hi ")], &opts).unwrap(),
+            format!(
+                "{head}{default}<|eot_id|><|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\n"
+            )
+        );
+        let m =
+            [Message::system(" Be brief. "), Message::user("Hi"), Message::assistant("Hello"), Message::user("Bye")];
+        assert_eq!(
+            render(&m, &opts).unwrap(),
+            format!(
+                "{head}Be brief.<|eot_id|><|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\nHello<|eot_id|>\
+                 <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\n"
+            )
+        );
     }
 
     #[test]
@@ -685,5 +771,41 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 16);
+    }
+
+    /// Llama-3.1-Swallow-8B-Instruct-v0.5's template as jinja2 renders it
+    /// (`tests/golden/swallow_chat.jsonl`, `gen_chat_swallow.py`), with the default system prompt read
+    /// from the template (`swallow_template.jinja`) as a checkpoint's load does.
+    #[test]
+    fn swallow_template_matches_jinja() {
+        let template = include_str!("../../../tests/golden/swallow_template.jinja");
+        let default_system = llama_default_system(template).expect("the default system prompt of the template");
+        assert_eq!(llama_knowledge_date(template), None);
+        let golden = include_str!("../../../tests/golden/swallow_chat.jsonl");
+        let mut n = 0;
+        for line in golden.lines() {
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            let messages: Vec<Message> = c["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    let content = m["content"].as_str().unwrap();
+                    match m["role"].as_str().unwrap() {
+                        "system" => Message::system(content),
+                        "user" => Message::user(content),
+                        _ => Message::assistant(content),
+                    }
+                })
+                .collect();
+            let opts = ChatOptions {
+                format: Format::Llama { knowledge: None, default_system: Some(default_system) },
+                add_generation_prompt: c["add_generation_prompt"].as_bool().unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(render(&messages, &opts).unwrap(), c["text"].as_str().unwrap(), "{}", c["messages"]);
+            n += 1;
+        }
+        assert_eq!(n, 8);
     }
 }

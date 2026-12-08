@@ -3896,3 +3896,9 @@ Qwen4-35B-A3B の GGUF (`blk.40.*` と `blk.40.nextn.*`) に入っている MTP 
 
 qwen4-35b は 3 つの中で最も遅い (部分の要約のプリフィルが 3 系列並びで 96〜367 tok/s、qwen35-35b の MoE の約 500 より遅い)。機械的な点検 (簡体字、英語の混入) で qwen4-35b に簡体字 1 件 (kk1)、英語 1 件 (阿Ｑ正伝)、脱字 1 件 (草枕) があり、他の 2 つには見つからなかった。件数が少なく、サンプリングの温度 (0.7) の揺れと区別できない。品質はユーザーが読んで「だいたい同じで一長一短」(2026-12-08)。要約でモデルを Qwen4 に替える理由は見つからず、遅いぶん既定にはしない。review は見送り。
 
+### 8.130 Llama-3.1-Swallow-8B のチャットテンプレート (2026-12-08)
+
+Llama-3.1-Swallow-8B-Instruct-v0.5 (tokyotech-llm) の `config.json`、`generation_config.json`、`tokenizer_config.json` だけを取って調べた (重みは未)。`config.json` は Llama 3.1 8B と同じ (32 層、hidden 4096、32 / 8 ヘッド、`llama3` の rope scaling factor 8、語彙 128,256、`tie_word_embeddings: false`)。
+テンプレートは違う: 「Cutting Knowledge Date」の見出しがなく、system の turn を必ず出し (会話に system がなければ「あなたは誠実で優秀な日本人のアシスタントです。」)、最初のメッセージの前にも `<|begin_of_text|>` を付ける (`loop.index0 == 0` で `bos_token + content`、BOS が 2 つになる)。opokay の 2 つの形 (3.0 風 / 3.1 風) のどちらでも合わず、そのままでは system のない形で動いていた。
+`Format::Llama` / `Family::Llama` に `default_system` を足し (`llama_default_system`: テンプレートに `bos_token + content` と `system_message = '…'` があるものだけ)、`render_llama` が Swallow の形を出す。jinja2 でテンプレートそのものを描画した 8 会話 (system の前後の空白、system なし、複数ターン、`add_generation_prompt` なし、途中の system) と 8 つとも一字一句同じ (`swallow_template_matches_jinja`)。重みを使った確認 (変換、perplexity、greedy) は未。
+

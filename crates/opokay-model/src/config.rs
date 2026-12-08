@@ -305,7 +305,7 @@ pub enum Family {
     /// `linear` scaling sets them all to its factor); empty without a scaling. `knowledge` is the
     /// date its chat template gives as the model's knowledge, if it does ([`Config::from_hf_dir`]
     /// reads it from the checkpoint's template).
-    Llama { rope_factors: Vec<f32>, knowledge: Option<&'static str> },
+    Llama { rope_factors: Vec<f32>, knowledge: Option<&'static str>, default_system: Option<&'static str> },
     /// Gemma 4.
     Gemma4(Gemma4),
     /// Qwen4 (`qwen4_moe`).
@@ -439,8 +439,10 @@ impl Config {
                     *system = crate::chat::qwen2_default_system(&t);
                 }
             }
-            Family::Llama { knowledge, .. } => {
-                *knowledge = hf_chat_template(dir).and_then(|t| crate::chat::llama_knowledge_date(&t));
+            Family::Llama { knowledge, default_system, .. } => {
+                let t = hf_chat_template(dir);
+                *knowledge = t.as_deref().and_then(crate::chat::llama_knowledge_date);
+                *default_system = t.as_deref().and_then(crate::chat::llama_default_system);
             }
             _ => {}
         }
@@ -765,7 +767,7 @@ impl Config {
             rope_theta,
             tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
             moe: None,
-            family: Family::Llama { rope_factors, knowledge: None },
+            family: Family::Llama { rope_factors, knowledge: None, default_system: None },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1017,8 +1019,9 @@ impl Config {
                 }
             },
         };
-        let knowledge =
-            g.meta.get("tokenizer.chat_template").and_then(Meta::as_str).and_then(crate::chat::llama_knowledge_date);
+        let template = g.meta.get("tokenizer.chat_template").and_then(Meta::as_str);
+        let knowledge = template.and_then(crate::chat::llama_knowledge_date);
+        let default_system = template.and_then(crate::chat::llama_default_system);
         let cfg = Config {
             hidden_size: hidden,
             intermediate_size: u("feed_forward_length")?,
@@ -1033,7 +1036,7 @@ impl Config {
             rope_theta: num("rope.freq_base").unwrap_or(10000.0),
             tie_embeddings: tensor("output.weight").is_none(),
             moe: None,
-            family: Family::Llama { rope_factors, knowledge },
+            family: Family::Llama { rope_factors, knowledge, default_system },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1307,6 +1310,16 @@ mod tests {
         std::fs::write(dir.join("tokenizer_config.json"), serde_json::json!({ "chat_template": template }).to_string())
             .unwrap();
         assert_eq!(knowledge(&Config::from_hf_dir(&dir).unwrap()), Some("December 2023"));
+        // (Swallow's template: its own default system prompt, and no knowledge turn)
+        let swallow = include_str!("../../../tests/golden/swallow_template.jinja");
+        std::fs::write(dir.join("tokenizer_config.json"), serde_json::json!({ "chat_template": swallow }).to_string())
+            .unwrap();
+        let cfg = Config::from_hf_dir(&dir).unwrap();
+        assert_eq!(knowledge(&cfg), None);
+        assert!(
+            matches!(&cfg.family, super::Family::Llama { default_system: Some(s), .. } if s.starts_with("あなたは"))
+        );
+        assert!(matches!(crate::chat::Format::of(&cfg), crate::chat::Format::Llama { default_system: Some(_), .. }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
