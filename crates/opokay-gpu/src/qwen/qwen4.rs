@@ -233,12 +233,32 @@ impl Qwen4Ops for QwenGpu {
             let o = g.tensor(t, nh * hd);
             let scale: f32 = 1.0 / (hd as f32).sqrt();
             let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
-            g.dispatch(
-                ModelKernel::Q4IdxAttn { hd, g: nh / nkv, f16: store.kv.f16 },
-                &[o.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
-                &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32],
-                (nkv as u32, t as u32),
-            );
+            let gq = nh / nkv;
+            // (a few rows fill few workgroups, a (KV head, row) each: the keys go in ranges, one
+            // workgroup each, and are merged)
+            let splits = if t <= 16 { 8 } else { 1 };
+            if splits == 1 {
+                g.dispatch(
+                    ModelKernel::Q4IdxAttn { hd, g: gq, f16: store.kv.f16, split: false },
+                    &[o.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
+                    &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32, 1],
+                    (nkv as u32, t as u32),
+                );
+            } else {
+                let part = g.tensor(t, nkv * splits * gq * (hd + 2));
+                g.dispatch(
+                    ModelKernel::Q4IdxAttn { hd, g: gq, f16: store.kv.f16, split: true },
+                    &[part.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
+                    &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32, splits as u32],
+                    ((nkv * splits) as u32, t as u32),
+                );
+                g.dispatch(
+                    ModelKernel::Q4IdxMerge { g: gq },
+                    &[o.buf(), part.buf(), q.buf()],
+                    &[nh as u32, nkv as u32, splits as u32, hd as u32],
+                    (nkv as u32, t as u32),
+                );
+            }
             o
         }
     }

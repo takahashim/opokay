@@ -936,9 +936,13 @@ mod tests {
             crate::qwen::shaders_q4::idx_score(4),
             crate::qwen::shaders_q4::idx_score(2),
             crate::qwen::shaders_q4::IDX_SELECT.to_string(),
-            crate::qwen::shaders_q4::idx_attn(256, 8, false),
-            crate::qwen::shaders_q4::idx_attn(256, 8, true),
-            crate::qwen::shaders_q4::idx_attn(32, 2, true),
+            crate::qwen::shaders_q4::idx_attn(256, 8, false, false),
+            crate::qwen::shaders_q4::idx_attn(256, 8, true, false),
+            crate::qwen::shaders_q4::idx_attn(256, 8, true, true),
+            crate::qwen::shaders_q4::idx_attn(32, 2, true, false),
+            crate::qwen::shaders_q4::idx_attn(32, 2, false, true),
+            crate::qwen::shaders_q4::idx_merge(8),
+            crate::qwen::shaders_q4::idx_merge(2),
         ];
         // (the mixture of experts' kernels: the routing, the sum, the expert GEMVs)
         let tiles = shaders::MOE_TILES.replace("{T1}", "7").replace("{T2}", "9").replace("{T}", "8");

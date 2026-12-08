@@ -210,6 +210,21 @@ fn ple_ops<B: Backend>(b: &mut B, cfg: &Config) -> Vec<Vec<f32>> {
 /// The indexed attention over several passes of one sequence, past the point where the indexer cuts
 /// the keys short (position 12 of the tiny model).
 fn attention_ops<B: Backend>(b: &mut B, cfg: &Config) -> Vec<Vec<f32>> {
+    attention_run(b, cfg, &[9, 1, 6, 30, 1, 1, 40, 1], 2)
+}
+
+/// [`attention_ops`] for a longer sequence of a model with a wide budget (1,200 positions: five
+/// chunks of keys, so the splits of the decode passes have ranges of their own).
+fn attention_long_ops<B: Backend>(b: &mut B, cfg: &Config) -> Vec<Vec<f32>> {
+    let mut cfg = cfg.clone();
+    if let opokay_model::Family::Qwen4(q) = &mut cfg.family {
+        q.budget = 1200;
+        q.ratio = 4;
+    }
+    attention_run(b, &cfg, &[700, 600, 1, 1, 5, 1, 16, 1, 40, 1], 1400usize.div_ceil(PAGE) + 1)
+}
+
+fn attention_run<B: Backend>(b: &mut B, cfg: &Config, lens: &[usize], pages: usize) -> Vec<Vec<f32>> {
     let q = cfg.qwen4().unwrap();
     let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
     let mut rng = Rng(3);
@@ -219,11 +234,11 @@ fn attention_ops<B: Backend>(b: &mut B, cfg: &Config) -> Vec<Vec<f32>> {
         q_norm: b.load_vector(&rng.vec(q.idx_dim, 0.1)).unwrap(),
         k_norm: b.load_vector(&rng.vec(q.idx_dim, 0.1)).unwrap(),
     };
-    let mut store = b.new_store(cfg, 2, 2, 1).unwrap();
+    let mut store = b.new_store(cfg, pages, 2, 1).unwrap();
     b.clear_slot(&mut store, 0);
     let mut outs = Vec::new();
     let mut at = 0;
-    for (i, n) in [9usize, 1, 6, 30, 1, 1, 40, 1].into_iter().enumerate() {
+    for (i, &n) in lens.iter().enumerate() {
         b.begin_pass(&pass(at, &tokens(n, at)));
         let mut r = Rng(20 + i as u64);
         let qt = input(b, &mut r, nh * 2 * hd, 1.0);
@@ -304,6 +319,12 @@ fn ple_matches_cpu() {
 #[ignore]
 fn indexed_attention_matches_cpu() {
     compare("attention", attention_ops::<QwenGpu>, attention_ops::<Cpu>);
+}
+
+#[test]
+#[ignore]
+fn indexed_attention_long_matches_cpu() {
+    compare("attention (long)", attention_long_ops::<QwenGpu>, attention_long_ops::<Cpu>);
 }
 
 #[test]

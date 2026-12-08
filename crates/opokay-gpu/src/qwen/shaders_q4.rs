@@ -523,7 +523,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 /// each head's `[q, gate]` row of `qa`). `HD <= 256`, `G <= 8`. The loops over the heads are written
 /// out (see [`crate::qwen::shaders::attention`]).
 pub const IDX_ATTN: &str = r#"
-struct P { nh: u32, nkv: u32, ratio: u32, nb: u32, scale: f32, page: u32, _a: u32, _b: u32 }
+struct P { nh: u32, nkv: u32, ratio: u32, nb: u32, scale: f32, page: u32, splits: u32, _b: u32 }
 var<immediate> p: P;
 const HD: u32 = HDu;
 const G: u32 = Gu;
@@ -544,7 +544,7 @@ KV_READ
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let kvh = wg.x;
+    KVH
     let r = wg.y;
     let m = rmeta[r];
     let h0 = kvh * G;
@@ -556,7 +556,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     for (var i = li; i < G * HD; i += 256u) { qs[i] = q[(r * p.nh + h0) * HD + i]; }
     workgroupBarrier();
     STATE
-    for (var ck = 0u; ck < n; ck += 256u) {
+    CHUNKS
+    for (var ck = c_lo; ck < c_hi; ck += 256u) {
         let j = ck + li;
         if (j < n) {
             var pos = j;
@@ -609,9 +610,51 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// The merge of the parts of [`IDX_ATTN`]'s split form: a (KV head, row) per workgroup, the
+/// part of each of `splits` ranges of keys (per head: `[acc (HD), max, sum]`) put together by the
+/// maxima, then the output gate as there.
+pub const IDX_MERGE: &str = r#"
+struct P { nh: u32, nkv: u32, splits: u32, hd: u32 }
+var<immediate> p: P;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read> part: array<f32>;
+@group(0) @binding(2) var<storage, read> qa: array<f32>;
+const G: u32 = Gu;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let kvh = wg.x;
+    let r = wg.y;
+    if (li >= p.hd) { return; }
+    let w = p.hd + 2u;
+    for (var h = 0u; h < G; h++) {
+        var mx = -3.0e38;
+        for (var s = 0u; s < p.splits; s++) {
+            mx = max(mx, part[((r * p.nkv + kvh) * p.splits + s) * G * w + h * w + p.hd]);
+        }
+        var l = 0.0;
+        var a = 0.0;
+        for (var s = 0u; s < p.splits; s++) {
+            let at = ((r * p.nkv + kvh) * p.splits + s) * G * w + h * w;
+            let c = exp(part[at + p.hd] - mx);
+            l += part[at + p.hd + 1u] * c;
+            a += part[at + li] * c;
+        }
+        let gv = qa[((r * p.nh + kvh * G + h) * 2u + 1u) * p.hd + li];
+        o[(r * p.nh + kvh * G + h) * p.hd + li] = a / l * (1.0 / (1.0 + exp(-gv)));
+    }
+}
+"#;
+
+/// [`IDX_MERGE`] for `g` query heads per KV head.
+pub fn idx_merge(g: usize) -> String {
+    IDX_MERGE.replace("Gu", &format!("{g}u"))
+}
+
 /// [`IDX_ATTN`] for a head size, `g` query heads per KV head, and KV arenas in f32 or in f16 pairs
-/// (as `qk_prep`).
-pub fn idx_attn(hd: usize, g: usize, f16: bool) -> String {
+/// (as `qk_prep`). `split`: a workgroup takes one of `p.splits` ranges of a (KV head, row)'s keys
+/// and writes its part for [`IDX_MERGE`] (few rows, so few workgroups, otherwise).
+pub fn idx_attn(hd: usize, g: usize, f16: bool, split: bool) -> String {
     assert!((1..=8).contains(&g) && hd <= 256 && hd.is_multiple_of(2), "indexed attention for {g} heads of {hd}");
     let each = |f: &dyn Fn(usize) -> String| (0..g).map(f).collect::<Vec<_>>().join("\n");
     let src = IDX_ATTN
@@ -640,12 +683,27 @@ pub fn idx_attn(hd: usize, g: usize, f16: bool) -> String {
             "ACCUM",
             &each(&|h| format!("let w{h} = sc[{h}u * 256u + jj]; a{h} += w{h} * v; l{h} += w{h};")),
         )
+        .replace("KVH", if split { "let kvh = wg.x / p.splits;\n    let sp = wg.x % p.splits;" } else { "let kvh = wg.x;" })
+        .replace(
+            "CHUNKS",
+            if split {
+                "let nchunk = (n + 255u) / 256u;\n    let c_lo = (sp * nchunk / p.splits) * 256u;\n    let c_hi = min(n, ((sp + 1u) * nchunk / p.splits) * 256u);"
+            } else {
+                "let c_lo = 0u;\n    let c_hi = n;"
+            },
+        )
         .replace(
             "OUTPUT",
             &each(&|h| {
-                format!(
-                    "let gv{h} = qa[((r * p.nh + h0 + {h}u) * 2u + 1u) * HD + li];\n        o[(r * p.nh + h0 + {h}u) * HD + li] = a{h} / l{h} * (1.0 / (1.0 + exp(-gv{h})));"
-                )
+                if split {
+                    format!(
+                        "let at{h} = ((r * p.nkv + kvh) * p.splits + sp) * G * (HD + 2u) + {h}u * (HD + 2u);\n        o[at{h} + li] = a{h};\n        if (li == 0u) {{ o[at{h} + HD] = m{h}; o[at{h} + HD + 1u] = l{h}; }}"
+                    )
+                } else {
+                    format!(
+                        "let gv{h} = qa[((r * p.nh + h0 + {h}u) * 2u + 1u) * HD + li];\n        o[(r * p.nh + h0 + {h}u) * HD + li] = a{h} / l{h} * (1.0 / (1.0 + exp(-gv{h})));"
+                    )
+                }
             }),
         );
     if f16 {

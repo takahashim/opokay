@@ -82,6 +82,10 @@ pub(crate) enum ModelKernel {
         hd: usize,
         g: usize,
         f16: bool,
+        split: bool,
+    },
+    Q4IdxMerge {
+        g: usize,
     },
 }
 
@@ -123,7 +127,10 @@ impl ModelKernel {
             Q4IdxPool => "q4_idx_pool".into(),
             Q4IdxScore { ih } => format!("q4_idx_score_h{ih}"),
             Q4IdxSelect => "q4_idx_select".into(),
-            Q4IdxAttn { hd, g, f16 } => format!("q4_idx_attn_d{hd}_g{g}{}", kv(f16)),
+            Q4IdxAttn { hd, g, f16, split } => {
+                format!("q4_idx_attn_d{hd}_g{g}{}{}", kv(f16), if split { "_sp" } else { "" })
+            }
+            Q4IdxMerge { g } => format!("q4_idx_merge_g{g}"),
         }
     }
 
@@ -161,6 +168,7 @@ impl ModelKernel {
             Q4IdxScore { .. } => &[false, true, true, true, true],
             Q4IdxSelect => &[false, true, true],
             Q4IdxAttn { .. } => &[false, true, true, true, true, true, true, true],
+            Q4IdxMerge { .. } => &[false, true, true],
         }
     }
 
@@ -198,7 +206,8 @@ impl ModelKernel {
             Q4IdxPool => q4::IDX_POOL.into(),
             Q4IdxScore { ih } => q4::idx_score(ih),
             Q4IdxSelect => q4::IDX_SELECT.into(),
-            Q4IdxAttn { hd, g, f16 } => q4::idx_attn(hd, g, f16),
+            Q4IdxAttn { hd, g, f16, split } => q4::idx_attn(hd, g, f16, split),
+            Q4IdxMerge { g } => q4::idx_merge(g),
         }
     }
 
