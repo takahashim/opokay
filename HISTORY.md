@@ -3952,3 +3952,41 @@ llama.cpp-new の `src/models/inkling2*.cpp`、`conversion/inkling2.py` を読�
   誤差は滑らかに増える (f32 同士の足し算の順序の違い。内積を f64 で足しても減らないので、こちらの丸めではない)。式が違えば桁で飛ぶので、式は合っていると読む。
   プロンプトを 7、1、12、1、1、18 トークンに分けて流しても、1 回で流した logits と**ビット単位で同じ** (畳み込みの履歴とキーの引き継ぎ)。
 
+
+### 8.133 Llama 3.1 Swallow 8B Instruct v0.5 の確認 (2026-12-09)
+
+HF のディレクトリ (`tokyotech-llm/Llama-3.1-Swallow-8B-Instruct-v0.5`) をそのまま、また `opokay convert` で作った f16 / Q8_0 の GGUF で確かめた。テンプレートの扱いは 8.130。
+
+- 変換 (f16): llama.cpp の `convert_hf_to_gguf.py` の出力と 292 テンソルが名前も中身もバイト一致、違うのは `rope_freqs.weight` だけ (Llama 3.1 8B と同じ、8.131)。
+- トークン ID: Swallow のテンプレートで描いた 2 通りの会話 (システム文つき / なし、2 往復) が HF の `apply_chat_template` と一致 (BOS が 2 つになる形も含めて)。
+- perplexity (f32 の HF が基準。英語 2,476 トークン、日本語 23,023 トークン、窓 512):
+
+| | 英語 | 日本語 |
+|---|---|---|
+| HF f32 | 5.9801 | 22.2678 |
+| opokay GPU 既定 (HF のディレクトリ) | 5.9934 | 22.2697 |
+| opokay GPU f16 / Q8_0 の GGUF | 5.9984 / 6.0008 | 22.2566 / 22.2605 |
+| llama.cpp 既定 (Vulkan) | 5.9713 | 22.3793 |
+| llama.cpp `GGML_VK_DISABLE_F16=1` | 5.9805 | 22.2653 |
+
+  日本語で llama.cpp の既定だけが +0.5% ずれ、f16 の演算を切ると HF に戻る (8.131 と同じ)。opokay の GPU は英語で +0.22%、日本語で +0.01%。
+- greedy (6 プロンプト x 100 トークン、HF f32 の出力と一字一句の一致): opokay の CPU 6/6、GPU (HF のディレクトリ) 5/6、GPU (Q8_0) 3/6、llama.cpp 5/6。
+  外れた所は近い値の競り合い。最初に測った結果 (CPU 2/6) は `cargo build --release -p opokay` をし忘れた古い本体でテンプレートが当たっていなかった測定なので捨てた (CLAUDE.md の落とし穴どおり)。
+
+### 8.134 Inkling 2 Mini の実物 (IQ4_NL の GGUF) を CPU の参照実装で読む (2026-12-10)
+
+- GGUF の読み込み `inkling2::Model::open_gguf` と `Config::from_gguf`。llama.cpp の変換器 (`conversion/inkling2.py`) の変形を逆にたどった: 畳み込みの静的な taps は `[チャンネル, kernel]` (全層とも。full 層の静的な重みは lag を逆順にして転置してある)、相対バイアスの表は `[extent, d_rel]`、ループのメッセージの問い合わせは 4 つ (q, k, v, mlp) をまとめて層ごとに 1 テンソル、専門家は gate の行が先で up の行が後ろ (HF のチェックポイントの交互の並びを直してある)。
+  専門家 (IQ4_NL、f32 にすると約 98 GB) と埋め込み (Q8_0) は量子化のまま持ち、専門家は使うときに 1 つずつ戻して、その専門家を選んだ行にまとめて掛ける。それ以外は f32 に戻して持つ。極小モデルの試験 (HF 経由) は変えずに通る。
+- トークナイザ: `tokenizer.ggml.pre = inkling2` は llama.cpp では GPT-4o の分け方 + `ignore_merges` で、NFC はしない。HF の tokenizer.json の元の正規表現 (大文字の続きと小文字の続きを別に取り、数字は 3 桁まで) をそのまま使う。llama.cpp-new の `/tokenize` と 5 件 (英文、日本語と改行・タブ・CRLF、コード、アクセント記号、特殊トークンの形の文字列) で一致。
+- perplexity (IQ4_NL の GGUF、窓 512、先頭 6 窓まで。`examples/inkling2_ppl`、f32 の CPU、5.5〜6.7 tok/s):
+
+| | 英語 (5 窓) | 日本語 (6 窓) |
+|---|---|---|
+| opokay CPU 参照実装 | 2.8137 | 5.3583 |
+| llama.cpp (Vulkan、既定) | 2.8153 | 5.3366 |
+| llama.cpp (Vulkan、`GGML_VK_DISABLE_F16=1`) | — | 5.3432 |
+| llama.cpp (CPU、`-ngl 0`) | — | 5.3065 |
+
+  最初の 1 窓だけだと 1.3943 対 1.3970。英語は 0.06% 差、日本語は llama.cpp の実行方法による幅 (5.3065〜5.3432、0.7%) のすぐ外 (+0.3〜+1.0%)。
+  llama.cpp は IQ4_NL との内積で活性を量子化するので、重みを f32 に戻して内積する opokay の方が近いかどうかは、f32 の HF の基準 (bf16 の重みで約 100 GB) が無いので決められない。式の正しさは極小モデルの HF との一致 (8.132) が担う。
+- 次: GPU (専門家の行列積と層の訪問の流れ)、チャットテンプレート、`Backend` / エンジンへの組み込み (KV は full 層だけページ、sliding 層は窓、訪問ごとの畳み込みの履歴)。

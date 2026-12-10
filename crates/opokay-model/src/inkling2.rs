@@ -6,7 +6,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use opokay_core::Weights;
+use opokay_core::ggml::dequantize;
+use opokay_core::gguf::{Gguf, Value as Meta};
+use opokay_core::{TensorRef, Weights};
+use rayon::prelude::*;
 use serde_json::Value;
 
 /// The text model's hyper-parameters.
@@ -107,13 +110,81 @@ impl Config {
             vocab: need("vocab_size")?,
             vocab_unpadded: int("unpadded_vocab_size").unwrap_or(int("vocab_size").unwrap_or(0)),
         };
-        ensure!(cfg.loop_start > 0 && cfg.loop_start < cfg.loop_end && cfg.loop_end <= layers, "invalid loop");
+        cfg.check()?;
+        Ok(cfg)
+    }
+
+    /// From a GGUF file's metadata (llama.cpp's `inkling2_loop` keys).
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
         ensure!(
-            cfg.loop_start.is_multiple_of(cfg.block) && cfg.loop_end.is_multiple_of(cfg.block),
+            g.meta.get("general.architecture").and_then(Meta::as_str) == Some("inkling2_loop"),
+            "not an inkling2_loop GGUF"
+        );
+        let key =
+            |k: &str| g.meta.get(&format!("inkling2_loop.{k}")).with_context(|| format!("GGUF: inkling2_loop.{k}"));
+        let int = |k: &str| -> Result<usize> { Ok(key(k)?.as_u64().with_context(|| k.to_string())? as usize) };
+        let float = |k: &str| -> Result<f32> { Ok(key(k)?.as_f64().with_context(|| k.to_string())? as f32) };
+        let first = |k: &str| -> Result<usize> {
+            match key(k)? {
+                Meta::Array(a) => Ok(a.first().and_then(Meta::as_u64).with_context(|| k.to_string())? as usize),
+                v => Ok(v.as_u64().with_context(|| k.to_string())? as usize),
+            }
+        };
+        let layers = int("block_count")?;
+        let sliding: Vec<bool> = match key("attention.sliding_window_pattern")? {
+            Meta::Array(a) => a.iter().map(|v| matches!(v, Meta::Bool(true))).collect(),
+            _ => anyhow::bail!("sliding_window_pattern is not an array"),
+        };
+        ensure!(sliding.len() == layers, "sliding_window_pattern has {} entries", sliding.len());
+        ensure!(matches!(key("loop.varying")?, Meta::Bool(false)), "a variable loop is not supported");
+        let heads = first("attention.head_count")?;
+        let kv_heads = first("attention.head_count_kv")?;
+        let cfg = Config {
+            hidden: int("embedding_length")?,
+            layers,
+            heads,
+            kv_heads,
+            head_dim: int("attention.key_length")?,
+            swa_heads: heads,
+            swa_kv_heads: kv_heads,
+            swa_head_dim: int("attention.key_length_swa")?,
+            window: int("attention.sliding_window")?,
+            d_rel: int("attention.relative_length")?,
+            rel_extent: int("attention.relative_extent")?,
+            log_floor: float("attention.log_scale_floor")?,
+            log_alpha: float("attention.log_scale_alpha")?,
+            sliding,
+            eps: float("attention.layer_norm_rms_epsilon")?,
+            conv_kernel: int("shortconv.l_cache")?,
+            expert_ff: int("expert_feed_forward_length")?,
+            experts: int("expert_count")?,
+            used: int("expert_used_count")?,
+            route_scale: float("expert_weights_scale")?,
+            qk_clip: float("attention.qk_clip")?,
+            rel_clip: float("attention.relative_clip")?,
+            block: int("attn_res.block_size")?,
+            gate_softcap: float("activation.situ_beta")?,
+            up_softcap: float("activation.situ_linear_beta")?,
+            logit_softcap: float("final_logit_softcapping")?,
+            loop_start: int("loop.start")?,
+            loop_end: int("loop.end")?,
+            passes: int("loop.count")?,
+            gate_rank: int("loop.gate_rank")?,
+            vocab: int("vocab_size")?,
+            vocab_unpadded: int("vocab_size_unpadded")?,
+        };
+        cfg.check()?;
+        Ok(cfg)
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(self.loop_start > 0 && self.loop_start < self.loop_end && self.loop_end <= self.layers, "invalid loop");
+        ensure!(
+            self.loop_start.is_multiple_of(self.block) && self.loop_end.is_multiple_of(self.block),
             "the loop must follow the blocks"
         );
-        ensure!(cfg.passes >= 1, "at least one pass");
-        Ok(cfg)
+        ensure!(self.passes >= 1, "at least one pass");
+        Ok(())
     }
 
     /// (heads, kv heads, head dim) of layer `ip`.
@@ -185,15 +256,18 @@ struct Layer {
     post_mlp_conv: Conv,
     router: Vec<f32>,
     router_bias: Vec<f32>,
-    gate_up: Vec<f32>,
-    down: Vec<f32>,
+    /// `[experts, 2 * expert_ff, hidden]`, the gate rows before the up rows; kept as stored (the
+    /// experts alone would be ~100 GB in f32) and dequantized an expert at a time.
+    gate_up: TensorRef,
+    /// `[experts, hidden, expert_ff]`
+    down: TensorRef,
     /// q, k, v, mlp (loop layers only).
     msg_gates: Vec<MsgGate>,
 }
 
 pub struct Model {
     pub cfg: Config,
-    embed: Vec<f32>,
+    embed: TensorRef,
     embed_norm: Vec<f32>,
     layers: Vec<Layer>,
     /// `[loop layers, 4, hidden]`
@@ -293,8 +367,8 @@ impl Model {
                 post_mlp_conv: conv("post_mlp_convolution.conv1d.weight", h)?,
                 router: tensor(w, &p("mlp.gate.weight"), cfg.experts * h)?,
                 router_bias: tensor(w, &p("mlp.gate.e_score_correction_bias"), cfg.experts)?,
-                gate_up: tensor(w, &p("mlp.experts.gate_up_proj"), cfg.experts * 2 * cfg.expert_ff * h)?,
-                down: tensor(w, &p("mlp.experts.down_proj"), cfg.experts * h * cfg.expert_ff)?,
+                gate_up: experts(w.get(&p("mlp.experts.gate_up_proj"))?, cfg.experts * 2 * cfg.expert_ff * h)?,
+                down: experts(w.get(&p("mlp.experts.down_proj"))?, cfg.experts * h * cfg.expert_ff)?,
                 msg_gates: if in_loop {
                     ["q", "k", "v", "mlp"].iter().map(|n| gates(n)).collect::<Result<_>>()?
                 } else {
@@ -305,12 +379,130 @@ impl Model {
         let lm_name =
             if w.names().any(|n| n == "lm_head.weight") { "lm_head.weight" } else { "model.embed_tokens.weight" };
         Ok(Model {
-            embed: tensor(w, "model.embed_tokens.weight", cfg.vocab * h)?,
+            embed: experts(w.get("model.embed_tokens.weight")?, cfg.vocab * h)?,
             embed_norm: tensor(w, "model.embed_tokens.embed_norm.weight", h)?,
             message_query: tensor(w, "model.message_input.query", (cfg.loop_end - cfg.loop_start) * 4 * h)?,
             final_query: tensor(w, "model.final_input.query", h)?,
             norm: tensor(w, "model.norm.weight", h)?,
             lm_head: w.get(lm_name)?.to_f32_vec().into_iter().take(cfg.vocab_unpadded * h).collect(),
+            layers,
+            cfg,
+        })
+    }
+
+    /// From an `inkling2_loop` GGUF (llama.cpp's layout: the convolutions' taps are in `[channels,
+    /// kernel]` order, a full layer's static taps reversed in lag; the relative bias table is
+    /// `[extent, d_rel]`). The matrices are dequantized to f32 except the experts and the
+    /// embeddings.
+    pub fn open_gguf(path: &Path) -> Result<Self> {
+        let g = Gguf::open(path)?;
+        let cfg = Config::from_gguf(&g)?;
+        let t: std::collections::HashMap<&str, &TensorRef> = g.tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let get = |name: &str, numel: usize| -> Result<Vec<f32>> {
+            let r = t.get(name).with_context(|| format!("missing tensor {name}"))?;
+            ensure!(r.numel() == numel, "{name}: {} values, expected {numel}", r.numel());
+            Ok(r.to_f32_vec())
+        };
+        let raw = |name: &str, numel: usize| -> Result<TensorRef> {
+            experts(t.get(name).with_context(|| format!("missing tensor {name}"))?, numel)
+                .with_context(|| name.to_string())
+        };
+        let h = cfg.hidden;
+        let k = cfg.conv_kernel;
+        let mut layers = Vec::new();
+        let mut message_query = Vec::new();
+        for ip in 0..cfg.layers {
+            let p = |s: &str| format!("blk.{ip}.{s}");
+            let sliding = cfg.sliding[ip];
+            let (nh, nkv, hd) = cfg.dims(ip);
+            let kvc = nkv * hd;
+            let in_loop = ip >= cfg.loop_start && ip < cfg.loop_end;
+            let conv = |name: &str, c: usize| -> Result<Conv> { Ok(Conv { w: get(&p(name), c * k)? }) };
+            let kv_conv = |n: &str| -> Result<KvConv> {
+                if sliding {
+                    Ok(KvConv::Static(conv(&format!("attn_{n}_conv.weight"), kvc)?))
+                } else {
+                    // (the static taps are stored `[channels, kernel]` with the lags reversed)
+                    let g = get(&p(&format!("attn_{n}_conv.weight")), kvc * k)?;
+                    let mut static_w = vec![0f32; k * kvc];
+                    for c in 0..kvc {
+                        for lag in 0..k {
+                            static_w[lag * kvc + c] = g[c * k + (k - 1 - lag)];
+                        }
+                    }
+                    Ok(KvConv::Dynamic(DynConv {
+                        static_w,
+                        proj: get(&p(&format!("attn_{n}_conv_proj.weight")), nkv * k * h)?,
+                    }))
+                }
+            };
+            let queries = if sliding { 1 } else { 3 };
+            let norms = if sliding {
+                vec![get(&p("attn_norm.weight"), h)?]
+            } else {
+                ["q", "k", "v"]
+                    .iter()
+                    .map(|n| get(&p(&format!("attn_{n}_inp_norm.weight")), h))
+                    .collect::<Result<_>>()?
+            };
+            let gates = |n: &str| -> Result<MsgGate> {
+                Ok(MsgGate {
+                    down: get(&p(&format!("loop_{n}_ctrl_down.weight")), cfg.gate_rank * 2 * h)?,
+                    forget: get(&p(&format!("loop_{n}_ctrl_forget.weight")), h * cfg.gate_rank)?,
+                    gain: get(&p(&format!("loop_{n}_ctrl_gain.weight")), h * cfg.gate_rank)?,
+                })
+            };
+            // (the table is stored `[extent, d_rel]`)
+            let extent = if sliding { cfg.window } else { cfg.rel_extent };
+            let table = get(&p("attn_rel_bias.weight"), extent * cfg.d_rel)?;
+            let mut rel_proj = vec![0f32; table.len()];
+            for d in 0..extent {
+                for j in 0..cfg.d_rel {
+                    rel_proj[j * extent + d] = table[d * cfg.d_rel + j];
+                }
+            }
+            if in_loop {
+                message_query.extend(get(&p("loop_msg_query.weight"), 4 * h)?);
+            }
+            layers.push(Layer {
+                sliding,
+                attention_input: if ip > 0 { Some(get(&p("attn_res_query.weight"), queries * h)?) } else { None },
+                mlp_input: get(&p("ffn_res_query.weight"), h)?,
+                norms,
+                post_attn_norm: get(&p("ffn_norm.weight"), h)?,
+                q: get(&p("attn_q.weight"), nh * hd * h)?,
+                q_scale: get(&p("attn_q_clip.weight"), nh * hd)?,
+                k: get(&p("attn_k.weight"), kvc * h)?,
+                v: get(&p("attn_v.weight"), kvc * h)?,
+                k_conv: kv_conv("k")?,
+                v_conv: kv_conv("v")?,
+                o_gate: get(&p("attn_gate.weight"), nh * hd * h)?,
+                o: get(&p("attn_output.weight"), h * nh * hd)?,
+                sink: get(&p("attn_sink_proj.weight"), nh * h)?,
+                rel_linear: get(&p("attn_rel.weight"), nh * cfg.d_rel * h)?,
+                rel_scale: get(&p("attn_rel_clip.weight"), nh * cfg.d_rel)?,
+                rel_proj,
+                post_attn_conv: conv("attn_post_conv.weight", h)?,
+                post_mlp_conv: conv("ffn_post_conv.weight", h)?,
+                router: get(&p("ffn_gate_inp.weight"), cfg.experts * h)?,
+                router_bias: get(&p("exp_probs_b.bias"), cfg.experts)?,
+                gate_up: raw(&p("ffn_gate_up_exps.weight"), cfg.experts * 2 * cfg.expert_ff * h)?,
+                down: raw(&p("ffn_down_exps.weight"), cfg.experts * h * cfg.expert_ff)?,
+                msg_gates: if in_loop {
+                    ["q", "k", "v", "ffn"].iter().map(|n| gates(n)).collect::<Result<_>>()?
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        let head = get("output.weight", cfg.vocab * h)?;
+        Ok(Model {
+            embed: raw("token_embd.weight", cfg.vocab * h)?,
+            embed_norm: get("token_embd_norm.weight", h)?,
+            message_query,
+            final_query: get("output_res_query.weight", h)?,
+            norm: get("output_norm.weight", h)?,
+            lm_head: head[..cfg.vocab_unpadded * h].to_vec(),
             layers,
             cfg,
         })
@@ -322,15 +514,26 @@ impl Model {
 
     /// Runs `ids` (the next tokens of the sequence in `st`) and returns the logits of every
     /// row `[ids.len(), vocab_unpadded]`. With `trace`, each layer visit's output is pushed.
-    pub fn forward(&self, st: &mut State, ids: &[u32], mut trace: Option<&mut Vec<Vec<f32>>>) -> Result<Vec<f32>> {
+    pub fn forward(&self, st: &mut State, ids: &[u32], trace: Option<&mut Vec<Vec<f32>>>) -> Result<Vec<f32>> {
+        self.forward_from(st, ids, 0, trace)
+    }
+
+    /// [`Model::forward`] with the logits of the rows from `head_from` on only (`[ids.len() - head_from, vocab_unpadded]`).
+    pub fn forward_from(
+        &self,
+        st: &mut State,
+        ids: &[u32],
+        head_from: usize,
+        mut trace: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let (h, rows) = (cfg.hidden, ids.len());
         let pos0 = st.pos;
         let mut x = vec![0f32; rows * h];
         for (r, &id) in ids.iter().enumerate() {
             ensure!((id as usize) < cfg.vocab, "token {id} is outside the vocabulary");
-            let row = &self.embed[id as usize * h..(id as usize + 1) * h];
-            rms_norm_into(row, Some(&self.embed_norm), cfg.eps, &mut x[r * h..(r + 1) * h]);
+            let row = self.embed.row_f32(id as usize);
+            rms_norm_into(&row, Some(&self.embed_norm), cfg.eps, &mut x[r * h..(r + 1) * h]);
         }
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         let mut visit = 0usize;
@@ -375,14 +578,16 @@ impl Model {
             run(ip, &mut x, &mut blocks, None, st, &mut visit);
         }
         let mixed = depth_mix(&blocks, &x, &self.final_query, 1, h, rows).remove(0);
-        let mut out = vec![0f32; rows * cfg.vocab_unpadded];
+        ensure!(head_from <= rows, "head_from {head_from} is beyond the {rows} rows");
+        let vu = cfg.vocab_unpadded;
+        let mut out = vec![0f32; (rows - head_from) * vu];
         let mut normed = vec![0f32; h];
-        for r in 0..rows {
+        for r in head_from..rows {
             rms_norm_into(&mixed[r * h..(r + 1) * h], Some(&self.norm), cfg.eps, &mut normed);
-            for v in 0..cfg.vocab_unpadded {
+            out[(r - head_from) * vu..(r - head_from + 1) * vu].par_iter_mut().enumerate().for_each(|(v, o)| {
                 let l = dot(&normed, &self.lm_head[v * h..(v + 1) * h]);
-                out[r * cfg.vocab_unpadded + v] = cfg.logit_softcap * (l / cfg.logit_softcap).tanh();
-            }
+                *o = cfg.logit_softcap * (l / cfg.logit_softcap).tanh();
+            });
         }
         st.pos += rows;
         Ok(out)
@@ -560,11 +765,12 @@ impl Model {
         linear(&out, nh * hd, &l.o, h)
     }
 
-    /// The mixture of experts on the normed rows.
+    /// The mixture of experts on the normed rows: each expert is dequantized once and applied to
+    /// all the rows that chose it.
     fn moe(&self, l: &Layer, x: &[f32], rows: usize) -> Vec<f32> {
         let cfg = &self.cfg;
         let (h, ff) = (cfg.hidden, cfg.expert_ff);
-        let mut out = vec![0f32; rows * h];
+        let mut per_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); cfg.experts];
         for r in 0..rows {
             let xr = &x[r * h..(r + 1) * h];
             let scores: Vec<f32> = (0..cfg.experts).map(|e| sigmoid(dot(xr, &l.router[e * h..(e + 1) * h]))).collect();
@@ -575,21 +781,36 @@ impl Model {
             let chosen = &order[..cfg.used];
             let total: f32 = chosen.iter().map(|&e| scores[e]).sum::<f32>() + 1e-20;
             for &e in chosen {
-                let w = scores[e] / total * cfg.route_scale;
-                let gu = &l.gate_up[e * 2 * ff * h..(e + 1) * 2 * ff * h];
-                let act: Vec<f32> = (0..ff)
-                    .map(|i| {
-                        let gate = dot(xr, &gu[i * h..(i + 1) * h]);
-                        let up = dot(xr, &gu[(ff + i) * h..(ff + i + 1) * h]);
-                        cfg.gate_softcap
-                            * (gate / cfg.gate_softcap).tanh()
-                            * sigmoid(gate)
-                            * (cfg.up_softcap * (up / cfg.up_softcap).tanh())
-                    })
-                    .collect();
-                let dn = &l.down[e * h * ff..(e + 1) * h * ff];
-                for o in 0..h {
-                    out[r * h + o] += w * dot(&act, &dn[o * ff..(o + 1) * ff]);
+                per_expert[e].push((r, scores[e] / total * cfg.route_scale));
+            }
+        }
+        let mut out = vec![0f32; rows * h];
+        for (e, picked) in per_expert.iter().enumerate() {
+            if picked.is_empty() {
+                continue;
+            }
+            let gu = expert_matrix(&l.gate_up, e, 2 * ff, h);
+            let dn = expert_matrix(&l.down, e, h, ff);
+            let parts: Vec<Vec<f32>> = picked
+                .par_iter()
+                .map(|&(r, w)| {
+                    let xr = &x[r * h..(r + 1) * h];
+                    let act: Vec<f32> = (0..ff)
+                        .map(|i| {
+                            let gate = dot(xr, &gu[i * h..(i + 1) * h]);
+                            let up = dot(xr, &gu[(ff + i) * h..(ff + i + 1) * h]);
+                            cfg.gate_softcap
+                                * (gate / cfg.gate_softcap).tanh()
+                                * sigmoid(gate)
+                                * (cfg.up_softcap * (up / cfg.up_softcap).tanh())
+                        })
+                        .collect();
+                    (0..h).map(|o| w * dot(&act, &dn[o * ff..(o + 1) * ff])).collect()
+                })
+                .collect();
+            for (&(r, _), part) in picked.iter().zip(&parts) {
+                for (o, v) in out[r * h..(r + 1) * h].iter_mut().zip(part) {
+                    *o += v;
                 }
             }
         }
@@ -597,12 +818,32 @@ impl Model {
     }
 }
 
+/// Expert `e` of a `[experts, rows, cols]` tensor as f32.
+fn expert_matrix(t: &TensorRef, e: usize, rows: usize, cols: usize) -> Vec<f32> {
+    let row = t.dtype.bytes_for(cols);
+    dequantize(t.dtype, &t.bytes()[e * rows * row..(e + 1) * rows * row], rows * cols)
+}
+
+fn experts(t: &TensorRef, numel: usize) -> Result<TensorRef> {
+    ensure!(t.numel() == numel, "{} values, expected {numel}", t.numel());
+    Ok(t.clone())
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// The inner product, in eight running sums (so that it vectorizes).
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 
 /// `x [rows, n_in] · wᵀ` for `w [n_out, n_in]`.
@@ -611,9 +852,10 @@ fn linear(x: &[f32], n_in: usize, w: &[f32], n_out: usize) -> Vec<f32> {
     let mut out = vec![0f32; rows * n_out];
     for r in 0..rows {
         let xr = &x[r * n_in..(r + 1) * n_in];
-        for o in 0..n_out {
-            out[r * n_out + o] = dot(xr, &w[o * n_in..(o + 1) * n_in]);
-        }
+        out[r * n_out..(r + 1) * n_out]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(o, y)| *y = dot(xr, &w[o * n_in..(o + 1) * n_in]));
     }
     out
 }

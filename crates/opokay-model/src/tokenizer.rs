@@ -31,6 +31,11 @@ const QWEN2_PATTERN: &str =
 /// one to three digits, not one.
 const LLAMA_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Inkling 2's (llama.cpp's `inkling2`, which is its GPT-4o pre-tokenizer): case-aware words (an upper-case
+/// run, then a lower-case one, each with its contraction), digits in threes, and `/` allowed after the
+/// punctuation's newlines.
+const INKLING2_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// A token that is matched in the text as it is, before anything else.
 #[derive(Debug, Clone)]
 pub struct AddedToken {
@@ -330,10 +335,13 @@ impl Tokenizer {
             "qwen35" | "qwen4" => PATTERN,
             "qwen2" => QWEN2_PATTERN,
             "llama-bpe" => LLAMA_PATTERN,
+            "inkling2" => INKLING2_PATTERN,
             // (a file from before llama.cpp wrote `pre`, spring 2024: Qwen1.5's. llama.cpp then
             // splits as GPT-2 does and warns; this splits as the model's own tokenizer does)
             "" if arch == Some("qwen2") => QWEN2_PATTERN,
-            _ => bail!("GGUF pre-tokenizer {pre:?} is not supported (expected qwen35, qwen4, qwen2 or llama-bpe)"),
+            _ => bail!(
+                "GGUF pre-tokenizer {pre:?} is not supported (expected qwen35, qwen4, qwen2, llama-bpe or inkling2)"
+            ),
         };
         let GgufVocab { vocab, added, .. } = GgufVocab::read(g)?;
         let merges = gguf_array(g, "tokenizer.ggml.merges")?
@@ -351,9 +359,9 @@ impl Tokenizer {
         let opts = ByteLevelOpts {
             nfc: match g.meta.get("tokenizer.ggml.normalizer.nfc") {
                 Some(Meta::Bool(b)) => *b,
-                _ => pre != "llama-bpe",
+                _ => pre != "llama-bpe" && pre != "inkling2",
             },
-            ignore_merges: pre == "llama-bpe",
+            ignore_merges: pre == "llama-bpe" || pre == "inkling2",
         };
         Self::byte_level(&vocab, &merges, added, pattern, opts)
     }
