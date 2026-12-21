@@ -723,7 +723,7 @@ impl<B: Backend> Model<B> {
         let yh = b.matmul(&hn, &m.fc_h);
         b.add_assign(&mut y, &yh);
         let n1 = b.rmsnorm(&y, &m.in_norm, eps);
-        let (q, k, v) = (b.matmul(&n1, &m.q), b.matmul(&n1, &m.k), b.matmul(&n1, &m.v));
+        let [q, k, v] = products(b, &n1, [&m.q, &m.k, &m.v]);
         let att = b.gated_attention(&mut self.store, self.mtp_full, 1, &q, &k, &v, Some(&m.q_norm), Some(&m.k_norm));
         let a = b.matmul(&att, &m.o);
         let n2 = b.add_rmsnorm(&mut y, &a, &m.post_norm, eps);
@@ -1152,8 +1152,9 @@ impl<B: Backend> Model<B> {
                     unreachable!("a Gemma 4 layer with K and V of its own")
                 };
                 let n = b.rmsnorm(&x, &layer.in_norm, eps);
-                let kt = b.matmul(&n, k);
-                let vt = v.as_ref().map(|v| b.matmul(&n, v));
+                let ws: Vec<&B::Weight> = std::iter::once(k).chain(v).collect();
+                let mut ys = b.matmul_many(&n, &ws).into_iter();
+                let (kt, vt) = (ys.next().expect("k's product"), ys.next());
                 b.store_kv(&mut self.store, last, spec, &kt, vt.as_ref(), k_norm);
                 if !out.is_empty() {
                     x = b.select_rows(&x, out);
@@ -1177,13 +1178,13 @@ impl<B: Backend> Model<B> {
                 }
                 let y = match &layer.mixer {
                     Mixer::Linear { qkv, z, ba, out, small } => {
-                        let (qkv, z, ba) = (b.matmul(&n, qkv), b.matmul(&n, z), b.matmul(&n, ba));
+                        let [qkv, z, ba] = products(b, &n, [qkv, z, ba]);
                         let core = b.deltanet(&mut self.store, lin, &qkv, &z, &ba, small);
                         lin += 1;
                         b.matmul(&core, out)
                     }
                     Mixer::Full { q, k, v, o, q_norm, k_norm, bias } => {
-                        let (mut q, mut k, mut v) = (b.matmul(&n, q), b.matmul(&n, k), b.matmul(&n, v));
+                        let [mut q, mut k, mut v] = products(b, &n, [q, k, v]);
                         if let Some([qb, kb, vb]) = bias {
                             b.add_bias(&mut q, qb);
                             b.add_bias(&mut k, kb);
@@ -1319,6 +1320,11 @@ fn per_layer_inputs<B: Backend>(
     all
 }
 
+/// `x · wᵀ` for each of `ws` ([`QwenOps::matmul_many`]: a backend rounds `x` once for them).
+fn products<B: Backend, const N: usize>(b: &mut B, x: &B::Tensor, ws: [&B::Weight; N]) -> [B::Tensor; N] {
+    <[B::Tensor; N]>::try_from(b.matmul_many(x, &ws)).ok().expect("a product for each weight")
+}
+
 /// Gemma 4's layers `layers` (the model's from its layer `first` on) on `x` (the scaled
 /// embeddings, or the output of the layer before), which becomes the last one's output.
 /// `per_layer`: the rows' per-layer inputs and their width (E2B, E4B). `stored`: the first
@@ -1346,15 +1352,21 @@ fn gemma_layers<B: Backend>(
         let Mixer::Attn { spec, q, kv, v, o, q_norm } = &layer.mixer else {
             unreachable!("a Gemma 4 layer's attention")
         };
-        let qt = b.matmul(&n, q);
         let att = match kv {
-            Ok(_) if stored && i == 0 => b.attention_shared(store, li, spec, &qt, q_norm),
+            Ok(_) if stored && i == 0 => {
+                let qt = b.matmul(&n, q);
+                b.attention_shared(store, li, spec, &qt, q_norm)
+            }
             Ok((k, k_norm)) => {
-                let kt = b.matmul(&n, k);
-                let vt = v.as_ref().map(|v| b.matmul(&n, v));
+                let ws: Vec<&B::Weight> = [q, k].into_iter().chain(v).collect();
+                let mut ys = b.matmul_many(&n, &ws).into_iter();
+                let (qt, kt, vt) = (ys.next().expect("q's product"), ys.next().expect("k's product"), ys.next());
                 b.attention(store, li, spec, &qt, &kt, vt.as_ref(), q_norm, k_norm)
             }
-            Err(src) => b.attention_shared(store, *src, spec, &qt, q_norm),
+            Err(src) => {
+                let qt = b.matmul(&n, q);
+                b.attention_shared(store, *src, spec, &qt, q_norm)
+            }
         };
         let a = b.matmul(&att, o);
         let ffn_norm = layer.ffn_norm.as_ref().expect("a Gemma 4 layer's ffn_norm");
