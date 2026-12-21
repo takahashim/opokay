@@ -307,6 +307,25 @@ impl Source {
     }
 }
 
+/// What a model's KV cache takes ([`Model::kv_bytes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvBytes {
+    /// Bytes a token of context takes in the layers that keep all of it.
+    pub per_token: usize,
+    /// The sliding-window layers' arena: bytes a position takes in them, and the arena's
+    /// pages (at most: no more than the cache's own).
+    pub window: (usize, usize),
+}
+
+impl KvBytes {
+    /// Bytes of a cache of `kv_tokens` tokens.
+    pub fn of(&self, kv_tokens: usize) -> u64 {
+        let (per_pos, pages) = self.window;
+        let positions = pages.min(kv_tokens.div_ceil(opokay_core::PAGE)) * opokay_core::PAGE;
+        (kv_tokens * self.per_token + positions * per_pos) as u64
+    }
+}
+
 impl Model<Cpu> {
     /// The f32 CPU reference of a checkpoint (see [`Model::load`]).
     pub fn open(path: &Path) -> Result<Self> {
@@ -365,11 +384,25 @@ impl<B: Backend> Model<B> {
         }
     }
 
-    /// Bytes of KV cache one token takes (K and V of every layer that keeps its own) for the
-    /// model at `path`, from its configuration alone: to size the cache before loading.
-    pub fn kv_token_bytes(path: &Path, f16: bool) -> Result<usize> {
+    /// Bytes of KV cache for the model at `path` (K and V of every layer that keeps its own),
+    /// from its configuration alone: to size the cache before loading. With `windowed` (a
+    /// backend with [`QwenOps::windowed_kv`]) the sliding-window layers are counted apart, for
+    /// `seqs` sequences and snapshots, and every layer as wide as its own heads.
+    pub fn kv_bytes(path: &Path, f16: bool, windowed: bool, seqs: usize) -> Result<KvBytes> {
         let cfg = if path.is_dir() { Config::from_hf_dir(path)? } else { Config::from_gguf(&Gguf::open(path)?)? };
-        Ok(cfg.kv_arenas() * 2 * cfg.kv_dim() * if f16 { 2 } else { 4 })
+        let elem = if f16 { 2 } else { 4 };
+        if !windowed {
+            return Ok(KvBytes { per_token: cfg.kv_arenas() * 2 * cfg.kv_dim() * elem, window: (0, 0) });
+        }
+        let window = cfg.kv_window(usize::MAX, seqs);
+        let mut b = KvBytes { per_token: 0, window: (0, window.as_ref().map_or(0, |w| w.pages)) };
+        for i in 0..cfg.kv_arenas() {
+            match (cfg.kv_arena(i), &window) {
+                ((dim, true), Some(_)) => b.window.0 += 2 * dim * elem,
+                ((dim, _), _) => b.per_token += 2 * dim * elem,
+            }
+        }
+        Ok(b)
     }
 
     /// Tokens a sequence may reach (prompt and reply together).

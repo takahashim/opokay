@@ -10,7 +10,7 @@ use opokay_core::{PAGE, PassMeta, TensorRef};
 
 use crate::commands::grid;
 use crate::kernels::{AddNormKind, KernelId};
-use crate::{Buf, Format, Gpu, Kv, MetaBuf, Tensor, Weight, plan};
+use crate::{Buf, Format, Gpu, Kv, KvLayer, MetaBuf, Tensor, Weight, plan};
 
 /// Workgroups per row in the first argmax stage (stage 2 is one 64-wide workgroup).
 pub(crate) const ARGMAX_SLICES: usize = 64;
@@ -43,22 +43,31 @@ impl Gpu {
         format!("{}: {} ({features})", c.api, c.name)
     }
 
-    pub(crate) fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize, f16: bool) -> Result<Kv> {
-        anyhow::ensure!(!f16 || kv_dim.is_multiple_of(2), "an f16 KV needs an even kv_dim");
+    pub(crate) fn new_kv(&mut self, layers: &[KvLayer], f16: bool) -> Result<Kv> {
         let elem = if f16 { 2 } else { 4 };
-        let size = (pages * PAGE * kv_dim * elem) as u64;
-        anyhow::ensure!(size <= self.rec.dev.max_binding(), "KV arena too large per layer");
-        let k = (0..layers).map(|_| self.rec.dev.storage("k", size)).collect();
-        let v = (0..layers).map(|_| self.rec.dev.storage("v", size)).collect();
-        let scratch = self.rec.dev.storage("kv-page-scratch", (PAGE * kv_dim * elem) as u64);
-        Ok(Kv { k, v, kv_dim, f16, scratch })
+        let size = |l: &KvLayer| (l.pages * PAGE * l.dim * elem) as u64;
+        for l in layers {
+            anyhow::ensure!(!f16 || l.dim.is_multiple_of(2), "an f16 KV needs an even kv_dim");
+            anyhow::ensure!(size(l) <= self.rec.dev.max_binding(), "KV arena too large per layer");
+        }
+        let k = layers.iter().map(|l| self.rec.dev.storage("k", size(l))).collect();
+        let v = layers.iter().map(|l| self.rec.dev.storage("v", size(l))).collect();
+        let widest = layers.iter().map(|l| l.dim).max().unwrap_or(0);
+        let scratch = self.rec.dev.storage("kv-page-scratch", (PAGE * widest.max(1) * elem) as u64);
+        Ok(Kv { k, v, layers: layers.to_vec(), f16, scratch })
     }
 
-    pub(crate) fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {
-        let bytes = (PAGE * kv.kv_dim * if kv.f16 { 2 } else { 4 }) as u64;
-        for b in kv.k.iter().chain(&kv.v) {
-            self.rec.dev.copy(b, src as u64 * bytes, &kv.scratch, 0, bytes);
-            self.rec.dev.copy(&kv.scratch, 0, b, dst as u64 * bytes, bytes);
+    pub(crate) fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32, window: bool) {
+        let elem = if kv.f16 { 2 } else { 4 };
+        for (l, (k, v)) in kv.layers.iter().zip(kv.k.iter().zip(&kv.v)) {
+            if l.window != window {
+                continue;
+            }
+            let bytes = (PAGE * l.dim * elem) as u64;
+            for b in [k, v] {
+                self.rec.dev.copy(b, src as u64 * bytes, &kv.scratch, 0, bytes);
+                self.rec.dev.copy(&kv.scratch, 0, b, dst as u64 * bytes, bytes);
+            }
         }
     }
 
@@ -69,6 +78,15 @@ impl Gpu {
         self.upload_ordered(MetaBuf::Ids, bytemuck::cast_slice(&pass.ids));
         self.upload_ordered(MetaBuf::Rows, bytemuck::cast_slice(&meta));
         self.upload_ordered(MetaBuf::Pages, bytemuck::cast_slice(&pass.pages));
+        if pass.wpages.is_empty() {
+            // (none from an earlier pass either: a layer that asks for them is then told so)
+            self.pass.meta[MetaBuf::WRows as usize] = None;
+            self.pass.meta[MetaBuf::WPages as usize] = None;
+        } else {
+            let meta: Vec<[u32; 4]> = (0..rows).map(|i| [pass.pos[i], pass.wkv_slot[i], pass.pt_off[i], 0]).collect();
+            self.upload_ordered(MetaBuf::WRows, bytemuck::cast_slice(&meta));
+            self.upload_ordered(MetaBuf::WPages, bytemuck::cast_slice(&pass.wpages));
+        }
         // Tiles: runs of consecutive positions of one sequence, at most 32 rows each.
         let mut tiles: Vec<[u32; 4]> = Vec::new();
         for i in 0..rows {

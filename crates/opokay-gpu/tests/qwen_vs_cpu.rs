@@ -383,6 +383,64 @@ fn rollback_matches_feeding_the_kept_tokens() {
     }
 }
 
+/// A sequence longer than the sliding-window layers' arena (Gemma 4: the pages behind its
+/// window return to that arena and are written again) gives the bits of the same model with
+/// every layer keeping the whole context (`QwenGpu::window_kv` off): through a prefill in
+/// passes, a snapshot resumed, and a verification rolled back. Skipped for a model without
+/// sliding-window layers.
+#[test]
+#[ignore]
+fn window_arena_matches_the_whole_context() {
+    let Some(path) = model_path() else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    let run = |window: bool| -> Option<Vec<Vec<f32>>> {
+        let mut backend = QwenGpu::new(GpuBackend::new().unwrap(), Quant::Auto);
+        backend.kv_f16 = true;
+        backend.window_kv = window;
+        let opts = Options { kv_tokens: 16384, slots: 2, snapshots: 1 };
+        let mut g = Model::load(&path, backend, opts).unwrap();
+        let w = g.cfg.kv_window(opts.kv_tokens.div_ceil(128), 3)?;
+        // (past the arena by a few pages, whatever the model's window and passes)
+        let n = (w.pages + 6) * 128 + 50;
+        assert!(n + 600 < opts.kv_tokens, "a window arena of {} pages", w.pages);
+        let ids = prompt(n + 500);
+        let mut out = Vec::new();
+        let mut st = g.new_state().unwrap();
+        for piece in ids[..n].chunks(g.chunk) {
+            out.push(g.forward(&mut st, piece, false, false).unwrap().logits);
+        }
+        assert!(g.snapshot(&st).unwrap());
+        // The sequence goes on: drafts verified and half of them dropped, then more rows.
+        g.verify(&mut st, &[11, 22, 33, 44]).unwrap();
+        g.rollback(&mut st, 4, 2);
+        out.push(g.forward(&mut st, &ids[n..n + 300], false, false).unwrap().logits);
+        // Another one from the snapshot (it shares the pages the first no longer writes),
+        // then both in turn.
+        let other: Vec<u32> = ids[..n].iter().copied().chain((0..200).map(|i| 300 + i * 13)).collect();
+        let mut st2 = g.resume(&other).unwrap();
+        assert_eq!(st2.pos, n);
+        out.push(g.forward(&mut st2, &other[n..], false, false).unwrap().logits);
+        out.push(g.forward(&mut st, &ids[n + 300..], false, false).unwrap().logits);
+        out.push(g.forward(&mut st2, &[7, 8, 9], false, false).unwrap().logits);
+        g.free_state(st);
+        g.free_state(st2);
+        eprintln!("{} tokens, a window arena of {} pages ({})", n, w.pages, if window { "used" } else { "not used" });
+        Some(out)
+    };
+    let Some(a) = run(true) else {
+        eprintln!("no sliding-window layers; skipping");
+        return;
+    };
+    let b = run(false).unwrap();
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        let same = x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+        assert!(same, "logits {i} differ: {:.2e}", rel(x, y));
+    }
+}
+
 /// The MTP head of an HF checkpoint (its `mtp.*` tensors): its draft on the GPU is the
 /// CPU's, and the engine's speculative greedy decoding gives plain greedy's tokens on both.
 #[test]

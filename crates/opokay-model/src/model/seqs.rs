@@ -30,7 +30,7 @@ pub(super) struct SeqPool {
 /// Copies the KV pages `copies` lists (the arena's copy on write) in the backend's store.
 pub(super) fn apply_copies<B: QwenOps>(b: &mut B, store: &mut B::Store, copies: &[PageCopy]) {
     for c in copies {
-        b.copy_kv_page(store, c.src, c.dst);
+        b.copy_kv_page(store, c.src, c.dst, c.window);
     }
 }
 

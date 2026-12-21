@@ -250,7 +250,8 @@ impl QwenOps for Cpu {
         }
     }
 
-    fn copy_kv_page(&mut self, store: &mut Store, src: u32, dst: u32) {
+    fn copy_kv_page(&mut self, store: &mut Store, src: u32, dst: u32, window: bool) {
+        assert!(!window, "the CPU keeps every layer in one arena");
         let n = PAGE * store.kv_dim();
         let (s, d) = (src as usize * n, dst as usize * n);
         for buf in store.k.iter_mut().chain(store.v.iter_mut()) {

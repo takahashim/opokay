@@ -149,6 +149,12 @@ pub trait QwenOps {
     /// state slots, zeroed.
     /// `ck_runs`: the runs (sequences) a pass with `Pass::ckpt` may have.
     fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<Self::Store>;
+    /// Whether the store keeps the sliding-window layers' K and V in an arena of their own
+    /// ([`Config::kv_window`] of the same `kv_pages` and `slots`): the cache then gives the
+    /// rows their slots and page tables there ([`opokay_core::PassMeta::wkv_slot`]).
+    fn windowed_kv(&self) -> bool {
+        false
+    }
     /// Zeroes the DeltaNet state of `slot` (a new sequence).
     fn clear_slot(&mut self, store: &mut Self::Store, slot: u32);
     /// Copies the DeltaNet state of slot `src` to `dst` (a snapshot, or a sequence resumed
@@ -157,8 +163,9 @@ pub trait QwenOps {
     /// Sets the DeltaNet state of `slot` to the one after row `row` of run `run` of the last
     /// pass with `Pass::ckpt` (the run of that slot's sequence).
     fn restore_checkpoint(&mut self, store: &mut Self::Store, slot: u32, run: usize, row: usize);
-    /// Copies KV page `src` of every layer to `dst` (copy on write).
-    fn copy_kv_page(&mut self, store: &mut Self::Store, src: u32, dst: u32);
+    /// Copies KV page `src` to `dst` (copy on write): of every layer of the arena the page is
+    /// in (`window`: the sliding-window layers' own).
+    fn copy_kv_page(&mut self, store: &mut Self::Store, src: u32, dst: u32, window: bool);
 
     fn begin_pass(&mut self, pass: &Pass);
     /// The embedding rows of the pass's tokens.

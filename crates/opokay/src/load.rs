@@ -54,18 +54,18 @@ fn gpu_total() -> Option<(u64, &'static str)> {
 /// the output head's copy, the MTP layer.
 const FIT_SLACK: u64 = 1 << 30;
 
-/// The tokens of a KV cache that fits, when `want` tokens (`per_token` bytes each) with the
-/// weights (`weights` bytes), a pass's temporaries and what other processes hold (`before`)
-/// would be more than `total` bytes: a multiple of 1024 that does, or `None` when `want`
-/// fits already or not even 2048 tokens do (the warning then says so).
-fn fit_kv(want: usize, per_token: u64, weights: u64, total: u64, before: u64) -> Option<usize> {
+/// The tokens of a KV cache that fits, when `want` tokens (`bytes` of a number of tokens,
+/// which grows with it) with the weights (`weights` bytes), a pass's temporaries and what
+/// other processes hold (`before`) would be more than `total` bytes: the largest multiple of
+/// 1024 that does, or `None` when `want` fits already or not even 2048 tokens do (the warning
+/// then says so).
+fn fit_kv(want: usize, bytes: impl Fn(usize) -> u64, weights: u64, total: u64, before: u64) -> Option<usize> {
     let fixed = weights + PASS_MARGIN + before;
-    if fixed + want as u64 * per_token <= total {
+    if fixed + bytes(want) <= total {
         return None;
     }
     let free = total.checked_sub(fixed + FIT_SLACK)?;
-    let fit = (free / per_token.max(1)) as usize / 1024 * 1024;
-    (2048..want).contains(&fit).then_some(fit)
+    (2..want.div_ceil(1024)).rev().map(|k| k * 1024).find(|&kv| bytes(kv) <= free)
 }
 
 /// `a` with `--kv-tokens` filled in by [`fit_kv`] when it was not given and the default
@@ -75,12 +75,11 @@ fn with_fitted_kv(a: &LoadArgs, before: u64) -> LoadArgs {
     if a.kv_tokens.is_some() || a.model.is_dir() {
         return a;
     }
-    let (Some((total, _)), Ok(file), Ok(per_token)) =
-        (gpu_total(), std::fs::metadata(&a.model), Model::<QwenGpu>::kv_token_bytes(&a.model, !a.kv_f32))
-    else {
+    let kv_bytes = Model::<QwenGpu>::kv_bytes(&a.model, !a.kv_f32, QwenGpu::window_kv_default(), a.slots + a.snapshots);
+    let (Some((total, _)), Ok(file), Ok(kv_bytes)) = (gpu_total(), std::fs::metadata(&a.model), kv_bytes) else {
         return a;
     };
-    if let Some(kv) = fit_kv(a.kv(), per_token as u64, file.len(), total, before) {
+    if let Some(kv) = fit_kv(a.kv(), |kv| kv_bytes.of(kv), file.len(), total, before) {
         eprintln!(
             "[the default KV cache of {} tokens would not fit in the GPU's memory with the weights: {kv} tokens \
              (--kv-tokens to choose)]",
@@ -262,14 +261,14 @@ mod tests {
     #[test]
     fn a_kv_cache_that_fits_is_left_alone() {
         // 9B: 16 full layers x 2 x 1024 x 2 bytes per token, 5.4 GiB of weights, 32.3 GiB
-        assert_eq!(fit_kv(32768, 131_072, 5 * GIB + GIB / 2, 32 * GIB + GIB / 3, 0), None);
+        assert_eq!(fit_kv(32768, |kv| kv as u64 * 131_072, 5 * GIB + GIB / 2, 32 * GIB + GIB / 3, 0), None);
     }
 
     #[test]
     fn gemma_31b_gets_a_cache_that_fits_with_its_weights() {
         // 60 layers x 2 x 4096 x 2 bytes = 983,040 bytes a token; 17.65 GB of weights
         let (per_token, weights, total) = (983_040u64, 17_651_001_568u64, 34_680_000_000u64);
-        let kv = fit_kv(32768, per_token, weights, total, 100_000_000).unwrap();
+        let kv = fit_kv(32768, |kv| kv as u64 * per_token, weights, total, 100_000_000).unwrap();
         assert_eq!(kv % 1024, 0);
         assert!((8192..32768).contains(&kv), "{kv}");
         // what it takes, the weights and the margins fit, and one more step would not (the slack)
@@ -279,8 +278,27 @@ mod tests {
 
     #[test]
     fn nothing_is_chosen_when_not_even_a_small_cache_fits() {
-        assert_eq!(fit_kv(32768, 983_040, 33 * GIB, 32 * GIB, 0), None);
+        let bytes = |kv: usize| kv as u64 * 983_040;
+        assert_eq!(fit_kv(32768, bytes, 33 * GIB, 32 * GIB, 0), None);
         // (2048 tokens of 31B's would fit in 2 GiB, but the slack leaves less than that)
-        assert_eq!(fit_kv(32768, 983_040, 30 * GIB, 32 * GIB, 0), None);
+        assert_eq!(fit_kv(32768, bytes, 30 * GIB, 32 * GIB, 0), None);
+    }
+
+    #[test]
+    fn a_window_arena_counts_up_to_its_pages() {
+        // Gemma 4 31B with its sliding-window layers apart: 10 layers of 2 x 2048 x 2 bytes
+        // a token, 50 of 2 x 4096 x 2 a position in an arena of 128 pages.
+        let b = opokay_model::KvBytes { per_token: 10 * 8192, window: (50 * 16384, 128) };
+        assert_eq!(b.of(1024), 1024 * (10 * 8192 + 50 * 16384));
+        assert_eq!(b.of(32768), 32768 * 10 * 8192 + 128 * 128 * 50 * 16384);
+        let (weights, total) = (17_651_001_568u64, 34_680_000_000u64);
+        // (16.1 GB at 32768 tokens: with the weights and the margins it does not fit; a
+        // cache with fewer pages than the arena's has all its tokens there, each layer as
+        // wide as its own heads: more tokens than at 983,040 bytes each)
+        let kv = fit_kv(32768, |kv| b.of(kv), weights, total, 0).unwrap();
+        assert!(weights + b.of(kv) + PASS_MARGIN + FIT_SLACK <= total);
+        assert!(weights + b.of(kv + 1024) + PASS_MARGIN + FIT_SLACK > total);
+        let uniform = fit_kv(32768, |kv| kv as u64 * 983_040, weights, total, 0).unwrap();
+        assert!(kv > uniform, "{kv} against {uniform}");
     }
 }

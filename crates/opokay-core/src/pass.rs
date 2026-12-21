@@ -16,18 +16,27 @@ pub struct PassMeta {
     pub pt_off: Vec<u32>,
     /// Page tables of the sequences in the pass, concatenated.
     pub pages: Vec<u32>,
+    /// With an arena of their own for the layers that attend within a sliding window
+    /// ([`crate::KvCache::with_window`]; empty without): the row's slot there, and the
+    /// sequences' page tables there, at the same offsets as `pages` (`pt_off`). A page before
+    /// what a sequence still keeps is not to be read.
+    pub wkv_slot: Vec<u32>,
+    pub wpages: Vec<u32>,
 }
 
 impl PassMeta {
     /// The pass of the rows `rows` alone (in that order), with the same page tables.
     pub fn select(&self, rows: &[usize]) -> PassMeta {
-        let pick = |v: &[u32]| rows.iter().map(|&r| v[r]).collect();
+        // (`wkv_slot` is empty without a window arena)
+        let pick = |v: &[u32]| if v.is_empty() { Vec::new() } else { rows.iter().map(|&r| v[r]).collect() };
         PassMeta {
             ids: pick(&self.ids),
             pos: pick(&self.pos),
             kv_slot: pick(&self.kv_slot),
             pt_off: pick(&self.pt_off),
             pages: self.pages.clone(),
+            wkv_slot: pick(&self.wkv_slot),
+            wpages: self.wpages.clone(),
         }
     }
 

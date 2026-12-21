@@ -125,6 +125,7 @@ fn pass(start: usize, ids: &[u32]) -> Pass {
             pos,
             pt_off: vec![0; n],
             pages: (0..(start + n).div_ceil(PAGE) as u32).collect(),
+            ..PassMeta::default()
         },
         slot: vec![0; n],
         ckpt: false,

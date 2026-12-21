@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use opokay_core::PAGE;
 use opokay_core::gguf::{Gguf, Value as Meta};
 use serde_json::Value;
 
@@ -331,6 +332,21 @@ pub struct Config {
     /// (Gemma 4).
     pub moe: Option<Moe>,
     pub family: Family,
+}
+
+/// Keys before a row's sliding window that a kernel may still read (weighted 0): the prefill
+/// kernels go over the keys in blocks of 32 from a multiple of 32.
+pub const WINDOW_SLACK: usize = 32;
+
+/// The fewest pages of a window arena: a pass of several thousand rows of one sequence fits.
+const MIN_WINDOW_PAGES: usize = 64;
+
+/// The sliding-window layers' arena ([`Config::kv_window`]): its pages, and the positions
+/// before a sequence's end that stay readable in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvWindow {
+    pub pages: usize,
+    pub reach: usize,
 }
 
 impl Config {
@@ -1140,6 +1156,40 @@ impl Config {
             Some(g) => g.kv_layers,
             None => self.layers.iter().filter(|k| **k == LayerKind::Full).count(),
         }
+    }
+
+    /// Arena `i`'s values per position, and whether its layer attends within a sliding window.
+    pub fn kv_arena(&self, i: usize) -> (usize, bool) {
+        match self.gemma() {
+            Some(_) => {
+                let (heads, dim, window) = self.attention_of(i);
+                (heads * dim, window.is_some())
+            }
+            None => (self.kv_dim(), false),
+        }
+    }
+
+    /// Rows of a prefill pass (longer passes for experts: more pairs per expert, so larger
+    /// tiles of them on the GEMM, HISTORY 8.41; a dense model's prefill is no faster past 512).
+    pub fn prefill_chunk(&self) -> usize {
+        if self.moe.is_some() { 2048 } else { 512 }
+    }
+
+    /// The arena of the sliding-window layers' own, for a backend that keeps one
+    /// ([`opokay_core::KvCache::with_window`]): of those layers `seqs` sequences (and
+    /// snapshots) hold only what their next rows read, so it is sized by the sequences and
+    /// not by the positions (`kv_pages`, the other layers' arena, which it never exceeds).
+    /// `None` without such layers.
+    pub fn kv_window(&self, kv_pages: usize, seqs: usize) -> Option<KvWindow> {
+        let g = self.gemma()?;
+        if !g.sliding[..g.kv_layers].contains(&true) {
+            return None;
+        }
+        let reach = g.window + WINDOW_SLACK;
+        // A sequence's reach (and a page being copied from a snapshot), and the rows of the
+        // pass that last appended to it, which it keeps until it is appended to again.
+        let per_seq = reach.div_ceil(PAGE) + 2 + self.prefill_chunk().div_ceil(PAGE) + 1;
+        Some(KvWindow { pages: (seqs.max(1) * per_seq).max(MIN_WINDOW_PAGES).min(kv_pages), reach })
     }
 
     /// Values per position of the KV arena (the widest layer's: Gemma 4's layers differ).

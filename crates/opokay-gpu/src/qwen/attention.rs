@@ -10,9 +10,12 @@ pub(super) struct Prefill<'a> {
     /// The output, and the prepared queries (`QkPrep`'s) it is computed from.
     pub o: &'a Tensor,
     pub qo: &'a Tensor,
-    /// The layer's K and V arenas.
+    /// The layer's K and V arenas, and the rows' slots and page tables in them
+    /// (`MetaBuf::Rows` and `Pages`, or `WRows` and `WPages`).
     pub kc: &'a Buf,
     pub vc: &'a Buf,
+    pub rows: &'a Buf,
+    pub pages: &'a Buf,
     /// Where the gate is read (Qwen3.5's query projection), if the layer has one.
     pub gate: &'a Buf,
     pub gated: bool,
@@ -45,12 +48,11 @@ impl Prefill<'_> {
     /// V's past the sequences' ends is read with probability 0: zeroed, and K's too where
     /// the kernel does not select them away.
     fn zero_tails(&self, g: &mut Gpu, bufs: &[&Buf]) {
-        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
         let runs = g.meta_buf(MetaBuf::QwRuns);
         for c in bufs {
             g.dispatch(
                 ModelKernel::QwVTail,
-                &[c, &rows, &runs, &pages],
+                &[c, self.rows, &runs, self.pages],
                 &[(self.kv_dim / 2) as u32, self.first_key as u32],
                 (self.runs as u32, 1),
             );
@@ -60,7 +62,6 @@ impl Prefill<'_> {
 
 /// Tiles of 32 rows on cooperative matrices.
 pub(super) fn coop(g: &mut Gpu, c: &Prefill, hd: usize) {
-    let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
     let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
     // (the queries in f16, 32 rows per tile; the heads of a tile are dispatched side by side:
     // those of a KV head read the same keys at about the same time)
@@ -70,7 +71,7 @@ pub(super) fn coop(g: &mut Gpu, c: &Prefill, hd: usize) {
     c.zero_tails(g, &[c.vc, c.kc]);
     g.dispatch(
         ModelKernel::QwAttnCoop { hd },
-        &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, &rows, &pages, &tiles, qh.buf()],
+        &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, c.rows, c.pages, &tiles, qh.buf()],
         &c.params(),
         (c.heads as u32, n_tiles),
     );
@@ -79,12 +80,11 @@ pub(super) fn coop(g: &mut Gpu, c: &Prefill, hd: usize) {
 /// The same on Apple's 8x8 simdgroup matrices (the kernel gives the keys that do not count
 /// probability 0 by a select, so only V's tail is zeroed).
 pub(super) fn simdgroup(g: &mut Gpu, c: &Prefill, k: msl::Attn) {
-    let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
     let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
     c.zero_tails(g, &[c.vc]);
     g.dispatch(
         ModelKernel::QwAttnMsl(k),
-        &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, &rows, &pages, &tiles],
+        &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, c.rows, c.pages, &tiles],
         &c.params(),
         (k.head_groups(c.heads) as u32, n_tiles * k.parts() as u32),
     );
@@ -92,11 +92,10 @@ pub(super) fn simdgroup(g: &mut Gpu, c: &Prefill, k: msl::Attn) {
 
 /// Qwen3.5's tiles of rows sharing the keys' loads, in f32.
 pub(super) fn tile(g: &mut Gpu, c: &Prefill, hd: usize, f16: bool) {
-    let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
     let (tiles, n_tiles) = (g.meta_buf(MetaBuf::Tiles), g.pass.tiles as u32);
     g.dispatch(
         ModelKernel::QwAttnTile { hd, f16 },
-        &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, &rows, &pages, &tiles],
+        &[c.o.buf(), c.qo.buf(), c.kc, c.vc, c.gate, c.rows, c.pages, &tiles],
         &c.params()[..4],
         (n_tiles, c.heads as u32),
     );

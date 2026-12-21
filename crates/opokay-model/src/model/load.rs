@@ -535,11 +535,12 @@ impl<B: Backend> Model<B> {
         let slots = opts.slots + opts.snapshots;
         let store = b.new_store(&cfg, kv_pages, slots, 1)?;
         let mut kv = KvCache::new(kv_pages, opts.kv_tokens);
+        if let (true, Some(w)) = (b.windowed_kv(), cfg.kv_window(kv_pages, slots)) {
+            kv = kv.with_window(w.pages, w.reach);
+        }
         // (a DeltaNet state cannot be resumed from the middle of another sequence)
         kv.set_prefix_reuse(false);
-        // (longer passes for experts: more pairs per expert, so larger tiles of them on the
-        // GEMM, HISTORY 8.41; a dense model's prefill is no faster past 512)
-        let chunk = if cfg.moe.is_some() { 2048 } else { 512 };
+        let chunk = cfg.prefill_chunk();
         Ok(Model {
             cfg,
             backend: b,

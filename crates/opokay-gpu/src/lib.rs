@@ -95,16 +95,37 @@ impl Drop for Tensor {
     }
 }
 
-/// Paged KV storage of one model: slot `s` of a layer holds `kv_dim` values at `s * kv_dim`,
-/// as f32 or (`f16`) as f16 pairs packed in u32.
+/// A layer of the KV storage: values per slot, its pages, and whether it is one of the
+/// sliding-window layers' arena (whose pages are numbered apart from the others').
+#[derive(Debug, Clone, Copy)]
+pub struct KvLayer {
+    pub dim: usize,
+    pub pages: usize,
+    pub window: bool,
+}
+
+/// Paged KV storage of one model: slot `s` of a layer holds the layer's `dim` values at
+/// `s * dim`, as f32 or (`f16`) as f16 pairs packed in u32.
 pub struct Kv {
     k: Vec<Buf>,
     v: Vec<Buf>,
-    kv_dim: usize,
+    layers: Vec<KvLayer>,
     f16: bool,
     /// One page of scratch: wgpu (native too, not only WebGPU) rejects a copy within one
     /// buffer, so pages move through it. (Metal could copy directly; one path is simpler.)
     scratch: Buf,
+}
+
+impl Kv {
+    /// Values per slot of `layer`.
+    pub fn dim(&self, layer: usize) -> usize {
+        self.layers[layer].dim
+    }
+
+    /// Whether `layer` is in the sliding-window layers' arena.
+    pub fn windowed(&self, layer: usize) -> bool {
+        self.layers[layer].window
+    }
 }
 
 /// The GPU context: the device and what is recorded on it, the kernels, the buffer pool
@@ -132,7 +153,7 @@ pub struct Gpu {
 #[derive(Default)]
 struct Pass {
     /// Its row metadata (see [`MetaBuf`]); the buffers are reused by later passes.
-    meta: [Option<Buf>; 7],
+    meta: [Option<Buf>; 9],
     /// Token id per row.
     ids: Vec<u32>,
     rows: usize,
@@ -160,6 +181,10 @@ enum MetaBuf {
     QwRuns = 5,
     /// The rows of a `Weight::Lookup` table, decoded on the host.
     Lookup = 6,
+    /// `Rows` and `Pages` for the layers in the sliding-window layers' arena (the slot and
+    /// the page tables there), when the pass has them.
+    WRows = 7,
+    WPages = 8,
 }
 
 impl Gpu {
@@ -435,11 +460,16 @@ impl GpuBackend {
     }
     /// The KV arena: `layers` layers of `pages` pages, `kv_dim` values per slot, in f32 or f16.
     pub fn new_kv(&mut self, layers: usize, kv_dim: usize, pages: usize, f16: bool) -> Result<Kv> {
-        self.g().checked("allocating the KV cache", |g| g.new_kv(layers, kv_dim, pages, f16))
+        self.new_kv_layers(&vec![KvLayer { dim: kv_dim, pages, window: false }; layers], f16)
     }
-    /// Copies page `src` of every layer to page `dst` (copy on write of a shared page).
-    pub fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32) {
-        self.g().copy_page(kv, src, dst)
+    /// The KV arena of layers that differ ([`KvLayer`]), in f32 or f16.
+    pub fn new_kv_layers(&mut self, layers: &[KvLayer], f16: bool) -> Result<Kv> {
+        self.g().checked("allocating the KV cache", |g| g.new_kv(layers, f16))
+    }
+    /// Copies page `src` to page `dst` (copy on write of a shared page) in every layer of
+    /// the arena the page is in (`window`: the sliding-window layers').
+    pub fn copy_page(&mut self, kv: &mut Kv, src: u32, dst: u32, window: bool) {
+        self.g().copy_page(kv, src, dst, window)
     }
     pub fn begin_pass(&mut self, pass: &PassMeta) {
         self.g().begin_pass(pass)

@@ -412,7 +412,7 @@ impl GpuBackend {
             pos: vec![0; ids.len()],
             kv_slot: vec![0; ids.len()],
             pt_off: vec![0; ids.len()],
-            pages: Vec::new(),
+            ..PassMeta::default()
         };
         g.begin_pass(&pass);
         let y = g.embed(&table);
@@ -432,7 +432,7 @@ impl GpuBackend {
             pos: vec![0; ids.len()],
             kv_slot: vec![0; ids.len()],
             pt_off: vec![0; ids.len()],
-            pages: Vec::new(),
+            ..PassMeta::default()
         };
         g.begin_pass(&pass);
         let y = g.embed(&table);

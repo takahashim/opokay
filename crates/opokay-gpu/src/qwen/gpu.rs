@@ -12,7 +12,7 @@ use super::shaders::recurrence_cols;
 use crate::kernels::KernelId;
 use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS, decode_attention};
 use crate::qwen::kernels::ModelKernel;
-use crate::{Buf, GpuBackend, Kv, MetaBuf, Tensor, Weight};
+use crate::{Buf, GpuBackend, Kv, KvLayer, MetaBuf, Tensor, Weight};
 
 /// A GPU context running qwen35 models, with the format its matrices are kept in.
 pub struct QwenGpu {
@@ -30,6 +30,11 @@ pub struct QwenGpu {
     /// device has them (the default; `OPOKAY_ATTN_COOP=0` also turns it off): to compare with
     /// the other kernels.
     pub coop_attention: bool,
+    /// Keep the K and V of layers that attend within a sliding window (Gemma 4's) in an arena
+    /// of their own, sized by the sequences and not by the context, and each layer's slots as
+    /// wide as its own heads (the default; `OPOKAY_KV_WINDOW=0` also turns it off: every
+    /// layer then has the whole context at the widest layer's width). Set before loading.
+    pub window_kv: bool,
     /// Runs in the pass being recorded (`MetaBuf::QwRuns`), and the rows of the longest.
     runs: usize,
     longest_run: usize,
@@ -87,6 +92,11 @@ pub(super) struct Q4Store {
 }
 
 impl QwenGpu {
+    /// What [`QwenGpu::window_kv`] starts as: on, unless `OPOKAY_KV_WINDOW=0`.
+    pub fn window_kv_default() -> bool {
+        std::env::var("OPOKAY_KV_WINDOW").map_or(true, |v| v != "0")
+    }
+
     pub fn new(gpu: GpuBackend, quant: Quant) -> Self {
         QwenGpu {
             gpu,
@@ -94,6 +104,7 @@ impl QwenGpu {
             output_quant: None,
             kv_f16: true,
             coop_attention: true,
+            window_kv: Self::window_kv_default(),
             runs: 0,
             longest_run: 0,
             ckrows: 0,
@@ -269,6 +280,15 @@ impl QwenGpu {
     }
 }
 
+/// The rows' slots and the page tables in `layer`'s arena: the pass's, or those of the
+/// sliding-window layers' arena.
+fn kv_meta(g: &crate::Gpu, kv: &Kv, layer: usize) -> (Buf, Buf) {
+    match kv.windowed(layer) {
+        true => (g.meta_buf(MetaBuf::WRows), g.meta_buf(MetaBuf::WPages)),
+        false => (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages)),
+    }
+}
+
 impl QwenGpu {
     /// [`GemmaOps::attention`], or without `kv` (the layer's K projection, V projection and K
     /// norm) [`GemmaOps::attention_shared`]: the queries attend to what is in `layer`'s arena.
@@ -283,14 +303,14 @@ impl QwenGpu {
     ) -> Tensor {
         let c = &store.cfg;
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
-        let (t, kvd) = (q.rows, c.kv_dim());
+        let (t, kvd) = (q.rows, store.kv.dim(layer));
         let (rope, half) = match (&store.rope_global, global_rope) {
             (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
             _ => (&store.rope, c.rotary_dim / 2),
         };
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
-        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
+        let (rows, pages) = kv_meta(&g, &store.kv, layer);
         let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
         let qo = g.tensor(t, nh * hd);
         // (without K and V of its own, the query heads' workgroups alone: `q` and its norm stand
@@ -327,6 +347,8 @@ impl QwenGpu {
             qo: &qo,
             kc: &kc,
             vc: &vc,
+            rows: &rows,
+            pages: &pages,
             gate: qo.buf(),
             gated: false,
             heads: nh,
@@ -354,7 +376,7 @@ impl QwenGpu {
         let a = g.tuning.apple;
         let dec = decode_attention(&g.caps, &a, hd, nh / nkv, store.kv.f16);
         if dec.is_none() || keys > a.attn_dec_keys {
-            Self::split_attention(&mut g, &o, &qo, &kc, &vc, spec, keys, store.kv.f16, kvd);
+            Self::split_attention(&mut g, &o, &qo, (&kc, &vc, &rows, &pages), spec, keys, store.kv.f16, kvd);
         }
         if let Some(k) = dec {
             g.dispatch(
@@ -377,14 +399,14 @@ impl QwenGpu {
     }
 
     /// Gemma 4's split attention (`GmAttention`, then `GmAttnCombine` when the keys are split)
-    /// of the pass's rows into `o`.
+    /// of the pass's rows into `o`, over the arena `kv`: its K and V, and the rows' slots and
+    /// page tables in it.
     #[allow(clippy::too_many_arguments)]
     fn split_attention(
         g: &mut crate::Gpu,
         o: &Tensor,
         qo: &Tensor,
-        kc: &crate::dev::Buf,
-        vc: &crate::dev::Buf,
+        (kc, vc, rows, pages): (&Buf, &Buf, &Buf, &Buf),
         spec: &AttnSpec,
         keys: usize,
         f16: bool,
@@ -392,7 +414,6 @@ impl QwenGpu {
     ) {
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, scale, .. } = spec;
         let t = qo.rows;
-        let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
         // Split the keys when the rows alone give few workgroups (decode).
         const TARGET_WGS: usize = 256;
         let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, g.tuning.attn_min_span);
@@ -403,7 +424,7 @@ impl QwenGpu {
         };
         g.dispatch(
             ModelKernel::GmAttention { g: nh / nkv, hd, f16 },
-            &[o.buf(), qo.buf(), kc, vc, &rows, &pages, po.buf(), pml.buf()],
+            &[o.buf(), qo.buf(), kc, vc, rows, pages, po.buf(), pml.buf()],
             &[
                 nh as u32,
                 nkv as u32,
@@ -491,7 +512,16 @@ impl QwenOps for QwenGpu {
         let lin = cfg.num_layers() - full;
         let ids = self.layer_kernels(cfg);
         self.gpu.compile_ahead(&ids, "attention and DeltaNet kernels");
-        let kv = self.gpu.new_kv(cfg.kv_arenas(), cfg.kv_dim(), kv_pages, self.kv_f16)?;
+        // (the sliding-window layers in an arena of their own, each layer as wide as its heads)
+        let window = if self.window_kv { cfg.kv_window(kv_pages, slots) } else { None };
+        let layers: Vec<KvLayer> = (0..cfg.kv_arenas())
+            .map(|i| match (cfg.kv_arena(i), &window) {
+                _ if !self.window_kv => KvLayer { dim: cfg.kv_dim(), pages: kv_pages, window: false },
+                ((dim, true), Some(w)) => KvLayer { dim, pages: w.pages, window: true },
+                ((dim, _), _) => KvLayer { dim, pages: kv_pages, window: false },
+            })
+            .collect();
+        let kv = self.gpu.new_kv_layers(&layers, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
         let (conv, rec) = cfg.state_sizes();
         let (conv_bytes, rec_bytes) = ((slots * conv * 4) as u64, (slots * rec * 4) as u64);
@@ -611,8 +641,15 @@ impl QwenOps for QwenGpu {
         }
     }
 
-    fn copy_kv_page(&mut self, store: &mut QwenStore, src: u32, dst: u32) {
-        self.gpu.copy_page(&mut store.kv, src, dst);
+    fn windowed_kv(&self) -> bool {
+        self.window_kv
+    }
+
+    fn copy_kv_page(&mut self, store: &mut QwenStore, src: u32, dst: u32, window: bool) {
+        self.gpu.copy_page(&mut store.kv, src, dst, window);
+        if window {
+            return;
+        }
         if let (Some(q4), Some(q)) = (&store.q4, store.cfg.qwen4()) {
             // (the indexer's keys of the page, and the pooled keys of its groups, through the KV's scratch page)
             let mut g = self.gpu.g();
@@ -832,6 +869,8 @@ impl QwenOps for QwenGpu {
             qo: &qo,
             kc: &kc,
             vc: &vc,
+            rows: &rows,
+            pages: &pages,
             gate: q.buf(),
             gated,
             heads: nh,
@@ -982,7 +1021,7 @@ impl GemmaOps for QwenGpu {
         };
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
-        let rows = g.meta_buf(MetaBuf::Rows);
+        let (rows, _) = kv_meta(&g, &store.kv, layer);
         let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
         let none = g.tensor(1, 1);
         g.dispatch(
@@ -1006,7 +1045,7 @@ impl GemmaOps for QwenGpu {
                 c.rms_norm_eps.to_bits(),
                 rope.1 as u32,
                 store.max_pos as u32,
-                c.kv_dim() as u32,
+                store.kv.dim(layer) as u32,
                 v.is_some() as u32,
             ],
             (nkv as u32, k.rows as u32),
