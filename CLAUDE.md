@@ -51,6 +51,8 @@ GitHub (takahashim/opokay) に公開済みで、タグ `v*` で release.yml が 
   デコード 7%、プリフィル 10〜17% 速い (HISTORY 8.78)。プリフィルの attention は Metal の 8x8 の simdgroup 行列で MSL の
   カーネル (0.8B の 16k で行ごとのカーネルの約 2 倍、mlx-lm の 8 ビットの約 94%。512 と 4k は mlx-lm より速い、HISTORY 8.92、8.93)。
   プリフィルの行列積は half のタイル (llama.cpp と同じ丸め、f32 のタイルより 11% 速い、`--gemm coop` で f32、HISTORY 8.97)。9B は未確認、載るのは 9B まで。
+- Gemma 4 の窓つきの層の KV は別の小さなアリーナ (HISTORY 8.137、DESIGN §3.2): 26B-A4B はトークンあたり 240 KB → 全文の層 20 KB と系列あたり固定 0.73 GB (計算値)。出力のビットは前と同じ (`OPOKAY_KV_WINDOW=0` で前の配置)。`--kv-tokens 131072` も載り、6.4 万トークンまでの文書を 1 回で読める (4.9 万のプロンプトでプリフィル 377 tok/s、生成 16.6 tok/s)。公開の PDF 3 件の review は `--parallel 3` で 899 → 700 秒、1 回で読む既定の分け方と合わせて 663 秒。`scripts/docs.sh` の gemma4-26b の設定 (KV 32768、24,000 トークンずつ、1 件ずつ) はまだ前のまま (ユーザーの判断待ち)。
+- 8.112 のプリフィルの残り 3 件を試した (HISTORY 8.138): 効いたのは同じ入力の積の丸めの共有 (`matmul_many`、E4B と 35B-A3B で 1〜1.6%) だけ。attention の先読みと、エキスパートの 64 行のタイルは効かず入れていない。
 - Gemma 4 E4B (google の QAT Q4_0、5.15 GB) も CPU と GPU で動く (HISTORY 8.94): 密な FFN、層ごとの入力、KV の共有 (後ろの 18 層は
   前の層の KV を読む)。greedy が llama.cpp と一字一句同じ (HISTORY 8.95)。M2 でプリフィルは llama.cpp より速い (512 で 542〜552 対
   531〜537 tok/s、4,096 で 532〜538 対 447〜466、HISTORY 8.99)、デコードは 89% (1 トークン 42.1 対 37.3 ms、HISTORY 8.97)。26B-A4B はこの Mac に
@@ -74,7 +76,7 @@ cargo build --release -p opokay && ./target/release/opokay serve MODEL.gguf   # 
 # (summarize / review に --log RUNS.jsonl: 応答ごとのトークン数と秒数を追記、--parallel N: 部分と文書を N 個並べて生成、
 #  --mtp 27B.gguf: 27B の MTP の投機 (lmstudio の 27B の GGUF に MTP 層が入っているので同じファイルを渡す。生成中が 3 系列までなら効く)
 scripts/docs.sh run DIR summary|review|both MODEL [--tag T] [-- OPTS]   # DIR/pdf の文書を、モデルの名前 (scripts/docs.sh models) ごとに DIR/out/MODEL/TASK へ (出来ているものは飛ばす、GPU は順番待ち)
-./target/release/opokay chat MODEL --file BOOK.pdf   # 文書について対話 (本文をシステムプロンプトに。Gemma は KV 32768 を超えると遅いので約 2.4 万トークンまでの本、長い本は 35B-A3B)
+./target/release/opokay chat MODEL --file BOOK.pdf   # 文書について対話 (本文をシステムプロンプトに。Gemma 4 も `--kv-tokens` を上げれば長い本を読める、HISTORY 8.137)
 ./target/release/opokay ocr SCAN.pdf   # スキャンの PDF を ocr/STEM.txt に (NDL OCR-Lite のモデルを tract で、CPU。文字のない PDF は summarize などでも自動で)
 scripts/docs.sh ocr DIR      # DIR/pdf のスキャンの PDF を opokay ocr で DIR/pdf/ocr/STEM.txt に (run も先に行う。opokay はこれを PDF の代わりに読む)
 cargo test --release -p opokay-ocr --test ndl_samples -- --ignored   # NDL OCR-Lite の見本の PNG で Python 版と同じか
@@ -88,7 +90,7 @@ cargo test --workspace                                   # 速いテスト (gold
 cargo test --release -p opokay-model -- --ignored --nocapture   # HF との一致 (0.8B、約 20 秒)
 OPOKAY_REQUIRE_GOLDEN=1 cargo test --release -p opokay-model --test tokenizer
 cargo test --release -p opokay-gpu -- --ignored --test-threads 1   # GPU のテスト (カーネル単体と qwen の GPU 対 CPU、0.8B)
-OPOKAY_QWEN35=MODEL cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture
+OPOKAY_QWEN35=MODEL cargo test --release -p opokay-gpu --test qwen_vs_cpu -- --ignored --nocapture   # (Gemma 4 なら window_arena_matches_the_whole_context が窓のアリーナと前の配置のビットを比べる)
 cargo run --release -p opokay-gpu --example qwen_timing -- MODEL [TOKENS] [--f32] [--gemm int8] [--steps N]   # GPU の速さ (--steps 0 でプリフィルだけ)
 GEMV_ROWS=1,2,4,8,16 cargo test --release -p opokay-gpu --test kernels gemv_single_timing -- --ignored --nocapture   # 行列 1 つの 16 行までのパスの時間 (gemm_coop_timing は 512 行)
 cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors   # MTP の投機と普通の greedy の比較
