@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use opokay_core::{PAGE, TensorRef, page};
 use rayon::prelude::*;
 
-use crate::backend::{Act, AttnSpec, DeltaNetWeights, GemmaOps, MoeWeights, Pass, QwenOps};
+use crate::backend::{Act, AttnSpec, DeltaNetWeights, GemmaOps, MoeWeights, Pass, Qkv, QwenOps};
 use crate::config::{Config, DeltaNet};
 use crate::ops::{Mat, dot, gelu, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
 
@@ -459,19 +459,16 @@ impl QwenOps for Cpu {
         store: &mut Store,
         full: usize,
         first_key: usize,
-        q_all: &Tensor,
-        k_all: &Tensor,
-        v_all: &Tensor,
-        q_norm: Option<&Weight>,
-        k_norm: Option<&Weight>,
+        &Qkv { q: q_all, k: k_all, v: v_all, norms }: &Qkv<Tensor, Weight>,
     ) -> Tensor {
         let c = &store.cfg;
         let (nh, nkv, hd, eps) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rms_norm_eps);
         let (t, kv_dim, meta) = (q_all.rows, nkv * hd, &self.pass.meta);
-        let (q_norm, k_norm) = (q_norm.map(Weight::vec), k_norm.map(Weight::vec));
+        let (q_norm, k_norm) = norms.map(|(q, k)| (q.vec(), k.vec())).unzip();
         // (a gate after each head's query, or none)
-        let gated = q_all.cols == nh * 2 * hd;
+        let gated = c.gated_attention();
         let qw = if gated { 2 * hd } else { hd };
+        assert_eq!(q_all.cols, nh * qw, "the width of the queries");
 
         let half = c.rotary_dim / 2;
         let need = (meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1) * kv_dim;

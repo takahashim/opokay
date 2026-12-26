@@ -36,7 +36,7 @@ fn main() {
                     let runs = vec![0u32, rows as u32, 0, 0];
                     let scale = 1.0 / (hd as f32).sqrt();
                     let r = rows;
-                    let src = attention_with(g, hd, false, r, sg, scalar);
+                    let src = attention_with(g, hd, false, r, sg, scalar, 256);
                     let data = vec![
                         fbytes(&vec![f32::NAN; rows * nh * hd]),
                         fbytes(&q),

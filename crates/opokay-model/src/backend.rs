@@ -70,6 +70,17 @@ pub struct AttnSpec {
     pub scale: f32,
 }
 
+/// The projections an attention layer computes from ([`QwenOps::gated_attention`]): `q` `[rows,
+/// heads * 2 * head_dim]` (per head the query, then its gate) where the model's attention is gated
+/// ([`Config::gated_attention`]) and `[rows, heads * head_dim]` where not, `k` and `v` `[rows,
+/// kv_heads * head_dim]`; and the weights that norm q and k, or `None` to leave both as they are.
+pub struct Qkv<'a, T, W> {
+    pub q: &'a T,
+    pub k: &'a T,
+    pub v: &'a T,
+    pub norms: Option<(&'a W, &'a W)>,
+}
+
 /// The routed experts of a mixture-of-experts layer (`crate::config::Moe`).
 pub struct MoeWeights<W> {
     /// `[experts + 1, hidden]`: the router's rows, then the shared expert's gate (`[experts,
@@ -235,25 +246,17 @@ pub trait QwenOps {
         w: &DeltaNetWeights<Self::Weight>,
     ) -> Self::Tensor;
 
-    /// Attention layer `full` (counting full-attention layers only) from its projections: `q`
-    /// `[rows, heads * 2 * head_dim]` (per head the query, then its gate; qwen35) or, without a
-    /// gate, `[rows, heads * head_dim]` (Qwen2), `k` and `v` `[rows, kv_heads * head_dim]`.
-    /// Normalises q and k with their weights (`None`: left as they are), rotates them, writes
-    /// the rows' K and V to the arena, attends causally to the keys at positions `first_key..`,
-    /// and returns the output (times `sigmoid(gate)` with a gate) `[rows, heads * head_dim]`,
-    /// the input of the output projection. (`first_key` is 0 but for the MTP head, which has no
-    /// key at position 0.)
-    #[allow(clippy::too_many_arguments)]
+    /// Attention layer `full` (counting full-attention layers only) from its projections. Normalises
+    /// q and k, rotates them, writes the rows' K and V to the arena, attends causally to the keys
+    /// at positions `first_key..`, and returns the output (times `sigmoid(gate)` with a gate)
+    /// `[rows, heads * head_dim]`, the input of the output projection. (`first_key` is 0 but for
+    /// the MTP head, which has no key at position 0.)
     fn gated_attention(
         &mut self,
         store: &mut Self::Store,
         full: usize,
         first_key: usize,
-        q: &Self::Tensor,
-        k: &Self::Tensor,
-        v: &Self::Tensor,
-        q_norm: Option<&Self::Weight>,
-        k_norm: Option<&Self::Weight>,
+        qkv: &Qkv<Self::Tensor, Self::Weight>,
     ) -> Self::Tensor;
 
     /// Row `r` of `x` times the rows `ids[r c .. (r + 1) c]` of `w` (`c = ids.len() / rows`),
@@ -478,16 +481,11 @@ pub trait Qwen4Ops: QwenOps {
     /// [`QwenOps::gated_attention`] where each query attends only to the keys its indexer picks:
     /// `iqk` is `[rows, (heads + 1) * dim]` (the layer's input times the indexer's `qk`). The
     /// rows' raw indexer keys are kept with their K and V.
-    #[allow(clippy::too_many_arguments)]
     fn indexed_attention(
         &mut self,
         _store: &mut Self::Store,
         _full: usize,
-        _q: &Self::Tensor,
-        _k: &Self::Tensor,
-        _v: &Self::Tensor,
-        _q_norm: &Self::Weight,
-        _k_norm: &Self::Weight,
+        _qkv: &Qkv<Self::Tensor, Self::Weight>,
         _idx: &IndexerWeights<Self::Weight>,
         _iqk: &Self::Tensor,
     ) -> Self::Tensor {

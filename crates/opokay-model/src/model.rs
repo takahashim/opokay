@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{AttnSpec, Backend, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass};
+use crate::backend::{AttnSpec, Backend, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, Qkv};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
@@ -746,7 +746,12 @@ impl<B: Backend> Model<B> {
         b.add_assign(&mut y, &yh);
         let n1 = b.rmsnorm(&y, &m.in_norm, eps);
         let [q, k, v] = products(b, &n1, [&m.q, &m.k, &m.v]);
-        let att = b.gated_attention(&mut self.store, self.mtp_full, 1, &q, &k, &v, Some(&m.q_norm), Some(&m.k_norm));
+        let att = b.gated_attention(
+            &mut self.store,
+            self.mtp_full,
+            1,
+            &Qkv { q: &q, k: &k, v: &v, norms: Some((&m.q_norm, &m.k_norm)) },
+        );
         let a = b.matmul(&att, &m.o);
         let n2 = b.add_rmsnorm(&mut y, &a, &m.post_norm, eps);
         let act = b.matmul_glu(&n2, &m.gate_up);
@@ -1218,8 +1223,8 @@ impl<B: Backend> Model<B> {
                             b.add_bias(&mut k, kb);
                             b.add_bias(&mut v, vb);
                         }
-                        let att =
-                            b.gated_attention(&mut self.store, full, 0, &q, &k, &v, q_norm.as_ref(), k_norm.as_ref());
+                        let norms = q_norm.as_ref().zip(k_norm.as_ref());
+                        let att = b.gated_attention(&mut self.store, full, 0, &Qkv { q: &q, k: &k, v: &v, norms });
                         full += 1;
                         b.matmul(&att, o)
                     }

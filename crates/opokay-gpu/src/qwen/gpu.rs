@@ -1,20 +1,22 @@
 //! [`QwenGpu`]: `opokay_model::QwenOps` with the shared kernels (matrix products, norms,
-//! embedding) and those of `shaders` (the Gated DeltaNet and the gated attention).
+//! embedding) and those of `shaders` (the Gated DeltaNet and the attention, gated or plain).
+//! Gemma 4's and Qwen4's operations are in `gemma` and `qwen4`.
 
 use anyhow::{Result, ensure};
 use opokay_core::{PAGE, Quant, TensorRef};
-use opokay_model::{
-    Act, AttnSpec, Config, DeltaNetWeights, GemmaOps, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
-};
+use opokay_model::{Act, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, Qkv, QwenOps, VOrder};
 
-use super::attention::{self, Prefill};
+use super::attention::{KeySplit, Prefill};
+use super::key_split::target_wgs;
 use super::shaders::recurrence_cols;
+use super::store::QwenStore;
 use crate::kernels::KernelId;
-use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS, decode_attention};
+use crate::plan::{AttentionCase, AttentionFamily, TILE_MIN_ROWS, decode_attention};
 use crate::qwen::kernels::ModelKernel;
-use crate::{Buf, GpuBackend, Kv, KvLayer, MetaBuf, Tensor, Weight};
+use crate::{Buf, GpuBackend, KvLayer, MetaBuf, Tensor, Weight};
 
-/// A GPU context running qwen35 models, with the format its matrices are kept in.
+/// A GPU context running the models of `opokay_model` (named for the first, Qwen3.5; Qwen2, Llama,
+/// Gemma 4 and Qwen4 run on it too), with the format its matrices are kept in.
 pub struct QwenGpu {
     pub gpu: GpuBackend,
     /// How matrices are stored (`Quant::Bf16` keeps a checkpoint lossless, `Quant::Auto`
@@ -35,62 +37,33 @@ pub struct QwenGpu {
     /// wide as its own heads (the default; `OPOKAY_KV_WINDOW=0` also turns it off: every
     /// layer then has the whole context at the widest layer's width). Set before loading.
     pub window_kv: bool,
-    /// Runs in the pass being recorded (`MetaBuf::QwRuns`), and the rows of the longest.
-    runs: usize,
-    longest_run: usize,
-    /// Rows of the pass whose state is kept (`Pass::ckpt`).
-    pub(super) ckrows: usize,
-    /// The pass being recorded: its token ids and positions, and its runs `(first row, rows,
-    /// state slot)` (Qwen4's PLE layer and indexer read them on the host).
-    pub(super) pass_ids: Vec<u32>,
-    pub(super) pass_pos: Vec<u32>,
-    pub(super) run_list: Vec<(usize, usize, u32)>,
+    /// The pass being recorded.
+    pub(super) pass: PassState,
 }
 
-/// A model's sequence state on the GPU.
-pub struct QwenStore {
-    pub(super) cfg: Config,
-    pub(super) kv: Kv,
-    /// Per DeltaNet layer: `[slot][conv_dim][kernel - 1]` and `[slot][v_heads][k_dim][v_dim]`.
-    conv: Vec<Buf>,
-    rec: Vec<Buf>,
-    /// `[cos | sin][max_pos][rotary_dim / 2]`
-    pub(super) rope: Buf,
-    /// Gemma 4's global layers': `[cos | sin][max_pos][global_head_dim / 2]`.
-    rope_global: Option<Buf>,
-    /// An EAGLE-3 draft head's, shaped as `rope`.
-    rope_draft: Option<Buf>,
-    /// One slot's recurrent state: slots move through it (wgpu rejects a copy within one
-    /// buffer).
-    scratch: Buf,
-    /// Per DeltaNet layer: the states after the first `MAX_CHECKPOINTS` rows of the last
-    /// pass with `Pass::ckpt`, `[row][conv_dim][kernel - 1]` and `[row][v_heads][k][v]`.
-    ck_conv: Vec<Buf>,
-    ck_rec: Vec<Buf>,
-    /// The runs a pass with checkpoints may have (`MAX_CHECKPOINTS` rows each).
-    ck_runs: usize,
-    pub(super) max_pos: usize,
-    /// Qwen4's state beyond the DeltaNet's and the KV's.
-    pub(super) q4: Option<Q4Store>,
+/// Rows `first .. first + rows` of a pass: consecutive ones of the sequence in state slot `slot`.
+pub(super) struct Run {
+    pub first: usize,
+    pub rows: usize,
+    pub slot: u32,
 }
 
-/// Qwen4's sequence state on the GPU.
-pub(super) struct Q4Store {
-    /// Per attention layer: the raw keys of the indexer by arena slot, `[slot][idx_dim]`, and
-    /// the keys pooled from each group of `ratio` positions, `[slot / ratio][idx_dim]` (at the
-    /// group's first position's slot).
-    pub ik: Vec<Buf>,
-    pub pk: Vec<Buf>,
-    /// The PLE layer's convolution state, `[slot][(kernel - 1) * ngram][hc * hidden]`.
-    pub ple_conv: Option<Buf>,
-    /// The last `ngram - 1` token ids of each slot's sequence (the segment end's id before the
-    /// first), kept on the host: the PLE layer hashes them into table rows there.
-    pub ple_ids: Vec<Vec<u32>>,
-    /// `[run * MAX_CHECKPOINTS + row][(kernel - 1) * ngram][hc * hidden]`: the convolution state
-    /// after the first rows of the runs of the last pass with checkpoints, and (on the host)
-    /// the ids.
-    pub ple_ck: Option<Buf>,
-    pub ple_ids_ck: Vec<Vec<u32>>,
+/// What the layers read of the pass being recorded on the host ([`QwenOps::begin_pass`] sets it).
+#[derive(Default)]
+pub(super) struct PassState {
+    /// The rows' token ids and positions (Qwen4's PLE layer and indexer read them).
+    pub ids: Vec<u32>,
+    pub pos: Vec<u32>,
+    /// As in `MetaBuf::QwRuns`.
+    pub runs: Vec<Run>,
+    /// Rows of each run whose state is kept (`Pass::ckpt`).
+    pub ckrows: usize,
+}
+
+impl PassState {
+    fn longest_run(&self) -> usize {
+        self.runs.iter().map(|r| r.rows).max().unwrap_or(0)
+    }
 }
 
 impl QwenGpu {
@@ -107,34 +80,9 @@ impl QwenGpu {
             kv_f16: true,
             coop_attention: true,
             window_kv: Self::window_kv_default(),
-            runs: 0,
-            longest_run: 0,
-            ckrows: 0,
-            pass_ids: Vec::new(),
-            pass_pos: Vec::new(),
-            run_list: Vec::new(),
+            pass: PassState::default(),
         }
     }
-}
-
-/// The RoPE table of `cfg` for positions `< max_pos`, computed as the CPU reference does.
-fn rope_table(cfg: &Config, max_pos: usize) -> Vec<f32> {
-    rope_table_of(&cfg.inv_freq(), max_pos)
-}
-
-/// `[cos | sin][max_pos][frequencies]` of `inv_freq`.
-fn rope_table_of(inv_freq: &[f32], max_pos: usize) -> Vec<f32> {
-    let half = inv_freq.len();
-    let mut tab = vec![0f32; 2 * max_pos * half];
-    let (cos, sin) = tab.split_at_mut(max_pos * half);
-    for pos in 0..max_pos {
-        for (i, &f) in inv_freq.iter().enumerate() {
-            let ang = pos as f32 * f;
-            cos[pos * half + i] = (ang as f64).cos() as f32;
-            sin[pos * half + i] = (ang as f64).sin() as f32;
-        }
-    }
-    tab
 }
 
 pub(super) fn vector(w: &Weight) -> &Buf {
@@ -146,70 +94,39 @@ pub(super) fn vector(w: &Weight) -> &Buf {
 
 /// The queries' norm and RoPE, and the row's K and V (normed, rotated) into the KV arena of
 /// attention layer `full`: returns the queries `[rows, heads * head_dim]`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn qk_prep(
-    g: &mut crate::Gpu,
-    store: &QwenStore,
-    full: usize,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    q_norm: Option<&Weight>,
-    k_norm: Option<&Weight>,
-) -> Tensor {
+pub(super) fn qk_prep(g: &mut crate::Gpu, store: &QwenStore, full: usize, qkv: &Qkv<Tensor, Weight>) -> Tensor {
     let c = &store.cfg;
+    let &Qkv { q, k, v, norms } = qkv;
     let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
-    // (each head's query and gate, or the query alone: Qwen2's, with no q / k norms)
-    let gated = q.cols == nh * 2 * hd;
-    let plain = q_norm.is_none();
+    // (each head's query and gate, or the query alone)
+    let qw = if c.gated_attention() { 2 } else { 1 };
+    assert_eq!(q.cols, nh * qw * hd, "the width of the queries");
+    let (q_norm, k_norm) = norms.map_or((q.buf(), q.buf()), |(q, k)| (vector(q), vector(k)));
     let rows = g.meta_buf(MetaBuf::Rows);
     let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
-    let rope = store.rope_draft.as_ref().filter(|_| c.is_draft_layer(full)).unwrap_or(&store.rope);
+    let rope = store.rope_for(full, false);
     let qo = g.tensor(t, nh * hd);
     g.dispatch(
         ModelKernel::QwQkPrep { f16: store.kv.f16 },
-        &[
-            qo.buf(),
-            &kc,
-            &vc,
-            q.buf(),
-            k.buf(),
-            v.buf(),
-            q_norm.map_or(q.buf(), vector),
-            k_norm.map_or(q.buf(), vector),
-            rope,
-            &rows,
-        ],
+        &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.buf(), q_norm, k_norm, &rope.buf, &rows],
         &[
             nh as u32,
             nkv as u32,
             hd as u32,
             c.rms_norm_eps.to_bits(),
-            (c.rotary_dim / 2) as u32,
+            rope.half as u32,
             store.max_pos as u32,
-            plain as u32,
-            if gated { 2 } else { 1 },
+            norms.is_none() as u32,
+            qw as u32,
         ],
         ((nh + nkv) as u32, t as u32),
     );
     qo
 }
 
-/// The split of a pass's `keys` (its longest row's) for the split attention: `(splits, keys
-/// per split)`. Passes of decode rows (up to `TILE_MIN_ROWS`) give 0 keys per split: each row
-/// takes its own span in the kernel (`row_span`), the one it has alone, so that its splits and
-/// its rounding do not depend on the other rows (HISTORY 8.54); `splits` is then the longest
-/// row's. Longer passes take fewer splits as they have more rows.
-fn split_keys(keys: usize, nkv: usize, t: usize, target_wgs: usize, min_span: usize) -> (usize, usize) {
-    let nsplit = target_wgs.div_ceil(nkv * if t <= TILE_MIN_ROWS { 1 } else { t }).min(keys.div_ceil(min_span)).max(1);
-    let span = keys.div_ceil(nsplit).next_multiple_of(32);
-    let nsplit = keys.div_ceil(span);
-    if t <= TILE_MIN_ROWS { (nsplit, 0) } else { (nsplit, span) }
-}
-
 impl QwenGpu {
     /// The kernels the layers of `cfg` take besides the matrix products, in passes of any size
-    /// (as `attention` and `gated_attention` choose them).
+    /// (as the attentions choose them).
     fn layer_kernels(&self, cfg: &Config) -> Vec<KernelId> {
         let f16 = self.kv_f16;
         let (caps, tuning) = {
@@ -217,22 +134,11 @@ impl QwenGpu {
             (g.caps.clone(), g.tuning.clone())
         };
         let apple = tuning.apple;
-        // (the kernel a long pass takes, for a layer of head size `hd`, `g` query heads per KV head)
+        // (the kernels of a long pass, for a layer of head size `hd`, `g` query heads per KV head)
         let prefill = |family, hd, g| {
             AttentionCase { family, rows: TILE_MIN_ROWS + 1, hd, g, kv_f16: f16, matrices: self.coop_attention }
                 .plan(&caps, &tuning)
-        };
-        let add_prefill = |plan: AttentionPlan, hd: usize, add: &mut dyn FnMut(KernelId)| match plan {
-            AttentionPlan::Coop => {
-                add(ModelKernel::QwVTail.into());
-                add(ModelKernel::QwAttnCoop { hd }.into());
-            }
-            AttentionPlan::Msl(k) => {
-                add(ModelKernel::QwVTail.into());
-                add(ModelKernel::QwAttnMsl(k).into());
-            }
-            AttentionPlan::Tile => add(ModelKernel::QwAttnTile { hd, f16 }.into()),
-            AttentionPlan::Split => {}
+                .prefill_kernels(hd, f16)
         };
         let mut ids = Vec::new();
         let mut add = |id: KernelId| {
@@ -252,7 +158,7 @@ impl QwenGpu {
                 add(ModelKernel::GmAttention { g: cfg.num_heads / nkv, hd, f16 }.into());
                 add(ModelKernel::GmAttnCombine.into());
                 let g = cfg.num_heads / nkv;
-                add_prefill(prefill(AttentionFamily::Gemma, hd, g), hd, &mut add);
+                prefill(AttentionFamily::Gemma, hd, g).into_iter().for_each(|k| add(k.into()));
                 if let Some(k) = decode_attention(&caps, &apple, hd, g, f16) {
                     add(ModelKernel::GmAttnDec(k).into());
                 }
@@ -265,7 +171,8 @@ impl QwenGpu {
                 add(ModelKernel::QwAttention { g, hd, f16, r, sg }.into());
             }
             add(ModelKernel::QwAttnCombine.into());
-            add_prefill(prefill(AttentionFamily::Qwen35 { gated: true }, hd, g), hd, &mut add);
+            let family = AttentionFamily::Qwen35 { gated: cfg.gated_attention() };
+            prefill(family, hd, g).into_iter().for_each(|k| add(k.into()));
             if cfg.layers.contains(&LayerKind::Linear) {
                 for id in [
                     ModelKernel::QwConv,
@@ -278,176 +185,9 @@ impl QwenGpu {
                     add(id.into());
                 }
             }
+            super::qwen4::layer_kernels(cfg, f16).into_iter().for_each(|k| add(k.into()));
         }
         ids
-    }
-}
-
-/// The rows' slots and the page tables in `layer`'s arena: the pass's, or those of the
-/// sliding-window layers' arena.
-fn kv_meta(g: &crate::Gpu, kv: &Kv, layer: usize) -> (Buf, Buf) {
-    match kv.windowed(layer) {
-        true => (g.meta_buf(MetaBuf::WRows), g.meta_buf(MetaBuf::WPages)),
-        false => (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages)),
-    }
-}
-
-impl QwenGpu {
-    /// [`GemmaOps::attention`], or without `kv` (the layer's K projection, V projection and K
-    /// norm) [`GemmaOps::attention_shared`]: the queries attend to what is in `layer`'s arena.
-    fn attend(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        q: &Tensor,
-        q_norm: &Weight,
-        kv: Option<(&Tensor, Option<&Tensor>, &Weight)>,
-    ) -> Tensor {
-        let c = &store.cfg;
-        let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
-        let (t, kvd) = (q.rows, store.kv.dim(layer));
-        let (rope, half) = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
-            _ => (&store.rope, c.rotary_dim / 2),
-        };
-        let mut g = self.gpu.g();
-        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
-        let (rows, pages) = kv_meta(&g, &store.kv, layer);
-        let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
-        let qo = g.tensor(t, nh * hd);
-        // (without K and V of its own, the query heads' workgroups alone: `q` and its norm stand
-        // in at the bindings of the K and V the kernel then does not read)
-        let (k, v, k_norm) = kv.map_or((q, None, q_norm), |(k, v, k_norm)| (k, v, k_norm));
-        g.dispatch(
-            ModelKernel::GmPrep { f16: store.kv.f16 },
-            &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.unwrap_or(k).buf(), vector(q_norm), vector(k_norm), rope, &rows],
-            &[
-                nh as u32,
-                nkv as u32,
-                hd as u32,
-                c.rms_norm_eps.to_bits(),
-                half as u32,
-                store.max_pos as u32,
-                kvd as u32,
-                v.is_some() as u32,
-            ],
-            ((nh + if kv.is_some() { nkv } else { 0 }) as u32, t as u32),
-        );
-        let o = g.tensor(t, nh * hd);
-        // Prefill passes on matrix units (Qwen's kernels without the gate, within the window);
-        // the rest split the keys.
-        let case = AttentionCase {
-            family: AttentionFamily::Gemma,
-            rows: t,
-            hd,
-            g: nh / nkv,
-            kv_f16: store.kv.f16,
-            matrices: self.coop_attention,
-        };
-        let call = Prefill {
-            o: &o,
-            qo: &qo,
-            kc: &kc,
-            vc: &vc,
-            rows: &rows,
-            pages: &pages,
-            gate: qo.buf(),
-            gated: false,
-            heads: nh,
-            kv_heads: nkv,
-            kv_dim: kvd,
-            first_key: 0,
-            window: window.unwrap_or(0),
-            scale,
-            runs: self.runs,
-        };
-        match case.plan(&g.caps, &g.tuning) {
-            AttentionPlan::Coop => {
-                attention::coop(&mut g, &call, hd);
-                return o;
-            }
-            AttentionPlan::Msl(k) => {
-                attention::simdgroup(&mut g, &call, k);
-                return o;
-            }
-            AttentionPlan::Tile | AttentionPlan::Split => {}
-        }
-        // Apple GPUs: the rows that see few keys on `msl::decode`, the others (if any) on the
-        // split kernel, dispatched first (HISTORY 8.103).
-        let keys = (g.pass.max_pos + 1).min(window.unwrap_or(usize::MAX));
-        let a = g.tuning.apple;
-        let dec = decode_attention(&g.caps, &a, hd, nh / nkv, store.kv.f16);
-        if dec.is_none() || keys > a.attn_dec_keys {
-            Self::split_attention(&mut g, &o, &qo, (&kc, &vc, &rows, &pages), spec, keys, store.kv.f16, kvd);
-        }
-        if let Some(k) = dec {
-            g.dispatch(
-                ModelKernel::GmAttnDec(k),
-                &[o.buf(), qo.buf(), &kc, &vc, &rows, &pages],
-                &[
-                    nh as u32,
-                    nkv as u32,
-                    a.attn_dec_keys as u32,
-                    scale.to_bits(),
-                    0,
-                    0,
-                    window.unwrap_or(0) as u32,
-                    kvd as u32,
-                ],
-                ((nh / k.gt) as u32, t as u32),
-            );
-        }
-        o
-    }
-
-    /// Gemma 4's split attention (`GmAttention`, then `GmAttnCombine` when the keys are split)
-    /// of the pass's rows into `o`, over the arena `kv`: its K and V, and the rows' slots and
-    /// page tables in it.
-    #[allow(clippy::too_many_arguments)]
-    fn split_attention(
-        g: &mut crate::Gpu,
-        o: &Tensor,
-        qo: &Tensor,
-        (kc, vc, rows, pages): (&Buf, &Buf, &Buf, &Buf),
-        spec: &AttnSpec,
-        keys: usize,
-        f16: bool,
-        kvd: usize,
-    ) {
-        let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, scale, .. } = spec;
-        let t = qo.rows;
-        // Split the keys when the rows alone give few workgroups (decode).
-        const TARGET_WGS: usize = 256;
-        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, g.tuning.attn_min_span);
-        let (po, pml) = if nsplit > 1 {
-            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
-        } else {
-            (g.tensor(1, 1), g.tensor(1, 1))
-        };
-        g.dispatch(
-            ModelKernel::GmAttention { g: nh / nkv, hd, f16 },
-            &[o.buf(), qo.buf(), kc, vc, rows, pages, po.buf(), pml.buf()],
-            &[
-                nh as u32,
-                nkv as u32,
-                nsplit as u32,
-                scale.to_bits(),
-                span as u32,
-                0,
-                window.unwrap_or(0) as u32,
-                kvd as u32,
-            ],
-            ((nkv * nsplit) as u32, t as u32),
-        );
-        if nsplit > 1 {
-            g.dispatch(
-                ModelKernel::GmAttnCombine,
-                &[o.buf(), po.buf(), pml.buf()],
-                &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
-                (nh as u32, t as u32),
-            );
-        }
     }
 }
 
@@ -511,8 +251,14 @@ impl QwenOps for QwenGpu {
         if let Some(d) = cfg.deltanet() {
             ensure!(d.k_dim == 128 && d.v_dim == 128, "the recurrence is written for 128x128 states");
         }
-        let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
-        let lin = cfg.num_layers() - full;
+        if let Some(q) = cfg.qwen4() {
+            ensure!(
+                q.idx_heads <= 4 && q.idx_dim <= 256,
+                "the indexer's kernels are for at most 4 heads of at most 256, not {} of {}",
+                q.idx_heads,
+                q.idx_dim
+            );
+        }
         let ids = self.layer_kernels(cfg);
         self.gpu.compile_ahead(&ids, "attention and DeltaNet kernels");
         // (the sliding-window layers in an arena of their own, each layer as wide as its heads)
@@ -526,126 +272,21 @@ impl QwenOps for QwenGpu {
             .collect();
         let kv = self.gpu.new_kv_layers(&layers, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
-        let (conv, rec) = cfg.state_sizes();
-        let (conv_bytes, rec_bytes) = ((slots * conv * 4) as u64, (slots * rec * 4) as u64);
-        let tab = rope_table(cfg, max_pos);
-        let tab_global = cfg.gemma().map(|gm| {
-            let d = gm.global_head_dim as f32;
-            let inv: Vec<f32> = (0..gm.global_head_dim / 2)
-                .map(|i| 1.0 / ((gm.global_rope_theta as f32).powf(2.0 * i as f32 / d) * gm.rope_factors[i]))
-                .collect();
-            rope_table_of(&inv, max_pos)
-        });
         self.gpu.g().checked("allocating the sequence state", |g| {
-            let conv = (0..lin).map(|_| g.rec.dev.storage("conv-state", conv_bytes)).collect();
-            let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
-            let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
-            let rope_global = tab_global.as_ref().map(|t| g.rec.dev.upload("rope-global", bytemuck::cast_slice(t)));
-            let rope_draft = cfg
-                .draft_inv_freq()
-                .map(|f| g.rec.dev.upload("rope-draft", bytemuck::cast_slice(&rope_table_of(f, max_pos))));
-            // (a buffer of a few bytes without DeltaNet layers)
-            let scratch = g.rec.dev.storage("slot-scratch", (rec_bytes / slots as u64).max(16));
-            let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
-            let ck_conv =
-                (0..lin).map(|_| g.rec.dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
-            let ck_rec =
-                (0..lin).map(|_| g.rec.dev.storage("deltanet-checkpoints", rec_bytes / slots as u64 * n)).collect();
-            let ck_runs = ck_runs.max(1);
-            let q4 = cfg.qwen4().map(|q| {
-                let (arena, nfull) = (max_pos as u64, cfg.kv_arenas());
-                let ik = (0..nfull).map(|_| g.rec.dev.storage("indexer-keys", arena * q.idx_dim as u64 * 4)).collect();
-                let pk = (0..nfull)
-                    .map(|_| g.rec.dev.storage("indexer-pooled", (arena / q.ratio as u64 + 1) * q.idx_dim as u64 * 4))
-                    .collect();
-                let ple_conv = q.ple.as_ref().map(|p| {
-                    let rows = ((p.conv_kernel - 1) * p.ngram) as u64;
-                    g.rec.dev.storage("ple-conv-state", slots as u64 * rows * (q.hc * cfg.hidden_size) as u64 * 4)
-                });
-                let ple_ids =
-                    (0..slots).map(|_| q.ple.as_ref().map_or(Vec::new(), |p| vec![p.eos; p.ngram - 1])).collect();
-                let ple_ck = q.ple.as_ref().map(|p| {
-                    let rows = ((p.conv_kernel - 1) * p.ngram) as u64;
-                    g.rec.dev.storage("ple-checkpoints", n * rows * (q.hc * cfg.hidden_size) as u64 * 4)
-                });
-                let ple_ids_ck = vec![Vec::new(); n as usize];
-                Q4Store { ik, pk, ple_conv, ple_ids, ple_ck, ple_ids_ck }
-            });
-            Ok(QwenStore {
-                cfg: cfg.clone(),
-                kv,
-                conv,
-                rec,
-                rope,
-                rope_global,
-                rope_draft,
-                scratch,
-                ck_conv,
-                ck_rec,
-                ck_runs,
-                max_pos,
-                q4,
-            })
+            Ok(QwenStore::new(&mut g.rec.dev, cfg, kv, max_pos, slots, ck_runs))
         })
     }
 
     fn clear_slot(&mut self, store: &mut QwenStore, slot: u32) {
-        let (conv, rec) = store.cfg.state_sizes();
-        let (conv, rec) = (conv * 4, rec * 4);
-        let mut g = self.gpu.g();
-        for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
-            let zeros = vec![0u8; n];
-            for b in bufs {
-                g.rec.dev.write(b, slot as u64 * n as u64, &zeros);
-            }
-        }
-        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
-            && let (Some(buf), Some(p)) = (&q4.ple_conv, q.ple.as_ref())
-        {
-            let n = (p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4;
-            g.rec.dev.write(buf, slot as u64 * n as u64, &vec![0u8; n]);
-            q4.ple_ids[slot as usize] = vec![p.eos; p.ngram - 1];
-        }
+        store.clear_slot(&mut self.gpu.g().rec.dev, slot);
     }
 
     fn copy_slot(&mut self, store: &mut QwenStore, src: u32, dst: u32) {
-        let (conv, rec) = store.cfg.state_sizes();
-        let (conv, rec) = ((conv * 4) as u64, (rec * 4) as u64);
-        let mut g = self.gpu.g();
-        for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
-            for b in bufs {
-                g.rec.dev.copy(b, src as u64 * n, &store.scratch, 0, n);
-                g.rec.dev.copy(&store.scratch, 0, b, dst as u64 * n, n);
-            }
-        }
-        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
-            && let (Some(buf), Some(p)) = (&q4.ple_conv, q.ple.as_ref())
-        {
-            let n = ((p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4) as u64;
-            g.rec.dev.copy(buf, src as u64 * n, &store.scratch, 0, n);
-            g.rec.dev.copy(&store.scratch, 0, buf, dst as u64 * n, n);
-            q4.ple_ids[dst as usize] = q4.ple_ids[src as usize].clone();
-        }
+        store.copy_slot(&mut self.gpu.g().rec.dev, src, dst);
     }
 
     fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, run: usize, row: usize) {
-        assert!(run < store.ck_runs && row < MAX_CHECKPOINTS, "a checkpoint the store keeps");
-        let row = run * MAX_CHECKPOINTS + row;
-        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
-            && let (Some(buf), Some(ck), Some(p)) = (&q4.ple_conv, &q4.ple_ck, q.ple.as_ref())
-        {
-            let n = ((p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4) as u64;
-            self.gpu.g().rec.dev.copy(ck, row as u64 * n, buf, slot as u64 * n, n);
-            q4.ple_ids[slot as usize] = q4.ple_ids_ck[row].clone();
-        }
-        let (conv, rec) = store.cfg.state_sizes();
-        let (conv, rec) = ((conv * 4) as u64, (rec * 4) as u64);
-        let mut g = self.gpu.g();
-        for (cks, bufs, n) in [(&store.ck_conv, &store.conv, conv), (&store.ck_rec, &store.rec, rec)] {
-            for (ck, b) in cks.iter().zip(bufs) {
-                g.rec.dev.copy(ck, row as u64 * n, b, slot as u64 * n, n);
-            }
-        }
+        store.restore_checkpoint(&mut self.gpu.g().rec.dev, slot, run, row);
     }
 
     fn windowed_kv(&self) -> bool {
@@ -657,17 +298,8 @@ impl QwenOps for QwenGpu {
         if window {
             return;
         }
-        if let (Some(q4), Some(q)) = (&store.q4, store.cfg.qwen4()) {
-            // (the indexer's keys of the page, and the pooled keys of its groups, through the KV's scratch page)
-            let mut g = self.gpu.g();
-            for (bufs, n) in
-                [(&q4.ik, (PAGE * q.idx_dim * 4) as u64), (&q4.pk, (PAGE / q.ratio * q.idx_dim * 4) as u64)]
-            {
-                for b in bufs {
-                    g.rec.dev.copy(b, src as u64 * n, &store.scratch, 0, n);
-                    g.rec.dev.copy(&store.scratch, 0, b, dst as u64 * n, n);
-                }
-            }
+        if let Some(q4) = &store.q4 {
+            q4.copy_page(&mut self.gpu.g().rec.dev, &store.scratch, src, dst);
         }
     }
 
@@ -686,12 +318,15 @@ impl QwenOps for QwenGpu {
         g.upload_ordered(MetaBuf::QwRuns, bytemuck::cast_slice(&runs));
         // (with checkpoints, each run's first `MAX_CHECKPOINTS` rows; the store's room is
         // checked by `deltanet`, which has it)
-        self.run_list = runs.iter().map(|r| (r[0] as usize, r[1] as usize, r[2])).collect();
-        self.pass_ids = pass.meta.ids.clone();
-        self.pass_pos = pass.meta.pos.clone();
-        self.ckrows = if pass.ckpt { MAX_CHECKPOINTS } else { 0 };
-        self.runs = runs.len();
-        self.longest_run = runs.iter().map(|r| r[1] as usize).max().unwrap_or(0);
+        self.pass = PassState {
+            ids: pass.meta.ids.clone(),
+            pos: pass.meta.pos.clone(),
+            runs: runs
+                .iter()
+                .map(|&[first, rows, slot, _]| Run { first: first as usize, rows: rows as usize, slot })
+                .collect(),
+            ckrows: if pass.ckpt { MAX_CHECKPOINTS } else { 0 },
+        };
     }
 
     fn embed(&mut self, table: &Weight) -> Tensor {
@@ -784,8 +419,8 @@ impl QwenOps for QwenGpu {
         let c = store.cfg.deltanet().expect("a model with DeltaNet layers");
         let (t, cd, kern) = (qkv.rows, c.conv_dim(), c.conv_kernel);
         let (nk, nv, dk, dv) = (c.k_heads, c.v_heads, c.k_dim, c.v_dim);
-        let runs = self.runs as u32;
-        assert!(self.ckrows == 0 || self.runs <= store.ck_runs, "more runs than the store keeps checkpoints of");
+        let (runs, ckrows) = (self.pass.runs.len(), self.pass.ckrows);
+        assert!(ckrows == 0 || runs <= store.ck_runs, "more runs than the store keeps checkpoints of");
         let mut g = self.gpu.g();
         let (rows_meta, runs_meta) = (g.meta_buf(MetaBuf::QwRows), g.meta_buf(MetaBuf::QwRuns));
         let (conv_st, rec_st) = (&store.conv[lin], &store.rec[lin]);
@@ -795,14 +430,14 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             ModelKernel::QwConv,
             &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta, &store.ck_conv[lin]],
-            &[cd as u32, kern as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
+            &[cd as u32, kern as u32, ckrows as u32, MAX_CHECKPOINTS as u32],
             (cgroups, t as u32),
         );
         g.dispatch(
             ModelKernel::QwConvState,
             &[conv_st, qkv.buf(), &runs_meta],
             &[cd as u32, kern as u32],
-            (cgroups, runs),
+            (cgroups, runs as u32),
         );
         let qk = g.tensor(t, 2 * nk * dk);
         let scale = 1.0 / (dk as f32).sqrt();
@@ -825,8 +460,8 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             ModelKernel::QwRecurrence { cols },
             &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
-            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
-            ((nv * (128 / cols)) as u32, runs),
+            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, ckrows as u32, MAX_CHECKPOINTS as u32],
+            ((nv * (128 / cols)) as u32, runs as u32),
         );
         let core = g.tensor(t, nv * dv);
         g.dispatch(
@@ -843,34 +478,20 @@ impl QwenOps for QwenGpu {
         store: &mut QwenStore,
         full: usize,
         first_key: usize,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        q_norm: Option<&Weight>,
-        k_norm: Option<&Weight>,
+        qkv: &Qkv<Tensor, Weight>,
     ) -> Tensor {
         let c = &store.cfg;
-        let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
-        // (each head's query and gate, or the query alone: Qwen2's, with no q / k norms)
-        let gated = q.cols == nh * 2 * hd;
-        assert_eq!(q_norm.is_some(), k_norm.is_some(), "q and k are normed both or neither");
+        let q = qkv.q;
+        let (t, nh, nkv, hd, gated) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim, c.gated_attention());
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
         let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
         let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
-        let qo = qk_prep(&mut g, store, full, q, k, v, q_norm, k_norm);
+        let qo = qk_prep(&mut g, store, full, qkv);
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
         // Prefill passes: tiles of rows share the keys' loads, on matrix units where the device
         // has them and the KV is f16 (`OPOKAY_ATTN_COOP=0`: the f32 tile kernel).
-        let case = AttentionCase {
-            family: AttentionFamily::Qwen35 { gated },
-            rows: t,
-            hd,
-            g: nh / nkv,
-            kv_f16: store.kv.f16,
-            matrices: self.coop_attention,
-        };
         let call = Prefill {
             o: &o,
             qo: &qo,
@@ -882,66 +503,50 @@ impl QwenOps for QwenGpu {
             gated,
             heads: nh,
             kv_heads: nkv,
+            head_dim: hd,
+            kv_f16: store.kv.f16,
             kv_dim: nkv * hd,
             first_key,
             window: 0,
             scale,
-            runs: self.runs,
+            runs: self.pass.runs.len(),
         };
-        match case.plan(&g.caps, &g.tuning) {
-            AttentionPlan::Coop => {
-                attention::coop(&mut g, &call, hd);
-                return o;
-            }
-            AttentionPlan::Msl(k) => {
-                attention::simdgroup(&mut g, &call, k);
-                return o;
-            }
-            AttentionPlan::Tile => {
-                attention::tile(&mut g, &call, hd, store.kv.f16);
-                return o;
-            }
-            AttentionPlan::Split => {}
+        if call.run(&mut g, AttentionFamily::Qwen35 { gated }, self.coop_attention) {
+            return o;
         }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
         // least `Tuning::attn_min_span` keys.
         let sg = g.caps.subgroups;
-        let target_wgs = if sg { super::shaders::SG_WGS } else { 256 };
         let keys = g.pass.max_pos + 1;
-        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, g.tuning.attn_min_span);
-        let (po, pml) = if nsplit > 1 {
-            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
-        } else {
-            (g.tensor(1, 1), g.tensor(1, 1))
-        };
+        let ks = KeySplit::new(&mut g, keys, t, (nh, nkv, hd), target_wgs(sg));
         // (a run's rows in groups of up to `rmax`, as even as they go, which read the keys and
         // values once)
         let gh = nh / nkv;
         let rmax = super::shaders::attention_rows(gh, hd, sg, g.caps.max_workgroup_storage);
-        let n = self.longest_run.max(1);
+        let n = self.pass.longest_run().max(1);
         let r = n.div_ceil(n.div_ceil(rmax));
         let cpr = n.div_ceil(r);
         let runs = g.meta_buf(MetaBuf::QwRuns);
         g.dispatch(
             ModelKernel::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
-            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf(), &runs],
+            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, ks.po.buf(), ks.pml.buf(), &runs],
             &[
                 nh as u32,
                 nkv as u32,
-                nsplit as u32,
+                ks.splits as u32,
                 scale.to_bits(),
-                span as u32,
+                ks.span as u32,
                 first_key as u32,
                 cpr as u32,
                 gated as u32,
             ],
-            ((nkv * nsplit) as u32, (self.runs * cpr) as u32),
+            ((nkv * ks.splits) as u32, (self.pass.runs.len() * cpr) as u32),
         );
-        if nsplit > 1 {
+        if ks.is_split() {
             g.dispatch(
                 ModelKernel::QwAttnCombine,
-                &[o.buf(), po.buf(), pml.buf(), q.buf()],
-                &[nh as u32, nkv as u32, nsplit as u32, hd as u32, gated as u32],
+                &[o.buf(), ks.po.buf(), ks.pml.buf(), q.buf()],
+                &[nh as u32, nkv as u32, ks.splits as u32, hd as u32, gated as u32],
                 (nh as u32, t as u32),
             );
         }
@@ -954,118 +559,5 @@ impl QwenOps for QwenGpu {
 
     fn to_host2(&mut self, a: &Tensor, b: &Tensor) -> (Vec<f32>, Vec<f32>) {
         self.gpu.to_host2(a, b)
-    }
-}
-
-impl GemmaOps for QwenGpu {
-    fn load_lookup(&mut self, t: &TensorRef) -> Result<Weight> {
-        self.gpu.load_lookup(t)
-    }
-    fn lookup(&mut self, table: &Weight) -> Tensor {
-        self.gpu.lookup(table)
-    }
-    fn gelu_mul_cols(&mut self, a: &mut Tensor, p: &Tensor, off: usize) {
-        self.gpu.gelu_mul_cols(a, p, off)
-    }
-    fn add_normed_rmsnorm(&mut self, x: &mut Tensor, d: &Tensor, wd: &Weight, w: &Weight, eps: f32) -> Tensor {
-        self.gpu.add_norm(x, d, wd, 1.0, w, 1.0, eps)
-    }
-    fn gemma_tail(
-        &mut self,
-        x: &mut Tensor,
-        m: &Tensor,
-        e: &Tensor,
-        ws: (&Weight, &Weight, &Weight),
-        scale: f32,
-        next: Option<&Weight>,
-        eps: f32,
-    ) -> Option<Tensor> {
-        self.gpu.gemma_tail(x, m, e, ws, scale, next, eps)
-    }
-    fn add_normed_scaled(
-        &mut self,
-        x: &mut Tensor,
-        d: &Tensor,
-        wd: &Weight,
-        scale: f32,
-        next: Option<&Weight>,
-        eps: f32,
-    ) -> Option<Tensor> {
-        self.gpu.add_norm_scale(x, d, wd, scale, next, eps)
-    }
-    fn mlp_gelu_glu(&mut self, x: &Tensor, gate_up: &Weight, down: &Weight) -> Tensor {
-        self.gpu.mlp_gelu_glu(x, gate_up, down)
-    }
-    fn attention(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        q: &Tensor,
-        k: &Tensor,
-        v: Option<&Tensor>,
-        q_norm: &Weight,
-        k_norm: &Weight,
-    ) -> Tensor {
-        self.attend(store, layer, spec, q, q_norm, Some((k, v, k_norm)))
-    }
-    fn store_kv(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        k: &Tensor,
-        v: Option<&Tensor>,
-        k_norm: &Weight,
-    ) {
-        // (`attend`'s preparation without query heads: its K and V workgroups alone, the
-        // queries' bindings filled by what they do not read)
-        let c = &store.cfg;
-        let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
-        let rope = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
-            _ => (&store.rope, c.rotary_dim / 2),
-        };
-        let mut g = self.gpu.g();
-        assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
-        let (rows, _) = kv_meta(&g, &store.kv, layer);
-        let (kc, vc) = (store.kv.k[layer].clone(), store.kv.v[layer].clone());
-        let none = g.tensor(1, 1);
-        g.dispatch(
-            ModelKernel::GmPrep { f16: store.kv.f16 },
-            &[
-                none.buf(),
-                &kc,
-                &vc,
-                k.buf(),
-                k.buf(),
-                v.unwrap_or(k).buf(),
-                vector(k_norm),
-                vector(k_norm),
-                rope.0,
-                &rows,
-            ],
-            &[
-                0,
-                nkv as u32,
-                hd as u32,
-                c.rms_norm_eps.to_bits(),
-                rope.1 as u32,
-                store.max_pos as u32,
-                store.kv.dim(layer) as u32,
-                v.is_some() as u32,
-            ],
-            (nkv as u32, k.rows as u32),
-        );
-    }
-    fn attention_shared(
-        &mut self,
-        store: &mut QwenStore,
-        layer: usize,
-        spec: &AttnSpec,
-        q: &Tensor,
-        q_norm: &Weight,
-    ) -> Tensor {
-        self.attend(store, layer, spec, q, q_norm, None)
     }
 }

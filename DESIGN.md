@@ -158,7 +158,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
 - `QwenOps` (`backend.rs`) は forward に要る演算の trait: 重みの読み込み (`load_matrix`、`load_stacked`、`load_output`、
   `load_embedding`、`load_vector`)、状態の置き場 (`new_store`、`clear_slot`、`copy_slot`、`restore_checkpoint`、`copy_kv_page`)、
   パス (`begin_pass`、`embed`、`rmsnorm`、`add_rmsnorm`、`matmul`、`matmul_glu`、`select_rows`、`deltanet`、
-  `gated_attention` (q の幅でゲートの有無、q / k の norm は `Option`)、`add_bias`、`moe`、`to_host`)。テンソルは行優先の f32。
+  `gated_attention` (q / k / v と norm の組は `Qkv`、norm は `Option`、ゲートの有無は `Config::gated_attention`)、`add_bias`、`moe`、`to_host`)。テンソルは行優先の f32。
   Gemma 4 だけが使う演算は `GemmaOps: QwenOps` に分ける (層ごとの入力の `load_lookup` と `lookup`、norm の組み合わせ
   `add_normed_rmsnorm`、`add_normed_scaled`、`gemma_tail`、GELU の MLP の `mlp_gelu_glu`、`attention`、`store_kv`、
   `attention_shared`)。`Model<B>` が求めるのは両方 (`Backend`、両方を実装した型に自動で付く)。
@@ -277,7 +277,8 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 ### 4.1 構成
 
 - `GpuBackend` が行列積、norm、埋め込み、argmax、KV のページの複写などを固有メソッドとして持つ。`QwenGpu` (`src/qwen/gpu.rs`)
-  がそれと qwen35 のカーネル (`src/qwen/shaders.rs`) で `QwenOps` を実装する。
+  がそれと qwen35 のカーネル (`src/qwen/shaders.rs`) で `QwenOps` を実装する。Gemma 4 と Qwen4 の演算は `gemma.rs` と `qwen4.rs`、系列の状態と
+  RoPE の表は `store.rs`、プリフィルの attention の呼び方は `attention.rs`、キーの分割の規則 (ホストと WGSL) は `key_split.rs` (HISTORY 8.143)。
 - すべての演算は 1 つのコマンドエンコーダに記録し、読み戻し (`to_host`) でまとめて投入する。
 - qwen35 の実装は native のみ (`to_host` が同期のため)。カーネルの文字列は wasm32 でもビルドし、ループ検査と naga の検証に掛ける。
 

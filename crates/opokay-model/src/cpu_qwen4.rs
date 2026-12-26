@@ -4,7 +4,7 @@
 use opokay_core::PAGE;
 use rayon::prelude::*;
 
-use crate::backend::{HcWeights, IndexerWeights, PleWeights, Qwen4Ops, QwenOps};
+use crate::backend::{HcWeights, IndexerWeights, PleWeights, Qkv, Qwen4Ops, QwenOps};
 use crate::cpu::{Cpu, PleState, Store, Tensor, Weight, attend_set, ensure_len, rope_neox, rope_table, tensor};
 use crate::ops::{dot, matmul, rmsnorm_row, sigmoid, silu};
 
@@ -141,11 +141,7 @@ impl Qwen4Ops for Cpu {
         &mut self,
         store: &mut Store,
         full: usize,
-        q_all: &Tensor,
-        k_all: &Tensor,
-        v_all: &Tensor,
-        q_norm: &Weight,
-        k_norm: &Weight,
+        &Qkv { q: q_all, k: k_all, v: v_all, norms }: &Qkv<Tensor, Weight>,
         idx: &IndexerWeights<Weight>,
         iqk: &Tensor,
     ) -> Tensor {
@@ -156,6 +152,7 @@ impl Qwen4Ops for Cpu {
         let (t, kv_dim, meta) = (q_all.rows, nkv * hd, &self.pass.meta);
         let half = c.rotary_dim / 2;
         assert_eq!(q_all.cols, nh * 2 * hd, "a gate after each head's query");
+        let (q_norm, k_norm) = norms.expect("Qwen4 norms q and k");
         let (q_norm, k_norm) = (q_norm.vec(), k_norm.vec());
         let top = meta.kv_slot.iter().copied().max().unwrap_or(0) as usize + 1;
         let cap = store.kv_pages * PAGE;

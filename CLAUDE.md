@@ -107,6 +107,7 @@ cargo fmt --all
 cargo run --release -p opokay-model --example chat -- MODEL [PROMPT]   # CPU で会話 (小さいモデル)
 cargo run --release -p opokay-model --example timing -- MODEL 256
 cargo run --release -p opokay-model --example bits -- MODEL   # logits のビットのダイジェスト (組み替えの前後で比べる)
+cargo run --release -p opokay-gpu --example gpu_bits -- MODEL [--mtp HEAD] [--kv-f32] [--no-matrices]   # 同じものを GPU で (投機、巻き戻し、スナップショットも、HISTORY 8.143)
 ```
 
 golden テストの環境変数 (`crates/opokay-model/tests/golden.rs`):

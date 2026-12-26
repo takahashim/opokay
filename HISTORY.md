@@ -4262,3 +4262,28 @@ llm-jp/llm-jp-4.2-8b-thinking-GGUF の Q4_K_M (5.50 GB)。`general.architecture`
 8.141 で Q4_K のほうが測ったどの場合も速く、受理率もほぼ同じだったので、GPU では EAGLE-3 のドラフトを読み込み時に Q4_K にするのを既定にした (ユーザーの決定)。Q8 に戻すのは `--mtp-q8` (足したオプション、`--mtp-q4k` とは一緒に使えない)。
 MTP 層の既定は Q8 のまま (8.29)、`--cpu` でも変換しない。見分けるのはテンソルの名前 (`opokay_model::is_eagle3`)。
 `chat` (LLM-jp-4.2-8b、thinking、300 トークン、seed 1、コードの依頼): 既定 30.8、`--mtp-q8` 26.1、`--mtp-q4k` 30.8 tok/s。9B の MTP は下書きのコスト 0.22 ステップの Q8 のまま。
+
+### 8.143 `opokay-gpu/src/qwen` の組み替え (2026-12-26)
+
+`crates/opokay-gpu/src/qwen` を凝集度と結合度の観点で見直し、出力を変えずに組み替えた。ブランチ `refactor-qwen-gpu`。
+
+- 先に `examples/gpu_bits` を足した。まとめたプリフィル、分けたプリフィル、デコード、2 系列のパス、検証と巻き戻し、スナップショットからの
+  再開、ドラフトの投機の logits を、ビットのダイジェストで出す。同じバイナリでは 2 回とも同じ値になる。
+- 先読みのカーネル: `layer_kernels` に Qwen4 の `Q4*` が 1 つもなく、最初のパスとデコードの初回でコンパイルしていた。Qwen2 と Llama は
+  ゲートつきとして計画していた (780M で確かめた Llama-3.2-1B では、選ばれるカーネルは直す前と同じ)。計画 (`AttentionPlan`) が自分の
+  カーネルを答える形にした。
+- 状態: Qwen4 の状態の大きさと複写を `Q4Store` に、DeltaNet の分を `QwenStore` に移した。スロットの複写に使うバッファは DeltaNet の状態の
+  大きさで確保していて、ほかの複写がそれより小さいことを確かめていなかった。使う大きさの最大で確保し、複写のたびに確かめる。
+- attention: 計画からカーネルへの分岐を `Prefill::run` に、キーの分割を `KeySplit` にまとめた。分割の規則 (ホストの `split_keys` と WGSL の
+  `row_span`) は `key_split.rs` に並べた。`row_span` は 4 つのシェーダに書き写してあり、タイルのカーネルのものは呼ばれていなかったので消した。
+- パスごとの値は `PassState`、RoPE の表は `RopeTable` と `QwenStore::rope_for`、`indexed_attention` は 3 段階の関数に分けた。
+- ファイル: `store.rs`、`gemma.rs`、`shaders_gemma.rs` に分け、`gpu.rs` は 1,071 行から 586 行になった (分けた時点)。
+- トレイト: `gated_attention` と `indexed_attention` の q / k / v と norm を `Qkv` にまとめた。ゲートの有無は q の幅からの推定をやめ、
+  `Config::gated_attention` で決める (幅は assert で確かめる)。
+
+確かめたこと (780M):
+
+- `gpu_bits` が 12 構成で変更前と全部同じ: Qwen3.5-0.8B (MTP つき、KV f32、行列コアなし)、Llama-3.2-1B と Qwen4 の極小モデル (それぞれ KV f16 と f32)、
+  Qwen2.5-0.5B、Gemma 4 E4B (KV f16、f32、`OPOKAY_KV_WINDOW=0`)、LLM-jp-4.2-8b と EAGLE-3。
+- 9B (Q4_K_S) の速さは交互に 3 回ずつで同じ: プリフィル 512 が 374〜377 → 376〜378 tok/s、デコードはどちらも 14.7〜14.8 tok/s。
+- Mac では動かしていない。Metal だけが通る経路 (`msl::attn`、`msl::decode`) は、呼び方を移しただけだが未確認。

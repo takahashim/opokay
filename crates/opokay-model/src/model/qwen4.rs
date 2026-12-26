@@ -3,7 +3,7 @@
 //! stream that is `hc` streams wide.
 
 use super::{Ffn, Mixer};
-use crate::backend::{Backend, HcWeights, IndexerWeights, PleWeights};
+use crate::backend::{Backend, HcWeights, IndexerWeights, PleWeights, Qkv};
 
 pub(super) struct Q4Layer<W> {
     pub mixer: Mixer<W>,
@@ -64,7 +64,7 @@ pub(super) fn layer<B: Backend>(
         (Mixer::Full { q, k, v, o, q_norm: Some(qn), k_norm: Some(kn), .. }, Some(idx)) => {
             let [q, k, v, iqk] =
                 <[_; 4]>::try_from(b.matmul_many(&mixed, &[q, k, v, &idx.qk])).ok().expect("four products");
-            let att = b.indexed_attention(store, *full, &q, &k, &v, qn, kn, idx, &iqk);
+            let att = b.indexed_attention(store, *full, &Qkv { q: &q, k: &k, v: &v, norms: Some((qn, kn)) }, idx, &iqk);
             *full += 1;
             b.matmul(&att, o)
         }

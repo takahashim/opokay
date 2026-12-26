@@ -404,6 +404,12 @@ impl Config {
         self.is_qwen2() || self.is_llama()
     }
 
+    /// The attention layers scale their output by a gate per head and dimension, which comes with
+    /// the query projection (Qwen3.5's and Qwen4's; not the plain stacks', nor Gemma 4's).
+    pub fn gated_attention(&self) -> bool {
+        !self.is_plain_stack() && self.gemma().is_none()
+    }
+
     /// The RoPE frequencies, one per dimension pair: `1 / theta^(2i/rotary_dim)`, divided by
     /// the family's factors where it has them (Llama's scaling; Gemma 4's global layers have
     /// their own, in [`Gemma4`]).

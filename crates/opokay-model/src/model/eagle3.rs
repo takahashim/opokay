@@ -19,7 +19,7 @@ use opokay_core::{TensorRef, Weights, ggml::GgmlType};
 use serde_json::Value;
 
 use super::{Model, products};
-use crate::backend::Backend;
+use crate::backend::{Backend, Qkv};
 use crate::config::{Config, Family, LayerKind};
 
 /// A tensor every such head has (its name tells the file from an MTP head's).
@@ -94,7 +94,7 @@ impl<W> Eagle3<W> {
         b.add_assign(&mut k, &kg);
         b.add_assign(&mut v, &vg);
         b.scale(&mut q, self.score_scale);
-        let att = b.gated_attention(store, full, 1, &q, &k, &v, None, None);
+        let att = b.gated_attention(store, full, 1, &Qkv { q: &q, k: &k, v: &v, norms: None });
         let a = b.matmul(&att, &self.o);
         // (the residual is `g` as it came, not normed)
         let mut y = b.select_rows(g, &(0..rows).collect::<Vec<_>>());
