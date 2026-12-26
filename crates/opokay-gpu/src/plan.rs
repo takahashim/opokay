@@ -282,8 +282,8 @@ pub(crate) const ATTN_TILE_ROWS: usize = 32;
 pub(crate) const TILE_MIN_ROWS: usize = 16;
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // (the model layers are native only)
-/// Which model's attention: Qwen3.5's (a layer's gate may share the query projection; the
-/// kernels are written for heads of 256) or Gemma 4's (no gate, heads of 256 or 512).
+/// Which model's attention: Qwen3.5's and the plain ones of Qwen2 and Llama (a layer's gate may
+/// share the query projection; heads of 256, or 64 and 128 on cooperative matrices) or Gemma 4's (no gate, heads of 256 or 512).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttentionFamily {
     Qwen35 { gated: bool },
@@ -327,12 +327,12 @@ impl AttentionCase {
             return AttentionPlan::Split;
         }
         let (gated, coop_hd) = match family {
-            AttentionFamily::Qwen35 { gated } => (gated, hd == 256),
+            AttentionFamily::Qwen35 { gated } => (gated, matches!(hd, 64 | 128 | 256)),
             AttentionFamily::Gemma => (true, hd == 256 || hd == 512),
         };
         let matrices = matrices && kv_f16 && tuning.matrix_attention;
         let coop = caps.coop && caps.coop_size == 16 && caps.max_workgroup_storage >= ATTN_COOP_BYTES;
-        if gated && coop_hd && matrices && caps.subgroups && coop {
+        if coop_hd && matrices && caps.subgroups && coop {
             return AttentionPlan::Coop;
         }
         if gated && matrices && caps.msl && tuning.apple.attn_msl && msl::attn_takes(hd, g) {
@@ -502,9 +502,13 @@ mod tests {
         // no cooperative matrices, or no subgroups
         assert_eq!(qwen(512, 256).plan(&caps(true, false), &tu), AttentionPlan::Tile);
         assert_eq!(qwen(512, 256).plan(&caps(false, false), &tu), AttentionPlan::Split);
-        // an ungated Qwen2 layer has none of them
+        // an ungated layer (Qwen2's, Llama's), with its smaller heads, takes the 16x16 matrices only
         let plain = AttentionCase { family: AttentionFamily::Qwen35 { gated: false }, ..qwen(512, 256) };
-        assert_eq!(plain.plan(&c, &tu), AttentionPlan::Split);
+        for hd in [64, 128, 256] {
+            assert_eq!(AttentionCase { hd, ..plain }.plan(&c, &tu), AttentionPlan::Coop);
+            assert_eq!(AttentionCase { hd, rows: 16, ..plain }.plan(&c, &tu), AttentionPlan::Split);
+            assert_eq!(f32kv(AttentionCase { hd, ..plain }).plan(&c, &tu), AttentionPlan::Split);
+        }
         // Apple: the simdgroup matrices where the device has no 16x16 ones
         let mut m = caps(true, false);
         m.msl = true;

@@ -40,7 +40,7 @@ pub(crate) enum ModelKernel {
         hd: usize,
         f16: bool,
     },
-    /// qwen35: the prefill attention on cooperative matrices (head size 256, or Gemma 4's 512;
+    /// qwen35: the prefill attention on cooperative matrices (head size 256, Gemma 4's 512, Llama's and Qwen2's 64 and 128;
     /// f16 KV), and the zeroing of the V it reads past the sequences' ends.
     QwAttnCoop {
         hd: usize,

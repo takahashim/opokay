@@ -1191,7 +1191,7 @@ pub fn attention_with(g: usize, hd: usize, f16: bool, r: usize, sg: bool, scalar
 pub const ATTN_COOP_BYTES: u32 = 4 * 32 * 32 * 4 + 32 * 32 * 2 + 3 * 32 * 4 + 3 * 4;
 
 /// The prefill attention of [`ATTN_TILE`] (a tile of up to 32 rows of one sequence, one query
-/// head, f16 KV of head size 256) on 16x16x16 cooperative matrices (f16 operands, f32
+/// head, f16 KV of head size `hd`, 64 to 512) on 16x16x16 cooperative matrices (f16 operands, f32
 /// accumulators): `S = Q Kᵀ` and `O += P V` over blocks of 32 keys (HISTORY 8.33).
 ///
 /// - Q goes to `qh` in f16 (binding 8, 32 rows per tile) and is loaded from there as

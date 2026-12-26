@@ -115,6 +115,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   チャットは `Format::Harmony` (`Family::Llama.harmony` があるとき。モデルの名乗りと Knowledge cutoff はテンプレートから読む): system の指示は `developer` ターン、前のターンの thinking は出さない、
   effort は low / medium (既定) / high。thinking なしはテンプレートにないので、空の `analysis` を閉じて `final` を開いた所から書かせる。返答は印を残して読み、`analysis` を thinking、ほかを答えにする。
   ツール呼び出しと、投機用の eagle3 は未対応。
+- Qwen2.5、Llama、LLM-jp-4 のプリフィルの attention も行列コアのカーネル (`qw_attn_coop`、ヘッド 64 と 128、ゲートなし、HISTORY 8.140)。行列コアがないか KV が f32 なら行ごとのカーネル。
 - **Qwen4-35B-A3B** (HF `qwen4_moe`、GGUF `qwen4exp`、HISTORY 8.118): qwen35moe の層 (DeltaNet 30、attention 10、256 エキスパートの MoE) に 4 つ足したもの。残差が 4 本 (hyper-connections: 層ごとに 2 回、
   ブロックの入力は 4 本のゲート付き平均、出力は本ごとの係数で足し戻す。最後の混合器が出力 norm の代わり)、attention は indexer が選んだ群 (4 位置ずつ、上位 512 群と途中の群) だけを見る (QSA、2,048 位置までは通常の attention)、
   層 1 に 3-gram のハッシュ埋め込み (PLE、表は 1.6 億行)、DeltaNet の出力ゲートが sigmoid。CPU の参照実装 (HF のチェックポイントの形、極小モデルで HF と 1e-6 台で一致、`Backend` の拡張 `Qwen4Ops`) と GPU。
