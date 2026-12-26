@@ -8,7 +8,9 @@ use opokay_model::{
 };
 
 use super::attention::{self, Prefill};
+use super::qwen4::Q4Store;
 use super::shaders::recurrence_cols;
+use crate::dev::Dev;
 use crate::kernels::KernelId;
 use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS, decode_attention};
 use crate::qwen::kernels::ModelKernel;
@@ -60,9 +62,7 @@ pub struct QwenStore {
     rope_global: Option<Buf>,
     /// An EAGLE-3 draft head's, shaped as `rope`.
     rope_draft: Option<Buf>,
-    /// One slot's recurrent state: slots move through it (wgpu rejects a copy within one
-    /// buffer).
-    scratch: Buf,
+    scratch: SlotScratch,
     /// Per DeltaNet layer: the states after the first `MAX_CHECKPOINTS` rows of the last
     /// pass with `Pass::ckpt`, `[row][conv_dim][kernel - 1]` and `[row][v_heads][k][v]`.
     ck_conv: Vec<Buf>,
@@ -74,23 +74,26 @@ pub struct QwenStore {
     pub(super) q4: Option<Q4Store>,
 }
 
-/// Qwen4's sequence state on the GPU.
-pub(super) struct Q4Store {
-    /// Per attention layer: the raw keys of the indexer by arena slot, `[slot][idx_dim]`, and
-    /// the keys pooled from each group of `ratio` positions, `[slot / ratio][idx_dim]` (at the
-    /// group's first position's slot).
-    pub ik: Vec<Buf>,
-    pub pk: Vec<Buf>,
-    /// The PLE layer's convolution state, `[slot][(kernel - 1) * ngram][hc * hidden]`.
-    pub ple_conv: Option<Buf>,
-    /// The last `ngram - 1` token ids of each slot's sequence (the segment end's id before the
-    /// first), kept on the host: the PLE layer hashes them into table rows there.
-    pub ple_ids: Vec<Vec<u32>>,
-    /// `[run * MAX_CHECKPOINTS + row][(kernel - 1) * ngram][hc * hidden]`: the convolution state
-    /// after the first rows of the runs of the last pass with checkpoints, and (on the host)
-    /// the ids.
-    pub ple_ck: Option<Buf>,
-    pub ple_ids_ck: Vec<Vec<u32>>,
+/// The buffer the store's slots and pages are copied through (wgpu rejects a copy within one
+/// buffer), as large as the largest of them.
+pub(super) struct SlotScratch {
+    buf: Buf,
+    bytes: u64,
+}
+
+impl SlotScratch {
+    fn new(dev: &mut Dev, bytes: u64) -> Self {
+        // (a buffer of a few bytes where nothing is copied)
+        let bytes = bytes.max(16);
+        SlotScratch { buf: dev.storage("slot-scratch", bytes), bytes }
+    }
+
+    /// Copies slot `src` of `b`, whose slots are `n` bytes each, to slot `dst`.
+    pub(super) fn copy_within(&self, dev: &mut Dev, b: &Buf, src: u32, dst: u32, n: u64) {
+        assert!(n <= self.bytes, "a slot of {n} bytes through a scratch of {}", self.bytes);
+        dev.copy(b, src as u64 * n, &self.buf, 0, n);
+        dev.copy(&self.buf, 0, b, dst as u64 * n, n);
+    }
 }
 
 impl QwenGpu {
@@ -536,45 +539,27 @@ impl QwenOps for QwenGpu {
             rope_table_of(&inv, max_pos)
         });
         self.gpu.g().checked("allocating the sequence state", |g| {
-            let conv = (0..lin).map(|_| g.rec.dev.storage("conv-state", conv_bytes)).collect();
-            let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
+            let conv_st = (0..lin).map(|_| g.rec.dev.storage("conv-state", conv_bytes)).collect();
+            let rec_st = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
             let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
             let rope_global = tab_global.as_ref().map(|t| g.rec.dev.upload("rope-global", bytemuck::cast_slice(t)));
             let rope_draft = cfg
                 .draft_inv_freq()
                 .map(|f| g.rec.dev.upload("rope-draft", bytemuck::cast_slice(&rope_table_of(f, max_pos))));
-            // (a buffer of a few bytes without DeltaNet layers)
-            let scratch = g.rec.dev.storage("slot-scratch", (rec_bytes / slots as u64).max(16));
             let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
             let ck_conv =
                 (0..lin).map(|_| g.rec.dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
             let ck_rec =
                 (0..lin).map(|_| g.rec.dev.storage("deltanet-checkpoints", rec_bytes / slots as u64 * n)).collect();
             let ck_runs = ck_runs.max(1);
-            let q4 = cfg.qwen4().map(|q| {
-                let (arena, nfull) = (max_pos as u64, cfg.kv_arenas());
-                let ik = (0..nfull).map(|_| g.rec.dev.storage("indexer-keys", arena * q.idx_dim as u64 * 4)).collect();
-                let pk = (0..nfull)
-                    .map(|_| g.rec.dev.storage("indexer-pooled", (arena / q.ratio as u64 + 1) * q.idx_dim as u64 * 4))
-                    .collect();
-                let ple_conv = q.ple.as_ref().map(|p| {
-                    let rows = ((p.conv_kernel - 1) * p.ngram) as u64;
-                    g.rec.dev.storage("ple-conv-state", slots as u64 * rows * (q.hc * cfg.hidden_size) as u64 * 4)
-                });
-                let ple_ids =
-                    (0..slots).map(|_| q.ple.as_ref().map_or(Vec::new(), |p| vec![p.eos; p.ngram - 1])).collect();
-                let ple_ck = q.ple.as_ref().map(|p| {
-                    let rows = ((p.conv_kernel - 1) * p.ngram) as u64;
-                    g.rec.dev.storage("ple-checkpoints", n * rows * (q.hc * cfg.hidden_size) as u64 * 4)
-                });
-                let ple_ids_ck = vec![Vec::new(); n as usize];
-                Q4Store { ik, pk, ple_conv, ple_ids, ple_ck, ple_ids_ck }
-            });
+            let q4 = cfg.qwen4().map(|q| Q4Store::new(&mut g.rec.dev, cfg, q, max_pos, slots, n as usize));
+            let q4_bytes = q4.as_ref().map_or(0, Q4Store::copied_bytes);
+            let scratch = SlotScratch::new(&mut g.rec.dev, q4_bytes.max((conv.max(rec) * 4) as u64));
             Ok(QwenStore {
                 cfg: cfg.clone(),
                 kv,
-                conv,
-                rec,
+                conv: conv_st,
+                rec: rec_st,
                 rope,
                 rope_global,
                 rope_draft,
@@ -598,12 +583,8 @@ impl QwenOps for QwenGpu {
                 g.rec.dev.write(b, slot as u64 * n as u64, &zeros);
             }
         }
-        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
-            && let (Some(buf), Some(p)) = (&q4.ple_conv, q.ple.as_ref())
-        {
-            let n = (p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4;
-            g.rec.dev.write(buf, slot as u64 * n as u64, &vec![0u8; n]);
-            q4.ple_ids[slot as usize] = vec![p.eos; p.ngram - 1];
+        if let Some(q4) = &mut store.q4 {
+            q4.clear_slot(&mut g.rec.dev, slot);
         }
     }
 
@@ -613,30 +594,17 @@ impl QwenOps for QwenGpu {
         let mut g = self.gpu.g();
         for (bufs, n) in [(&store.conv, conv), (&store.rec, rec)] {
             for b in bufs {
-                g.rec.dev.copy(b, src as u64 * n, &store.scratch, 0, n);
-                g.rec.dev.copy(&store.scratch, 0, b, dst as u64 * n, n);
+                store.scratch.copy_within(&mut g.rec.dev, b, src, dst, n);
             }
         }
-        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
-            && let (Some(buf), Some(p)) = (&q4.ple_conv, q.ple.as_ref())
-        {
-            let n = ((p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4) as u64;
-            g.rec.dev.copy(buf, src as u64 * n, &store.scratch, 0, n);
-            g.rec.dev.copy(&store.scratch, 0, buf, dst as u64 * n, n);
-            q4.ple_ids[dst as usize] = q4.ple_ids[src as usize].clone();
+        if let Some(q4) = &mut store.q4 {
+            q4.copy_slot(&mut g.rec.dev, &store.scratch, src, dst);
         }
     }
 
     fn restore_checkpoint(&mut self, store: &mut QwenStore, slot: u32, run: usize, row: usize) {
         assert!(run < store.ck_runs && row < MAX_CHECKPOINTS, "a checkpoint the store keeps");
         let row = run * MAX_CHECKPOINTS + row;
-        if let (Some(q4), Some(q)) = (&mut store.q4, store.cfg.qwen4())
-            && let (Some(buf), Some(ck), Some(p)) = (&q4.ple_conv, &q4.ple_ck, q.ple.as_ref())
-        {
-            let n = ((p.conv_kernel - 1) * p.ngram * q.hc * store.cfg.hidden_size * 4) as u64;
-            self.gpu.g().rec.dev.copy(ck, row as u64 * n, buf, slot as u64 * n, n);
-            q4.ple_ids[slot as usize] = q4.ple_ids_ck[row].clone();
-        }
         let (conv, rec) = store.cfg.state_sizes();
         let (conv, rec) = ((conv * 4) as u64, (rec * 4) as u64);
         let mut g = self.gpu.g();
@@ -644,6 +612,9 @@ impl QwenOps for QwenGpu {
             for (ck, b) in cks.iter().zip(bufs) {
                 g.rec.dev.copy(ck, row as u64 * n, b, slot as u64 * n, n);
             }
+        }
+        if let Some(q4) = &mut store.q4 {
+            q4.restore_checkpoint(&mut g.rec.dev, slot, row);
         }
     }
 
@@ -656,17 +627,8 @@ impl QwenOps for QwenGpu {
         if window {
             return;
         }
-        if let (Some(q4), Some(q)) = (&store.q4, store.cfg.qwen4()) {
-            // (the indexer's keys of the page, and the pooled keys of its groups, through the KV's scratch page)
-            let mut g = self.gpu.g();
-            for (bufs, n) in
-                [(&q4.ik, (PAGE * q.idx_dim * 4) as u64), (&q4.pk, (PAGE / q.ratio * q.idx_dim * 4) as u64)]
-            {
-                for b in bufs {
-                    g.rec.dev.copy(b, src as u64 * n, &store.scratch, 0, n);
-                    g.rec.dev.copy(&store.scratch, 0, b, dst as u64 * n, n);
-                }
-            }
+        if let Some(q4) = &store.q4 {
+            q4.copy_page(&mut self.gpu.g().rec.dev, &store.scratch, src, dst);
         }
     }
 

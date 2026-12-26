@@ -3,13 +3,107 @@
 
 use anyhow::Result;
 use opokay_core::{PAGE, TensorRef};
-use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4Ops, QwenOps};
+use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4, Qwen4Ops, QwenOps};
 
-use super::gpu::{QwenGpu, QwenStore, qk_prep, vector};
+use super::gpu::{QwenGpu, QwenStore, SlotScratch, qk_prep, vector};
 use crate::commands::grid;
+use crate::dev::Dev;
 use crate::plan::TILE_MIN_ROWS;
 use crate::qwen::kernels::ModelKernel;
-use crate::{MetaBuf, Tensor, Weight};
+use crate::{Buf, MetaBuf, Tensor, Weight};
+
+/// Qwen4's sequence state beyond the DeltaNet's and the KV's.
+pub(super) struct Q4Store {
+    /// Per attention layer: the raw keys of the indexer by arena slot, `[slot][idx_dim]`, and
+    /// the keys pooled from each group of `ratio` positions, `[slot / ratio][idx_dim]` (at the
+    /// group's first position's slot).
+    ik: Vec<Buf>,
+    pk: Vec<Buf>,
+    /// Bytes of a KV page's keys in a buffer of `ik` and of `pk`.
+    ik_page: u64,
+    pk_page: u64,
+    ple: Option<PleState>,
+}
+
+/// The PLE layer's state.
+struct PleState {
+    /// The convolution's, `[slot][(kernel - 1) * ngram][hc * hidden]`, `bytes` a slot.
+    conv: Buf,
+    bytes: u64,
+    /// The last `ngram - 1` token ids of each slot's sequence, kept on the host (the layer hashes
+    /// them into table rows there), and those of an empty one (the segment end's id).
+    ids: Vec<Vec<u32>>,
+    no_ids: Vec<u32>,
+    /// The convolution state (`[run * MAX_CHECKPOINTS + row]`, as a slot's) and the ids after the
+    /// first rows of the runs of the last pass with checkpoints.
+    ck: Buf,
+    ids_ck: Vec<Vec<u32>>,
+}
+
+impl Q4Store {
+    /// For an arena of `max_pos` positions, `slots` sequences and `checkpoints` rows kept.
+    pub(super) fn new(
+        dev: &mut Dev,
+        cfg: &Config,
+        q: &Qwen4,
+        max_pos: usize,
+        slots: usize,
+        checkpoints: usize,
+    ) -> Self {
+        let (key, layers) = ((q.idx_dim * 4) as u64, cfg.kv_arenas());
+        let ik = (0..layers).map(|_| dev.storage("indexer-keys", max_pos as u64 * key)).collect();
+        let pk = (0..layers).map(|_| dev.storage("indexer-pooled", (max_pos / q.ratio + 1) as u64 * key)).collect();
+        let ple = q.ple.as_ref().map(|p| {
+            let bytes = ((p.conv_kernel - 1) * p.ngram * q.hc * cfg.hidden_size * 4) as u64;
+            let no_ids = vec![p.eos; p.ngram - 1];
+            PleState {
+                conv: dev.storage("ple-conv-state", slots as u64 * bytes),
+                bytes,
+                ids: vec![no_ids.clone(); slots],
+                no_ids,
+                ck: dev.storage("ple-checkpoints", checkpoints as u64 * bytes),
+                ids_ck: vec![Vec::new(); checkpoints],
+            }
+        });
+        Q4Store { ik, pk, ik_page: PAGE as u64 * key, pk_page: (PAGE / q.ratio) as u64 * key, ple }
+    }
+
+    /// The largest piece `copy_slot` and `copy_page` move through the scratch.
+    pub(super) fn copied_bytes(&self) -> u64 {
+        self.ik_page.max(self.pk_page).max(self.ple.as_ref().map_or(0, |p| p.bytes))
+    }
+
+    pub(super) fn clear_slot(&mut self, dev: &mut Dev, slot: u32) {
+        if let Some(p) = &mut self.ple {
+            dev.write(&p.conv, slot as u64 * p.bytes, &vec![0u8; p.bytes as usize]);
+            p.ids[slot as usize] = p.no_ids.clone();
+        }
+    }
+
+    pub(super) fn copy_slot(&mut self, dev: &mut Dev, scratch: &SlotScratch, src: u32, dst: u32) {
+        if let Some(p) = &mut self.ple {
+            scratch.copy_within(dev, &p.conv, src, dst, p.bytes);
+            p.ids[dst as usize] = p.ids[src as usize].clone();
+        }
+    }
+
+    /// Slot `slot` as it was after row `row` (of all the runs') of the last pass with checkpoints.
+    pub(super) fn restore_checkpoint(&mut self, dev: &mut Dev, slot: u32, row: usize) {
+        if let Some(p) = &mut self.ple {
+            dev.copy(&p.ck, row as u64 * p.bytes, &p.conv, slot as u64 * p.bytes, p.bytes);
+            p.ids[slot as usize] = p.ids_ck[row].clone();
+        }
+    }
+
+    /// The indexer's keys of a KV page, and the pooled keys of its groups.
+    pub(super) fn copy_page(&self, dev: &mut Dev, scratch: &SlotScratch, src: u32, dst: u32) {
+        for (bufs, n) in [(&self.ik, self.ik_page), (&self.pk, self.pk_page)] {
+            for b in bufs {
+                scratch.copy_within(dev, b, src, dst, n);
+            }
+        }
+    }
+}
 
 /// Workgroups the keys of a (KV head, row) go to in short passes.
 const IDX_SPLITS: usize = 8;
@@ -132,17 +226,17 @@ impl Qwen4Ops for QwenGpu {
         let (wide, row_dim, ctx) = (hc * h, p.row_dim(), p.ngram - 1);
         let rows = res.rows;
         let Weight::Lookup { t } = &w.table else { panic!("the PLE table is read from the file") };
-        let q4 = store.q4.as_mut().expect("Qwen4's state");
+        let st = store.q4.as_mut().and_then(|s| s.ple.as_mut()).expect("the PLE layer's state");
         // the table rows each token takes (hashed from it and the tokens before it), on the host
         let mut emb = vec![0f32; rows * p.embed_dim];
         for (ri, &(r0, n, slot)) in self.run_list.iter().enumerate() {
-            let ids = &mut q4.ple_ids[slot as usize];
+            let ids = &mut st.ids[slot as usize];
             let mut hist = ids.clone();
             hist.extend_from_slice(&self.pass_ids[r0..r0 + n]);
             if self.ckrows > 0 {
                 // (the ids after each of the first rows, for a rollback to it)
                 for j in 0..n.min(opokay_model::MAX_CHECKPOINTS) {
-                    q4.ple_ids_ck[ri * opokay_model::MAX_CHECKPOINTS + j] = hist[j + 1..j + 1 + ctx].to_vec();
+                    st.ids_ck[ri * opokay_model::MAX_CHECKPOINTS + j] = hist[j + 1..j + 1 + ctx].to_vec();
                 }
             }
             for tt in 0..n {
@@ -156,7 +250,7 @@ impl Qwen4Ops for QwenGpu {
         let emb = self.gpu.g().host_tensor(rows, p.embed_dim, &emb);
         let key = self.matmul(&emb, &w.key);
         let value = self.matmul(&emb, &w.value);
-        let conv = q4.ple_conv.as_ref().expect("the PLE layer's state");
+        let conv = &st.conv;
         let mut g = self.gpu.g();
         let (gated, normed) = (g.tensor(rows, wide), g.tensor(rows, wide));
         g.dispatch(
@@ -184,10 +278,9 @@ impl Qwen4Ops for QwenGpu {
             grid(total.div_ceil(256) as u32),
         );
         if self.ckrows > 0 {
-            let ck = q4.ple_ck.as_ref().expect("the PLE layer's checkpoints");
             g.dispatch(
                 ModelKernel::Q4PleCkpt,
-                &[ck, conv, normed.buf(), &runs],
+                &[&st.ck, conv, normed.buf(), &runs],
                 &[wide as u32, ((p.conv_kernel - 1) * p.ngram) as u32, opokay_model::MAX_CHECKPOINTS as u32],
                 (wide.div_ceil(256) as u32, (self.run_list.len() * opokay_model::MAX_CHECKPOINTS) as u32),
             );
