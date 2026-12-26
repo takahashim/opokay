@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use opokay_model::chat::{ChatOptions, Effort, Format, Message, render};
+use opokay_model::chat::{ChatOptions, Effort, Format, Message, harmony_thinks, render};
 use opokay_model::engine::{Engine, Event, Finish, Request};
 use opokay_model::{Backend, SamplerConfig, StreamDecoder, Tokenizer, repl};
 use serde_json::{Value, json};
@@ -101,6 +101,8 @@ pub fn serve(load: LoadArgs, addr: &str, name: Option<String>) -> Result<()> {
         // (no thinking)
         Format::Qwen2 { .. } | Format::Llama { .. } => (None, None),
         Format::Gemma4 { .. } => (tok.token_id("<channel|>"), tok.token_id("<|channel>")),
+        // (every message says what it is: `Splitter::header`)
+        Format::Harmony(_) => (None, None),
     };
     let app =
         Arc::new(App { jobs, tok, name, context, stops, format, think_end, think_start, next_id: AtomicU64::new(0) });
@@ -191,7 +193,7 @@ fn parse(body: &Value) -> Result<Parsed> {
         Some("none" | "minimal") => opts.enable_thinking = false,
         Some("low") => opts.effort = Effort::Low,
         Some("medium") => opts.effort = Effort::Medium,
-        Some("high") => opts.effort = Effort::Auto,
+        Some("high") => opts.effort = Effort::High,
         Some("xhigh") => opts.effort = Effort::XHigh,
         Some(e) => bail!("unknown reasoning_effort {e:?}"),
     }
@@ -242,6 +244,10 @@ struct Splitter {
     dec: StreamDecoder,
     /// Still at the start of the current part (whitespace is dropped).
     lead: bool,
+    /// Harmony: the header of the message being opened, from its `<|channel|>` or `<|start|>` to its
+    /// `<|message|>` (`None` inside a message, as a reply begins when the prompt opened its answer).
+    harmony: bool,
+    header: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,6 +274,8 @@ impl Splitter {
             opens,
             dec: StreamDecoder::new(),
             lead: true,
+            harmony: matches!(app.format, Format::Harmony(_)),
+            header: None,
         }
     }
 
@@ -290,7 +298,33 @@ impl Splitter {
         Some((self.part(), text))
     }
 
+    /// A token of a Harmony reply: a marker, a piece of a header, or a message's text.
+    fn push_harmony(&mut self, id: u32) -> Vec<(Part, String)> {
+        // (a character a marker cuts short is shown as it is)
+        let marker = self.tok.added_tokens().iter().any(|a| a.id == id);
+        let cut = if marker { self.dec.finish() } else { String::new() };
+        let mut out: Vec<_> = if self.header.is_none() { self.emit(cut).into_iter().collect() } else { Vec::new() };
+        let text = self.dec.push(&self.tok, id, false);
+        match text.as_str() {
+            "<|start|>" | "<|channel|>" => self.header.get_or_insert_default().push_str(&text),
+            "<|message|>" => {
+                self.reasoning = harmony_thinks(&self.header.take().unwrap_or_default());
+                self.lead = true;
+            }
+            // (what comes before the next message is not text)
+            "<|end|>" | "<|return|>" | "<|call|>" => self.header = Some(String::new()),
+            _ => match &mut self.header {
+                Some(h) => h.push_str(&text),
+                None => out.extend(self.emit(text)),
+            },
+        }
+        out
+    }
+
     fn push(&mut self, id: u32) -> Vec<(Part, String)> {
+        if self.harmony {
+            return self.push_harmony(id);
+        }
         if self.opens && Some(id) == self.think_start {
             let rest = self.dec.finish();
             let out = self.emit(rest);
@@ -543,6 +577,8 @@ mod tests {
             opens,
             dec: StreamDecoder::new(),
             lead: true,
+            harmony: false,
+            header: None,
         };
         let (mut reasoning, mut content) = (String::new(), String::new());
         let mut parts: Vec<(Part, String)> = ids.iter().flat_map(|&id| split.push(id)).collect();
@@ -571,6 +607,39 @@ mod tests {
         assert_eq!(split_reply(&tok, true, &ids("a<channel|>b")), (String::new(), "ab".to_string()));
         // thinking off, the channel already empty in the prompt: the reply is the answer
         assert_eq!(split_reply(&tok, false, &ids("Yes.")), (String::new(), "Yes.".to_string()));
+    }
+
+    #[test]
+    fn harmony_replies_stream_by_channel() {
+        let mut vocab: Vec<(String, u32, f64)> = (0..256).map(|b| (format!("<0x{b:02X}>"), b, 0.0)).collect();
+        vocab.push(("▁".into(), 256, -1.0));
+        let marks = ["<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>"];
+        let added = (257..).zip(marks).map(|(id, t)| AddedToken { content: t.into(), id, special: true }).collect();
+        let tok = Arc::new(Tokenizer::new_unigram(&vocab, added).unwrap());
+        let read = |text: &str| {
+            let mut split = Splitter {
+                tok: tok.clone(),
+                think_end: None,
+                think_start: None,
+                think_word: "",
+                reasoning: false,
+                opens: false,
+                dec: StreamDecoder::new(),
+                lead: true,
+                harmony: true,
+                header: None,
+            };
+            let mut parts: Vec<(Part, String)> = tok.encode(text).iter().flat_map(|&id| split.push(id)).collect();
+            parts.extend(split.finish());
+            let of = |p: Part| parts.iter().filter(|x| x.0 == p).map(|x| x.1.as_str()).collect::<String>();
+            (of(Part::Reasoning), of(Part::Content))
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let think = "<|channel|>analysis<|message|>考える a<|end|><|start|>assistant";
+        assert_eq!(read(&format!("{think}<|channel|>final<|message|>はい b")), s("考える a", "はい b"));
+        assert_eq!(read(think), s("考える a", ""));
+        // (the prompt opened the answer)
+        assert_eq!(read("はい b"), s("", "はい b"));
     }
 
     #[test]

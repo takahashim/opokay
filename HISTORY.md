@@ -4159,3 +4159,41 @@ greedy の `chat` の出力が前後で同じ)。プリフィル (tok/s、交互
 - `xquante1_32` (1 回 3.76 ms) は 2,048 行の f32 を 8 回ずつ読んで丸める。先に 1 回丸めて int8 の行を集める形にすれば読む量が約 4 割になる。
 - rmsnorm と丸めの融合 (`gemma_tail`、`add_norm_sg` の出力を次の積の int8 の面まで作る。8.106 の見積もりと同じ)。
 - 整数の行列積そのものは 3.5〜3.6 T MAC/s (int8 の内積の上限の約 43%) で頭打ちで、8.107 の後に詰める所は見つけていない。
+
+### 8.139 LLM-jp-4.2-8b-thinking を動かす (2026-12-26)
+
+llm-jp/llm-jp-4.2-8b-thinking-GGUF の Q4_K_M (5.50 GB)。`general.architecture` は `llama` (32 層、hidden 4096、32 / 8 ヘッド、FFN 14336、θ 500000、scaling なし、語彙 196,608) で、層と重みのコードは変えていない。足したのはトークナイザとチャット形式。
+
+- **トークナイザ** (Unigram、byte fallback): `tokenizer.json` と GGUF (`tokenizer.ggml.model` = `t5`) の両方から読む。HF の `tokenizers` と、乱数の文字列 4 万件とリポジトリのファイル (計 558 万トークン) で不一致 0 (`tests/golden/fuzz_tokenizer_llmjp4.py`)。golden 34 件は復号も一致 (`gen_tokenizer_llmjp4.py`)。
+  GGUF ではバイトと制御のトークンのスコアが `tokenizer.json` (0) と違う (制御は -1000) ので、バイトのトークンは 0 に戻す。
+  HF に合わせたので、文中の文字どおりの `<0x41>` は `A` のトークンになる。
+- **llama.cpp との違い**: llama.cpp-new は語彙にない文字を `<|unk|>` にする。**改行も語彙にない**ので、llama.cpp では改行がすべて `<|unk|>` になる (`/tokenize` で確かめた)。HF と opokay は `<0x0A>`。
+- **チャット** (`Format::Harmony`): jinja2 の描画と 11 会話で一字一句同じ (`gen_chat_llmjp4.py`)。BOS は付けない (公式の cookbook の `add_special_tokens=False` と同じ)。`Effort::High` を足した (前は `high` が「指定なし」と同じ値で、既定が medium のこのモデルでは区別が要る。Qwen の描画は変わらない)。
+- **thinking なしの書き出し**: テンプレートに「考えない」がない。8 プロンプト、温度 0、400 トークンまでで、自然に止まった数:
+
+  | 書き出し | 止まった数 |
+  |---|---|
+  | いきなり `final` を開く | 4 / 8 (答えの後に作り話の会話を続ける) |
+  | 空の `analysis` を閉じてから `final` (採用) | 7 / 8 (残り 1 つはコードの説明が長い) |
+  | `Reasoning: low` で普通に考えさせる | 8 / 8 (考える分 20〜88 トークン) |
+
+- **分布** (`qwen_kld`、窓 512、4 窓、改行を除いた文、基準は llama.cpp-new の CPU):
+
+  | | 英語 KLD | 英語トップ 1 | 日本語 KLD | 日本語トップ 1 | 日本語 ln(PPL 比) |
+  |---|---|---|---|---|---|
+  | opokay GPU 既定 | 0.0046 | 98.0% | 0.0050 | 95.4% | -0.011 |
+  | opokay GPU f32 | 0.0042 | 97.4% | 0.0045 | 95.0% | -0.014 |
+  | llama.cpp Vulkan | 0.0045 | 97.3% | 0.0046 | 95.0% | -0.011 |
+
+  初めは日本語が 0.020 と出た。**`qwen_kld` の誤り**で、llama-perplexity は BOS のあるモデルで各窓の先頭を BOS に置き換えるのに、していなかった (8.135 の Qwen4 と 9B は BOS がないので影響しない)。直した。
+- **GPU 対 CPU** (`qwen_vs_cpu`、474 秒): 失敗 0。MTP の 3 件は MTP 層がないので中で skip。greedy 16 / 16、`two_stage_head_keeps_the_top` も通る (8.131 の Llama-3.1-8B では落ちた)。
+- **greedy** (6 プロンプト、medium、200 トークン、同じトークン列): 既定と `--exact-head` は 6 / 6 同じ。llama.cpp (Vulkan) とは 2 / 6 で、分かれた 4 つは 1 位と 2 位の対数確率の差が 0.003〜0.053 の所。
+- **速さ** (780M、tok/s。opokay は `qwen_timing`、llama.cpp は `llama-bench`):
+
+  | | 512 | 4,096 | 12,288 | デコード |
+  |---|---|---|---|---|
+  | opokay | 367 | 258 | 150 | 13.7 (512 の文脈の後) |
+  | llama.cpp Vulkan | 299 | 282 | 241 | 14.3 (64 トークンまで) |
+
+  **長いプリフィルは llama.cpp より遅い** (12k で 0.62 倍)。全 32 層が全文の attention なので、Qwen3.5 (4 層に 1 層) より attention の比重が大きいためと見るが、内訳は測っていない。
+- **残り**: 長いプリフィル。ツール呼び出し、eagle3 の投機。HF のディレクトリからのモデルの読み込みと、HF の f32 との照合 (safetensors 17.2 GB は取っていない)。worker の `delta` は thinking ありのとき Harmony の印がそのまま入る (`done` では分かれている)。

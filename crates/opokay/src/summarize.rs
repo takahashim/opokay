@@ -426,14 +426,12 @@ impl Gen<'_> {
         }
         let prompt_tokens: Vec<usize> = reqs.iter().map(|r| r.prompt.len()).collect();
         let outcomes = self.client.call(reqs, &mut |i, o| {
-            let text = tok.decode(&o.tokens, true);
-            on_done(i, format.split_reasoning(&text).1.as_str(), o.total_s);
+            on_done(i, format.read_reply(tok, &o.tokens).1.as_str(), o.total_s);
         })?;
         let n = asks.len();
         let mut replies = Vec::with_capacity(n);
         for (i, (a, o)) in asks.iter().zip(outcomes).enumerate() {
-            let text = tok.decode(&o.tokens, true);
-            let reply = format.split_reasoning(&text).1;
+            let reply = format.read_reply(tok, &o.tokens).1;
             if let Some(log) = &mut self.log {
                 log.record(&Reply {
                     kind: &a.kind,

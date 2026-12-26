@@ -127,7 +127,7 @@ module Opokay
       end
     end
 
-    # The model's chat format: "qwen" or "gemma4".
+    # The model's chat format: "qwen", "gemma4", "llama", "harmony" and so on (`Format::name`).
     def format = @info["format"]
 
     # The model's file name.

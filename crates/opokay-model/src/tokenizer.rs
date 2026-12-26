@@ -1,12 +1,15 @@
-//! The BPE tokenizers: Qwen's byte-level one, read from an HF `tokenizer.json` or from GGUF
-//! metadata, and Gemma 4's SentencePiece-style one (GGUF `gemma4`).
+//! The tokenizers: Qwen's byte-level BPE, read from an HF `tokenizer.json` or from GGUF
+//! metadata, Gemma 4's SentencePiece-style BPE (GGUF `gemma4`) and LLM-jp-4's Unigram model
+//! (`tokenizer.json`, GGUF `t5`).
 //!
 //! Encoding: split the text on the added tokens (`<|im_start|>`, `<think>`, ...), then
 //! - byte-level: normalize the rest to NFC, cut it into pieces with the pre-tokenizer's regular
 //!   expression, map each piece's bytes to the byte-level alphabet and merge pairs by rank;
 //! - SentencePiece-style: spaces become `▁`, the text is cut only into runs of newlines and of
 //!   other characters, and a run's characters (bytes, `<0xXX>`, for one the vocabulary lacks)
-//!   are merged by rank; a run of newlines that is a token is that token.
+//!   are merged by rank; a run of newlines that is a token is that token;
+//! - Unigram: a `▁` goes in front, spaces become `▁`, and the text is cut into the tokens whose
+//!   scores add up to the most (a character the vocabulary lacks becomes its bytes).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -73,6 +76,80 @@ fn pair(l: u32, r: u32) -> u64 {
 enum Kind {
     ByteLevel,
     SentencePiece,
+    Unigram,
+}
+
+/// The tokens of a Unigram model by their text, as a trie over bytes, with their scores.
+struct Unigram {
+    /// `(node, byte) -> node`; the root is 0.
+    next: HashMap<u64, u32, BuildHasherDefault<PairHasher>>,
+    /// The token a node ends, if any, and its score.
+    ends: Vec<Option<(u32, f64)>>,
+    /// The score of a character that is no token: the lowest of the vocabulary's less 10, as in
+    /// SentencePiece and HF's `tokenizers`.
+    unk_score: f64,
+}
+
+impl Unigram {
+    fn new(vocab: &[(String, u32, f64)]) -> Self {
+        let mut u = Unigram { next: HashMap::default(), ends: vec![None], unk_score: 0.0 };
+        for (text, id, score) in vocab {
+            let mut node = 0u32;
+            for &b in text.as_bytes() {
+                let fresh = u.ends.len() as u32;
+                node = *u.next.entry(pair(node, b as u32)).or_insert(fresh);
+                if node == fresh {
+                    u.ends.push(None);
+                }
+            }
+            u.ends[node as usize] = Some((*id, *score));
+        }
+        u.unk_score = vocab.iter().map(|v| v.2).fold(f64::INFINITY, f64::min) - 10.0;
+        u
+    }
+
+    /// The best cut of `text`: each piece's end and its token (`None`: a character that is none).
+    /// Of two cuts with the same score, the one found first (the longer last piece) stays, as in
+    /// HF's `tokenizers`.
+    fn cut(&self, text: &str) -> Vec<(usize, Option<u32>)> {
+        #[derive(Clone, Copy)]
+        struct Best {
+            score: f64,
+            start: usize,
+            id: Option<u32>,
+        }
+        let bytes = text.as_bytes();
+        let mut best = vec![Best { score: f64::NEG_INFINITY, start: 0, id: None }; bytes.len() + 1];
+        best[0].score = 0.0;
+        for (at, c) in text.char_indices() {
+            let here = best[at].score;
+            let mut offer = |end: usize, score: f64, id: Option<u32>| {
+                if here + score > best[end].score {
+                    best[end] = Best { score: here + score, start: at, id };
+                }
+            };
+            let (mut node, mut whole_char) = (0u32, false);
+            for (i, &b) in bytes[at..].iter().enumerate() {
+                let Some(&n) = self.next.get(&pair(node, b as u32)) else { break };
+                node = n;
+                if let Some((id, score)) = self.ends[n as usize] {
+                    offer(at + i + 1, score, Some(id));
+                    whole_char |= i + 1 == c.len_utf8();
+                }
+            }
+            if !whole_char {
+                offer(at + c.len_utf8(), self.unk_score, None);
+            }
+        }
+        let mut cuts = Vec::new();
+        let mut end = bytes.len();
+        while end > 0 {
+            cuts.push((end, best[end].id));
+            end = best[end].start;
+        }
+        cuts.reverse();
+        cuts
+    }
 }
 
 pub struct Tokenizer {
@@ -95,7 +172,15 @@ pub struct Tokenizer {
     /// token by its bytes. A piece that is a token as it is, is that token whether or not the
     /// merges would make it (588 of Llama 3.2's 128,000 tokens are not).
     whole: Option<HashMap<Vec<u8>, u32>>,
+    unigram: Option<Unigram>,
+    /// The tokens a text starts anew after, without the space its first token stands for
+    /// (Unigram: the Harmony markers, as LLM-jp-4's own tokenizer class decodes them).
+    restarts: Vec<u32>,
 }
+
+/// The markers of the Harmony chat format (LLM-jp-4's `llmjp4_tokenizer.py`).
+const HARMONY_TOKENS: [&str; 7] =
+    ["<|start|>", "<|message|>", "<|channel|>", "<|constrain|>", "<|end|>", "<|return|>", "<|call|>"];
 
 /// GPT-2's byte -> printable character table.
 fn byte_chars() -> [char; 256] {
@@ -203,6 +288,8 @@ impl Tokenizer {
             re,
             nfc: opts.nfc,
             whole,
+            unigram: None,
+            restarts: Vec::new(),
         })
     }
 
@@ -264,15 +351,40 @@ impl Tokenizer {
             re,
             nfc: false,
             whole: None,
+            unigram: None,
+            restarts: Vec::new(),
         })
     }
 
-    /// From the text of an HF `tokenizer.json` (a BPE model with the byte-level pre-tokenizer),
-    /// split with the regular expression its pre-tokenizer names (Qwen3.5's when it names none).
+    /// A Unigram model with byte fallback (LLM-jp-4) from its tokens with their scores (spaces as
+    /// `▁`, the byte tokens `<0xXX>` among them) and the added tokens.
+    pub fn new_unigram(vocab: &[(String, u32, f64)], added: Vec<AddedToken>) -> Result<Self> {
+        let is_byte = |t: &str| t.len() == 6 && t.starts_with("<0x") && t.ends_with('>');
+        let plain: Vec<(String, u32)> = vocab.iter().map(|(t, id, _)| (t.clone(), *id)).collect();
+        let (byte_tokens, plain): (Vec<_>, Vec<_>) = plain.into_iter().partition(|(t, _)| is_byte(t));
+        let restarts = added.iter().filter(|a| HARMONY_TOKENS.contains(&a.content.as_str())).map(|a| a.id).collect();
+        // (the ids' bytes and the byte tokens are the SentencePiece-style tokenizer's)
+        let base = Self::new_sentencepiece(&plain, &byte_tokens, &[], added)?;
+        Ok(Tokenizer {
+            kind: Kind::Unigram,
+            char_ids: HashMap::new(),
+            unigram: Some(Unigram::new(vocab)),
+            restarts,
+            ..base
+        })
+    }
+
+    /// From the text of an HF `tokenizer.json`: a BPE model with the byte-level pre-tokenizer,
+    /// split with the regular expression its pre-tokenizer names (Qwen3.5's when it names none), or
+    /// LLM-jp-4's Unigram model.
     pub fn from_hf_json(text: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(text).context("parsing tokenizer.json")?;
         let model = root.get("model").context("tokenizer.json: model missing")?;
-        ensure!(model.get("type").and_then(Value::as_str) == Some("BPE"), "tokenizer.json: not a BPE model");
+        let kind = model.get("type").and_then(Value::as_str);
+        if kind == Some("Unigram") {
+            return Self::from_hf_unigram(&root);
+        }
+        ensure!(kind == Some("BPE"), "tokenizer.json: a {kind:?} model is not supported (expected BPE or Unigram)");
         let vocab: Vec<(String, u32)> = model
             .get("vocab")
             .and_then(Value::as_object)
@@ -295,28 +407,66 @@ impl Tokenizer {
                 _ => bail!("unexpected merge entry {m}"),
             })
             .collect::<Result<Vec<_>>>()?;
-        let added = root
-            .get("added_tokens")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .map(|t| {
-                        Ok(AddedToken {
-                            content: t["content"].as_str().context("added token content")?.to_string(),
-                            id: t["id"].as_u64().context("added token id")? as u32,
-                            special: t["special"].as_bool().unwrap_or(false),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let added = hf_added_tokens(&root)?;
         let pattern = split_pattern(&root["pre_tokenizer"])?.unwrap_or(PATTERN);
         let opts = ByteLevelOpts {
             nfc: root.get("normalizer").is_some_and(normalizes_to_nfc),
             ignore_merges: model.get("ignore_merges").and_then(Value::as_bool).unwrap_or(false),
         };
         Self::byte_level(&vocab, &merges, added, pattern, opts)
+    }
+
+    /// The Unigram model of a `tokenizer.json` with LLM-jp-4's normalizer (a `▁` in front, spaces
+    /// as `▁`), byte fallback and no pre-tokenizer; one that does anything else is refused.
+    fn from_hf_unigram(root: &Value) -> Result<Self> {
+        let model = &root["model"];
+        ensure!(model["byte_fallback"] == true, "tokenizer.json: a Unigram model without byte_fallback");
+        ensure!(root["pre_tokenizer"].is_null(), "tokenizer.json: a Unigram model with a pre-tokenizer");
+        let replace =
+            |re: &str, to: &str| serde_json::json!({"type": "Replace", "pattern": {"Regex": re}, "content": to});
+        let normalizer = serde_json::json!({
+            "type": "Sequence", "normalizers": [replace(r"(?<!\n)^", "▁"), replace(" ", "▁")],
+        });
+        ensure!(
+            root["normalizer"] == normalizer,
+            "tokenizer.json: a Unigram model with another normalizer than LLM-jp-4's"
+        );
+        let vocab: Vec<(String, u32, f64)> = model["vocab"]
+            .as_array()
+            .context("tokenizer.json: vocab missing")?
+            .iter()
+            .enumerate()
+            .map(|(id, e)| {
+                Ok((e[0].as_str().context("vocab token")?.into(), id as u32, e[1].as_f64().context("score")?))
+            })
+            .collect::<Result<_>>()?;
+        Self::new_unigram(&vocab, hf_added_tokens(root)?)
+    }
+
+    /// llama.cpp's `t5` (Unigram) model of a GGUF file, as LLM-jp-4's: a space in front, the
+    /// others kept, no character map. The scores of the byte and control tokens are not the
+    /// `tokenizer.json`'s there (0), which the byte tokens get back.
+    fn from_gguf_unigram(g: &Gguf) -> Result<Self> {
+        let flag = |k: &str| matches!(g.meta.get(&format!("tokenizer.ggml.{k}")), Some(Meta::Bool(true)));
+        ensure!(
+            flag("add_space_prefix")
+                && !flag("remove_extra_whitespaces")
+                && !flag("treat_whitespace_as_suffix")
+                && !flag("normalizer.nfc")
+                && !g.meta.contains_key("tokenizer.ggml.precompiled_charsmap"),
+            "GGUF tokenizer \"t5\" with another normalization than LLM-jp-4's is not supported"
+        );
+        let scores = gguf_array(g, "tokenizer.ggml.scores")?;
+        let GgufVocab { vocab, added, bytes } = GgufVocab::read(g)?;
+        let vocab: Vec<(String, u32, f64)> = vocab
+            .into_iter()
+            .map(|(t, id)| {
+                let score = scores.get(id as usize).and_then(Meta::as_f64).context("GGUF token score")?;
+                Ok((t, id, score))
+            })
+            .chain(bytes.into_iter().map(|(t, id)| Ok((t, id, 0.0))))
+            .collect::<Result<_>>()?;
+        Self::new_unigram(&vocab, added)
     }
 
     /// From the `tokenizer.ggml.*` metadata of a GGUF file (llama.cpp's `gpt2` model with the
@@ -327,7 +477,10 @@ impl Tokenizer {
         if model == "gemma4" {
             return Self::from_gguf_gemma4(g);
         }
-        ensure!(model == "gpt2", "GGUF tokenizer {model:?} is not supported (expected gpt2 or gemma4)");
+        if model == "t5" {
+            return Self::from_gguf_unigram(g);
+        }
+        ensure!(model == "gpt2", "GGUF tokenizer {model:?} is not supported (expected gpt2, gemma4 or t5)");
         let pre = g.meta.get("tokenizer.ggml.pre").and_then(Meta::as_str).unwrap_or("");
         let arch = g.meta.get("general.architecture").and_then(Meta::as_str);
         let pattern = match pre {
@@ -436,6 +589,18 @@ impl Tokenizer {
         }
         if self.kind == Kind::SentencePiece {
             return self.encode_sentencepiece(text, out);
+        }
+        if let Some(u) = &self.unigram {
+            let text = format!("▁{}", text.replace(' ', "▁"));
+            let mut from = 0;
+            for (end, id) in u.cut(&text) {
+                match id {
+                    Some(id) => out.push(id),
+                    None => out.extend(text.as_bytes()[from..end].iter().map(|&b| self.byte_ids[b as usize])),
+                }
+                from = end;
+            }
+            return;
         }
         let owned;
         let text = if !self.nfc || is_nfc_quick(text.chars()) == IsNormalized::Yes {
@@ -547,16 +712,29 @@ impl Tokenizer {
     }
 
     /// The bytes of `ids`. Ids that are not tokens are skipped; special tokens too when
-    /// `skip_special` is set.
+    /// `skip_special` is set. (A Unigram text's first space, the one encoding put there, is not
+    /// given back.)
     pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Vec<u8> {
-        let mut out = Vec::new();
+        let (mut out, mut started) = (Vec::new(), false);
         for &id in ids {
-            let i = id as usize;
-            if i < self.bytes.len() && !(skip_special && self.is_special[i]) {
-                out.extend_from_slice(&self.bytes[i]);
-            }
+            self.decode_one(id, skip_special, &mut started, &mut out);
         }
         out
+    }
+
+    /// Adds the bytes of `id` to `out`. `started`: whether the text the token belongs to has begun
+    /// (a Unigram text begins at the start and after each Harmony marker).
+    fn decode_one(&self, id: u32, skip_special: bool, started: &mut bool, out: &mut Vec<u8>) {
+        let i = id as usize;
+        if i < self.bytes.len() && !(skip_special && self.is_special[i]) {
+            let b = self.bytes[i].as_slice();
+            let first = self.kind == Kind::Unigram && !*started;
+            out.extend_from_slice(if first { b.strip_prefix(b" ").unwrap_or(b) } else { b });
+            *started |= !b.is_empty();
+        }
+        if self.restarts.contains(&id) {
+            *started = false;
+        }
     }
 
     /// The text of `ids`; bytes that are not valid UTF-8 become U+FFFD.
@@ -570,6 +748,7 @@ impl Tokenizer {
 #[derive(Default)]
 pub struct StreamDecoder {
     pending: Vec<u8>,
+    started: bool,
 }
 
 impl StreamDecoder {
@@ -579,7 +758,7 @@ impl StreamDecoder {
 
     /// The text this token completes (possibly empty).
     pub fn push(&mut self, tok: &Tokenizer, id: u32, skip_special: bool) -> String {
-        self.pending.extend(tok.decode_bytes(&[id], skip_special));
+        tok.decode_one(id, skip_special, &mut self.started, &mut self.pending);
         let valid = match std::str::from_utf8(&self.pending) {
             Ok(_) => self.pending.len(),
             // An incomplete character at the end waits; anything else is invalid for good.
@@ -597,6 +776,22 @@ impl StreamDecoder {
         self.pending.clear();
         out
     }
+}
+
+/// The `added_tokens` of a `tokenizer.json`.
+fn hf_added_tokens(root: &Value) -> Result<Vec<AddedToken>> {
+    root["added_tokens"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            Ok(AddedToken {
+                content: t["content"].as_str().context("added token content")?.to_string(),
+                id: t["id"].as_u64().context("added token id")? as u32,
+                special: t["special"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
 /// The regular expression of a `tokenizer.json` pre-tokenizer's `Split` (on its own, or in a
@@ -811,6 +1006,41 @@ mod tests {
         assert_eq!(Tokenizer::from_hf_json(&json(false)).unwrap().encode("xyz").len(), 3);
         // (a token among others in the text is still found by the pieces' split)
         assert_eq!(Tokenizer::from_hf_json(&json(true)).unwrap().encode("xyz xyz").len(), 1 + 4);
+    }
+
+    /// A Unigram vocabulary: the byte tokens (0 to 255), a few words, `<|message|>`.
+    fn tiny_unigram() -> Tokenizer {
+        let mut vocab: Vec<(String, u32, f64)> = (0..256).map(|b| (format!("<0x{b:02X}>"), b, 0.0)).collect();
+        for (t, score) in [("▁", -3.0), ("a", -4.0), ("b", -4.0), ("ab", -5.0), ("▁a", -5.0), ("▁ab", -9.0)] {
+            vocab.push((t.into(), vocab.len() as u32, score));
+        }
+        let added = vec![AddedToken { content: "<|message|>".into(), id: 262, special: true }];
+        Tokenizer::new_unigram(&vocab, added).unwrap()
+    }
+
+    #[test]
+    fn unigram_takes_the_best_cut() {
+        let t = tiny_unigram();
+        let (sp, b, ab, sp_a) = (256, 258, 259, 260);
+        // ("▁ab": ▁ + ab = -8 beats ▁ab = -9 and ▁a + b = -9)
+        assert_eq!(t.encode("ab"), [sp, ab]);
+        // (every text between added tokens gets its `▁`)
+        assert_eq!(t.encode("a<|message|>a b"), [sp_a, 262, sp_a, sp, b]);
+        // (no token for a newline or あ: their bytes)
+        assert_eq!(t.encode("\nあ"), [sp, 0x0a, 0xe3, 0x81, 0x82]);
+        assert_eq!(t.encode(""), [0u32; 0]);
+    }
+
+    #[test]
+    fn unigram_decodes_without_the_space_in_front() {
+        let t = tiny_unigram();
+        for text in ["ab a", " a", "a<|message|>a b", "a<|message|> a<|message|>", "\nあ b"] {
+            let ids = t.encode(text);
+            assert_eq!(t.decode(&ids, false), text);
+            let mut d = StreamDecoder::new();
+            let streamed: String = ids.iter().map(|&i| d.push(&t, i, false)).collect();
+            assert_eq!(streamed + &d.finish(), text);
+        }
     }
 
     #[test]
