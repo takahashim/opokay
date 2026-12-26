@@ -89,10 +89,14 @@ fn main() -> Result<()> {
         println!("tokenizer check: {n} tokens compared, {diff} differ (opokay has {} in all)", ids.len());
     }
 
+    // (the BOS llama.cpp put first: Llama 3's, LLM-jp-4's, Gemma's; Qwen has none)
+    let bos = ["<|begin_of_text|>", "<|startoftext|>", "<bos>"].iter().find_map(|b| tok.token_id(b));
+    let bos = bos.filter(|b| tokens.first() == Some(b));
+
     let opts = Options { kv_tokens: n_ctx, slots: 1, snapshots: 0 };
     if cpu {
         let model = Model::load(&model_path, Cpu::with_embedding(EmbeddingRows::LikeGpu), opts)?;
-        return kld(model, &tokens, n_ctx, n_vocab, chunks, &mut f);
+        return kld(model, &tokens, bos, n_ctx, n_vocab, chunks, &mut f);
     }
     let mut gpu = GpuBackend::new()?;
     let quant = if f32_path {
@@ -113,12 +117,13 @@ fn main() -> Result<()> {
     if let Some(n) = pass {
         model.chunk = n;
     }
-    kld(model, &tokens, n_ctx, n_vocab, chunks, &mut f)
+    kld(model, &tokens, bos, n_ctx, n_vocab, chunks, &mut f)
 }
 
 fn kld<B: Backend>(
     mut model: Model<B>,
     tokens: &[u32],
+    bos: Option<u32>,
     n_ctx: usize,
     n_vocab: usize,
     chunks: usize,
@@ -143,9 +148,14 @@ fn kld<B: Backend>(
     let (mut same_top, mut max_p_diff, mut count) = (0usize, 0f64, 0usize);
     let t = Instant::now();
     for c in 0..chunks {
-        let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+        let mut chunk = tokens[c * n_ctx..(c + 1) * n_ctx].to_vec();
+        // (a model with a BOS: llama-perplexity puts it over every chunk's first token, but the file
+        // keeps the text's token there)
+        if let Some(b) = bos {
+            chunk[0] = b;
+        }
         let mut st = model.new_state()?;
-        let logits = model.forward_rows(&mut st, chunk, &rows)?;
+        let logits = model.forward_rows(&mut st, &chunk, &rows)?;
         model.free_state(st);
         f.read_exact(&mut buf)?;
         for (i, row) in logits.chunks(vocab).enumerate() {
