@@ -5,12 +5,12 @@ use anyhow::Result;
 use opokay_core::{PAGE, TensorRef};
 use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4, Qwen4Ops, QwenOps};
 
-use super::gpu::{QwenGpu, QwenStore, Run, SlotScratch, qk_prep, vector};
+use super::gpu::{PassState, QwenGpu, QwenStore, Run, SlotScratch, qk_prep, vector};
 use crate::commands::grid;
 use crate::dev::Dev;
 use crate::plan::TILE_MIN_ROWS;
 use crate::qwen::kernels::ModelKernel;
-use crate::{Buf, MetaBuf, Tensor, Weight};
+use crate::{Buf, Gpu, MetaBuf, Tensor, Weight};
 
 /// Qwen4's sequence state beyond the DeltaNet's and the KV's.
 pub(super) struct Q4Store {
@@ -306,92 +306,110 @@ impl Qwen4Ops for QwenGpu {
         idx: &IndexerWeights<Weight>,
         iqk: &Tensor,
     ) -> Tensor {
-        let c = &store.cfg;
-        let q4 = c.qwen4().expect("a Qwen4 model");
-        let (nh, nkv, hd, eps) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rms_norm_eps);
-        let (ih, id, ratio, nb) = (q4.idx_heads, q4.idx_dim, q4.ratio, q4.budget / q4.ratio);
-        let (t, rope) = (q.rows, store.rope_for(full, false));
-        let st = store.q4.as_ref().expect("Qwen4's state");
+        let q4 = store.cfg.qwen4().expect("a Qwen4 model");
         let max_len = self.pass.pos.iter().max().map_or(0, |&p| p as usize + 1);
-        {
-            // the indexer's queries (normed, rotated) and its raw keys; the keys pooled from the groups this pass completes
-            let mut g = self.gpu.g();
-            let iq = g.tensor(t, ih * id);
-            let (rows, pages, runs) =
-                (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages), g.meta_buf(MetaBuf::QwRuns));
-            g.dispatch(
-                ModelKernel::Q4IdxPrep,
-                &[iq.buf(), &st.ik[full], iqk.buf(), vector(&idx.q_norm), &rope.buf, &rows],
-                &[ih as u32, id as u32, eps.to_bits(), rope.half as u32, store.max_pos as u32],
-                ((ih + 1) as u32, t as u32),
-            );
-            let groups = self
-                .pass
-                .runs
-                .iter()
-                .map(|&Run { first: r0, rows: n, .. }| {
-                    (self.pass.pos[r0 + n - 1] as usize + 1) / ratio - self.pass.pos[r0] as usize / ratio
-                })
-                .max()
-                .unwrap_or(0);
-            if groups > 0 {
-                g.dispatch(
-                    ModelKernel::Q4IdxPool,
-                    &[&st.pk[full], &st.ik[full], vector(&idx.k_norm), &rope.buf, &rows, &pages, &runs],
-                    &[id as u32, ratio as u32, eps.to_bits(), rope.half as u32, store.max_pos as u32, PAGE as u32],
-                    (groups as u32, self.pass.runs.len() as u32),
-                );
-            }
-            if max_len < (nb + 1) * ratio {
-                // (no row has more than `nb` complete groups to choose from: it attends to all its keys)
-                drop(g);
-                return self.gated_attention(store, full, 0, q, k, v, Some(q_norm), Some(k_norm));
-            }
-            let qo = qk_prep(&mut g, store, full, q, k, v, Some(q_norm), Some(k_norm));
-            let stride = max_len / ratio + 1;
-            let (sc, sel) = (g.tensor(t, stride), g.tensor(t, nb));
-            g.dispatch(
-                ModelKernel::Q4IdxScore { ih },
-                &[sc.buf(), iq.buf(), &st.pk[full], &rows, &pages],
-                &[ih as u32, id as u32, ratio as u32, nb as u32, stride as u32, PAGE as u32],
-                (stride.div_ceil(128) as u32, t as u32),
-            );
-            g.dispatch(
-                ModelKernel::Q4IdxSelect,
-                &[sel.buf(), sc.buf(), &rows],
-                &[nb as u32, ratio as u32, stride as u32],
-                (1, t as u32),
-            );
-            let o = g.tensor(t, nh * hd);
-            let scale: f32 = 1.0 / (hd as f32).sqrt();
-            let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
-            let gq = nh / nkv;
-            // (a few rows fill few workgroups, a (KV head, row) each: the keys go in ranges, one
-            // workgroup each, and are merged)
-            let splits = if t <= TILE_MIN_ROWS { IDX_SPLITS } else { 1 };
-            if splits == 1 {
-                g.dispatch(
-                    ModelKernel::Q4IdxAttn { hd, g: gq, f16: store.kv.f16, split: false },
-                    &[o.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
-                    &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32, 1],
-                    (nkv as u32, t as u32),
-                );
-            } else {
-                let part = g.tensor(t, nkv * splits * gq * (hd + 2));
-                g.dispatch(
-                    ModelKernel::Q4IdxAttn { hd, g: gq, f16: store.kv.f16, split: true },
-                    &[part.buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
-                    &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32, splits as u32],
-                    ((nkv * splits) as u32, t as u32),
-                );
-                g.dispatch(
-                    ModelKernel::Q4IdxMerge { g: gq },
-                    &[o.buf(), part.buf(), q.buf()],
-                    &[nh as u32, nkv as u32, splits as u32, hd as u32],
-                    (nkv as u32, t as u32),
-                );
-            }
-            o
+        let mut g = self.gpu.g();
+        let iq = index_keys(&mut g, store, &self.pass, full, idx, iqk);
+        if max_len < q4.budget + q4.ratio {
+            // (no row has more than the budget's complete groups to choose from: it attends to all its keys)
+            drop(g);
+            return self.gated_attention(store, full, 0, q, k, v, Some(q_norm), Some(k_norm));
         }
+        let qo = qk_prep(&mut g, store, full, q, k, v, Some(q_norm), Some(k_norm));
+        let sel = select_groups(&mut g, store, full, &iq, max_len);
+        attend_selected(&mut g, store, full, q, &qo, &sel)
     }
+}
+
+/// The indexer's part of attention layer `full` that every pass has: its queries (normed,
+/// rotated), which it returns, its raw keys, and the keys pooled from the groups the pass
+/// completes.
+fn index_keys(
+    g: &mut Gpu,
+    store: &QwenStore,
+    pass: &PassState,
+    full: usize,
+    idx: &IndexerWeights<Weight>,
+    iqk: &Tensor,
+) -> Tensor {
+    let q4 = store.cfg.qwen4().expect("a Qwen4 model");
+    let st = store.q4.as_ref().expect("Qwen4's state");
+    let (ih, id, ratio, eps) = (q4.idx_heads, q4.idx_dim, q4.ratio, store.cfg.rms_norm_eps);
+    let (t, rope) = (iqk.rows, store.rope_for(full, false));
+    let iq = g.tensor(t, ih * id);
+    let (rows, pages, runs) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages), g.meta_buf(MetaBuf::QwRuns));
+    g.dispatch(
+        ModelKernel::Q4IdxPrep,
+        &[iq.buf(), &st.ik[full], iqk.buf(), vector(&idx.q_norm), &rope.buf, &rows],
+        &[ih as u32, id as u32, eps.to_bits(), rope.half as u32, store.max_pos as u32],
+        ((ih + 1) as u32, t as u32),
+    );
+    let completed =
+        |r: &Run| (pass.pos[r.first + r.rows - 1] as usize + 1) / ratio - pass.pos[r.first] as usize / ratio;
+    let groups = pass.runs.iter().map(completed).max().unwrap_or(0);
+    if groups > 0 {
+        g.dispatch(
+            ModelKernel::Q4IdxPool,
+            &[&st.pk[full], &st.ik[full], vector(&idx.k_norm), &rope.buf, &rows, &pages, &runs],
+            &[id as u32, ratio as u32, eps.to_bits(), rope.half as u32, store.max_pos as u32, PAGE as u32],
+            (groups as u32, pass.runs.len() as u32),
+        );
+    }
+    iq
+}
+
+/// The groups of positions each row attends to, `[rows, budget / ratio]`: the best by the
+/// indexer's queries `iq` against the pooled keys. (`max_len`: the keys of the longest row.)
+fn select_groups(g: &mut Gpu, store: &QwenStore, full: usize, iq: &Tensor, max_len: usize) -> Tensor {
+    let q4 = store.cfg.qwen4().expect("a Qwen4 model");
+    let st = store.q4.as_ref().expect("Qwen4's state");
+    let (ih, id, ratio, nb) = (q4.idx_heads, q4.idx_dim, q4.ratio, q4.budget / q4.ratio);
+    let (t, stride) = (iq.rows, max_len / ratio + 1);
+    let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
+    let (sc, sel) = (g.tensor(t, stride), g.tensor(t, nb));
+    g.dispatch(
+        ModelKernel::Q4IdxScore { ih },
+        &[sc.buf(), iq.buf(), &st.pk[full], &rows, &pages],
+        &[ih as u32, id as u32, ratio as u32, nb as u32, stride as u32, PAGE as u32],
+        (stride.div_ceil(128) as u32, t as u32),
+    );
+    g.dispatch(
+        ModelKernel::Q4IdxSelect,
+        &[sel.buf(), sc.buf(), &rows],
+        &[nb as u32, ratio as u32, stride as u32],
+        (1, t as u32),
+    );
+    sel
+}
+
+/// The attention of the prepared queries `qo` (`q`: the projection, for the gate) to the groups
+/// `sel`.
+fn attend_selected(g: &mut Gpu, store: &QwenStore, full: usize, q: &Tensor, qo: &Tensor, sel: &Tensor) -> Tensor {
+    let c = &store.cfg;
+    let (t, nh, nkv, hd, f16) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim, store.kv.f16);
+    let (ratio, nb, gq) = (c.qwen4().expect("a Qwen4 model").ratio, sel.cols, nh / nkv);
+    let scale: f32 = 1.0 / (hd as f32).sqrt();
+    let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
+    let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
+    let o = g.tensor(t, nh * hd);
+    // (a few rows fill few workgroups, a (KV head, row) each: the keys go in ranges, one
+    // workgroup each, and are merged)
+    let splits = if t <= TILE_MIN_ROWS { IDX_SPLITS } else { 1 };
+    let split = splits > 1;
+    let part = split.then(|| g.tensor(t, nkv * splits * gq * (hd + 2)));
+    g.dispatch(
+        ModelKernel::Q4IdxAttn { hd, g: gq, f16, split },
+        &[part.as_ref().unwrap_or(&o).buf(), qo.buf(), &kc, &vc, q.buf(), sel.buf(), &rows, &pages],
+        &[nh as u32, nkv as u32, ratio as u32, nb as u32, scale.to_bits(), PAGE as u32, splits as u32],
+        ((nkv * splits) as u32, t as u32),
+    );
+    if let Some(part) = part {
+        g.dispatch(
+            ModelKernel::Q4IdxMerge { g: gq },
+            &[o.buf(), part.buf(), q.buf()],
+            &[nh as u32, nkv as u32, splits as u32, hd as u32],
+            (nkv as u32, t as u32),
+        );
+    }
+    o
 }
