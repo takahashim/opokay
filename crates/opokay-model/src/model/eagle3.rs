@@ -9,7 +9,7 @@
 //!
 //! The layer's attention reads `[in_norm(e); hidden_norm(g)]`, twice the hidden width: its q, k and
 //! v are split by columns into two products each. Its RoPE is scaled (YaRN), so the store has a
-//! table of its own for the head's KV layer ([`Config::draft_inv_freq`]).
+//! table of its own for the head's KV layer ([`crate::backend::DraftRope`]).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,9 +18,10 @@ use anyhow::{Context, Result, ensure};
 use opokay_core::{TensorRef, Weights, ggml::GgmlType};
 use serde_json::Value;
 
-use super::{Model, products};
+use super::draft::load_matrix;
+use super::products;
 use crate::backend::{Backend, Qkv};
-use crate::config::{Config, Family, LayerKind};
+use crate::config::Config;
 
 /// A tensor every such head has (its name tells the file from an MTP head's).
 pub(super) const MARK: &str = "midlayer.hidden_norm.weight";
@@ -36,6 +37,8 @@ pub fn is_eagle3(path: &Path) -> bool {
 }
 
 pub(super) struct Eagle3<W> {
+    /// The RoPE frequencies of its attention.
+    inv_freq: Vec<f32>,
     /// The main model's layers whose inputs `g` is made of, and the columns of `fc` for each.
     mix: [(usize, W); 3],
     in_norm: W,
@@ -126,6 +129,10 @@ impl<W> Eagle3<W> {
         self.qkv_e.iter().chain(&self.qkv_g).chain([&self.o, &self.gate_up, &self.down]).chain(mix).collect()
     }
 
+    pub(super) fn inv_freq(&self) -> &[f32] {
+        &self.inv_freq
+    }
+
     pub(super) fn lm_head(&self) -> &W {
         &self.lm_head
     }
@@ -149,24 +156,25 @@ fn yarn(dim: usize, theta: f64, factor: f64, original: f64) -> (Vec<f32>, f32) {
     (inv, scale as f32)
 }
 
-impl<B: Backend> Model<B> {
-    /// Loads an EAGLE-3 head from its tensors `map` and the `config.json` beside their `file`.
-    pub(super) fn load_eagle3(
-        &mut self,
+impl<W> Eagle3<W> {
+    /// The head of the model `cfg`, from its tensors `map` and the `config.json` beside their `file`.
+    pub(super) fn load<B: Backend<Weight = W>>(
+        b: &mut B,
+        cfg: &Config,
         map: &HashMap<String, TensorRef>,
         file: &Path,
         requant: Option<GgmlType>,
-    ) -> Result<()> {
-        ensure!(self.cfg.is_llama(), "an EAGLE-3 head goes with a Llama model");
+    ) -> Result<Self> {
+        ensure!(cfg.is_llama(), "an EAGLE-3 head goes with a Llama model");
         let path = file.with_file_name("config.json");
         let text = std::fs::read_to_string(&path).with_context(|| format!("the head's {}", path.display()))?;
         let c: Value = serde_json::from_str(&text)?;
         let num =
             |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).with_context(|| format!("config.json: {k} missing"));
-        let (h, vocab) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        let (h, vocab) = (cfg.hidden_size, cfg.vocab_size);
         let own = |cfg: &Config| [cfg.hidden_size, cfg.vocab_size, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim];
         let keys = ["hidden_size", "vocab_size", "num_attention_heads", "num_key_value_heads", "head_dim"];
-        for (k, want) in keys.iter().zip(own(&self.cfg)) {
+        for (k, want) in keys.iter().zip(own(cfg)) {
             let v = num(&c, k)? as usize;
             ensure!(v == want, "the draft head's {k} is {v}, the model's {want}");
         }
@@ -178,7 +186,7 @@ impl<B: Backend> Model<B> {
             Some(v) => v.as_f64().context("rope_theta")?,
             None => 10000.0,
         };
-        let dim = self.cfg.head_dim;
+        let dim = cfg.head_dim;
         let (inv_freq, mscale) = match rope {
             Some(r) => match r.get("rope_type").and_then(Value::as_str).unwrap_or("default") {
                 "default" => yarn(dim, theta, 1.0, 1.0e9),
@@ -195,16 +203,12 @@ impl<B: Backend> Model<B> {
 
         let get = |n: &str| map.get(n).with_context(|| format!("tensor {n} missing"));
         let layer = |n: &str| get(&format!("midlayer.{n}.weight"));
-        let b = &mut self.backend;
-        let mat = |b: &mut B, t: &TensorRef| match requant {
-            Some(to) => b.load_matrix(&t.requantize(to)?),
-            None => b.load_matrix(t),
-        };
+        let mat = |b: &mut B, t: &TensorRef| load_matrix(b, t, requant);
         let vector =
             |b: &mut B, t: &TensorRef| b.load_vector(&t.to_f32_vec().iter().map(|w| w - 1.0).collect::<Vec<_>>());
 
         // (the layers EAGLE-3 reads unless a config says others: the ones vLLM and llama.cpp take)
-        let n = self.cfg.layers.len();
+        let n = cfg.layers.len();
         let at: Vec<usize> = match c.get("eagle_aux_hidden_state_layer_ids").and_then(Value::as_array) {
             Some(v) => v.iter().filter_map(Value::as_u64).map(|v| v as usize).collect(),
             None => vec![2, n / 2, n.saturating_sub(3)],
@@ -216,7 +220,7 @@ impl<B: Backend> Model<B> {
         let (fb, fc) = rest.split_cols(h)?;
         let mix = [(at[0], mat(b, &fa)?), (at[1], mat(b, &fb)?), (at[2], mat(b, &fc)?)];
 
-        let mut halves = |n: &str| -> Result<(B::Weight, B::Weight)> {
+        let mut halves = |n: &str| -> Result<(W, W)> {
             let t = layer(n)?;
             ensure!(t.shape[1] == 2 * h, "the head's {n} has shape {:?}", t.shape);
             let (e, g) = t.split_cols(h)?;
@@ -234,7 +238,8 @@ impl<B: Backend> Model<B> {
         ensure!(tokens.iter().all(|&t| (t as usize) < vocab), "the head has tokens the model does not");
 
         let gate_up = TensorRef::stack_rows(&[layer("mlp.gate_proj")?, layer("mlp.up_proj")?])?;
-        self.eagle3 = Some(Eagle3 {
+        Ok(Eagle3 {
+            inv_freq,
             mix,
             in_norm: vector(b, layer("input_layernorm")?)?,
             hidden_norm: vector(b, layer("hidden_norm")?)?,
@@ -248,12 +253,7 @@ impl<B: Backend> Model<B> {
             norm: vector(b, get("norm.weight")?)?,
             lm_head: mat(b, out)?,
             tokens,
-        });
-        if let Family::Llama { draft_inv_freq, .. } = &mut self.cfg.family {
-            *draft_inv_freq = Some(inv_freq);
-        }
-        self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
-        self.rebuild_store()
+        })
     }
 }
 

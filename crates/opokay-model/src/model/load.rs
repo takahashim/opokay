@@ -2,12 +2,17 @@
 //! of either checkpoint format ([`Source`]), counting the bytes of the matrices as the file
 //! stores them.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, ensure};
 use opokay_core::{KvCache, PAGE, TensorRef};
 
-use super::qwen4::{self, Q4Layer, Q4Weights};
-use super::{Ffn, Layer, Mixer, Model, Options, OutputHead, PerLayer, PerLayerInputs, SeqPool, Source};
-use crate::backend::{Act, AttnSpec, Backend, DeltaNetWeights, HcWeights, IndexerWeights, MoeWeights, PleWeights};
+use super::layer::{Ffn, Layer, Mixer, PerLayer, PerLayerInputs};
+use super::qwen4::{Mtp4, Q4Layer, Q4Weights};
+use super::{Model, Options, OutputHead, SeqPool, Source};
+use crate::backend::{
+    Act, AttnSpec, Backend, DeltaNetWeights, HcWeights, IndexerWeights, MoeWeights, PleWeights, StoreSpec,
+};
 use crate::config::{Config, Gemma4, LayerKind, Moe};
 
 /// Puts tensors into a backend and counts the bytes of the matrices among them.
@@ -453,36 +458,32 @@ impl<B: Backend> Loader<'_, B> {
     }
 }
 
-impl<B: Backend> Model<B> {
-    /// Loads Qwen4's MTP block (`blk.N.*` after the model's layers, and `blk.N.nextn.*`) from the
-    /// model's GGUF file.
-    pub(super) fn load_mtp_q4(&mut self, path: &std::path::Path) -> Result<()> {
-        let map = opokay_core::gguf::Gguf::open(path)?.tensors.into_iter().collect();
-        let s = Source { map, gguf: true, plain_norm: false };
-        let cfg = self.cfg.clone();
-        let q = cfg.qwen4().context("a Qwen4 model")?;
-        let (n, h) = (cfg.num_layers(), cfg.hidden_size);
-        let g = format!("blk.{n}.");
-        let mut ld = Loader { s: &s, b: &mut self.backend, bytes: 0 };
-        let layer = ld.qwen4_layer(&cfg, "", n, LayerKind::Full)?;
-        let fc = s.get("", &format!("{g}nextn.eh_proj.weight"))?;
-        ensure!(fc.shape == [h, 2 * h], "the MTP block's eh_proj has shape {:?}", fc.shape);
-        let (fc_e, fc_h) = fc.split_cols(h)?;
-        let enorm = ld.vector(&s.norm("", &format!("{g}nextn.enorm.weight"))?)?;
-        let hnorm = ld.vector(&s.norm("", &format!("{g}nextn.hnorm.weight"))?)?;
-        let mtp = qwen4::Mtp4 {
-            layer,
-            fc_e: ld.mat(&fc_e)?,
-            fc_h: ld.mat(&fc_h)?,
-            enorm,
-            hnorm,
-            head: ld.hc("", &format!("{g}nextn.hc_head"), q.hc, q.hc_lowrank, false)?,
-        };
-        self.mtp4 = Some(mtp);
-        self.mtp_full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
-        self.rebuild_store()
-    }
+/// Qwen4's MTP block (`blk.N.*` after the model's layers, and `blk.N.nextn.*`) from the model's
+/// GGUF file `path`.
+pub(super) fn mtp_block<B: Backend>(b: &mut B, cfg: &Config, path: &Path) -> Result<Mtp4<B::Weight>> {
+    let map = opokay_core::gguf::Gguf::open(path)?.tensors.into_iter().collect();
+    let s = Source { map, gguf: true, plain_norm: false };
+    let q = cfg.qwen4().context("a Qwen4 model")?;
+    let (n, h) = (cfg.num_layers(), cfg.hidden_size);
+    let g = format!("blk.{n}.");
+    let mut ld = Loader { s: &s, b, bytes: 0 };
+    let layer = ld.qwen4_layer(cfg, "", n, LayerKind::Full)?;
+    let fc = s.get("", &format!("{g}nextn.eh_proj.weight"))?;
+    ensure!(fc.shape == [h, 2 * h], "the MTP block's eh_proj has shape {:?}", fc.shape);
+    let (fc_e, fc_h) = fc.split_cols(h)?;
+    let enorm = ld.vector(&s.norm("", &format!("{g}nextn.enorm.weight"))?)?;
+    let hnorm = ld.vector(&s.norm("", &format!("{g}nextn.hnorm.weight"))?)?;
+    Ok(Mtp4 {
+        layer,
+        fc_e: ld.mat(&fc_e)?,
+        fc_h: ld.mat(&fc_h)?,
+        enorm,
+        hnorm,
+        head: ld.hc("", &format!("{g}nextn.hc_head"), q.hc, q.hc_lowrank, false)?,
+    })
+}
 
+impl<B: Backend> Model<B> {
     pub(super) fn build(cfg: Config, s: Source, mut b: B, opts: Options) -> Result<Self> {
         let mut ld = Loader { s: &s, b: &mut b, bytes: 0 };
         let hf = if cfg.is_plain_stack() { "model." } else { "model.language_model." };
@@ -533,7 +534,7 @@ impl<B: Backend> Model<B> {
         let weight_bytes = ld.bytes;
         let kv_pages = opts.kv_tokens.div_ceil(PAGE);
         let slots = opts.slots + opts.snapshots;
-        let store = b.new_store(&cfg, kv_pages, slots, 1)?;
+        let store = b.new_store(&StoreSpec::new(cfg.clone(), kv_pages, slots))?;
         let mut kv = KvCache::new(kv_pages, opts.kv_tokens);
         if let (true, Some(w)) = (b.windowed_kv(), cfg.kv_window(kv_pages, slots)) {
             kv = kv.with_window(w.pages, w.reach);
@@ -551,10 +552,7 @@ impl<B: Backend> Model<B> {
             layers,
             store,
             pool: SeqPool::new(kv, slots, opts.snapshots),
-            mtp: None,
-            mtp4: None,
-            eagle3: None,
-            mtp_full: 0,
+            draft: None,
             seqs: opts.slots.max(1),
             weight_bytes,
             embed_scale,

@@ -13,127 +13,26 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
 
-use crate::backend::{AttnSpec, Backend, DeltaNetWeights, MAX_CHECKPOINTS, MoeWeights, Pass, Qkv};
+use crate::backend::{Backend, MAX_CHECKPOINTS, Pass, Qkv, StoreSpec};
 use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
 
+mod draft;
 mod eagle3;
 mod head;
+mod layer;
 mod load;
+mod mtp;
 mod qwen4;
 mod seqs;
 
+use draft::DraftHead;
 pub use eagle3::is_eagle3;
 pub use head::CANDIDATES;
 use head::OutputHead;
+use layer::{Ffn, Layer, Mixer, PerLayerInputs, Read};
 use seqs::SeqPool;
-
-enum Mixer<W> {
-    Linear {
-        qkv: W,
-        z: W,
-        /// `[b; a]`
-        ba: W,
-        out: W,
-        small: DeltaNetWeights<W>,
-    },
-    /// Qwen3.5's gated attention (`q` holds each head's query and gate) and, with `bias` and no
-    /// norms, Qwen2's plain attention.
-    Full {
-        q: W,
-        k: W,
-        v: W,
-        o: W,
-        q_norm: Option<W>,
-        k_norm: Option<W>,
-        /// Qwen2's biases of q, k and v.
-        bias: Option<[W; 3]>,
-    },
-    /// Gemma 4's attention (`GemmaOps::attention`): no output gate; `v` absent in 26B-A4B's
-    /// global layers (the keys' projection serves). `kv`: the layer's own K projection and its
-    /// norm, or (E2B, E4B's last layers) the layer whose K and V it reads.
-    Attn { spec: AttnSpec, q: W, kv: Result<(W, W), usize>, v: Option<W>, o: W, q_norm: W },
-}
-
-/// The MTP head (multi-token prediction): one more decoder layer that predicts the token
-/// after next from the main model's last hidden state (after its final norm) and the next
-/// token. The row of the pair `(h_p, x_{p+1})` sits at position `p + 1`.
-struct Mtp<W> {
-    /// `fc` split by columns: the half that takes the token's normalised embedding, and the
-    /// half that takes the normalised hidden state (`fc · [e; h] = fc_e · e + fc_h · h`).
-    fc_e: W,
-    fc_h: W,
-    enorm: W,
-    hnorm: W,
-    in_norm: W,
-    post_norm: W,
-    q: W,
-    k: W,
-    v: W,
-    o: W,
-    q_norm: W,
-    k_norm: W,
-    gate_up: W,
-    down: W,
-    norm: W,
-}
-
-/// The MLP of a layer, or its experts.
-enum Ffn<W> {
-    Dense {
-        /// `[gate; up]`
-        gate_up: W,
-        down: W,
-    },
-    Moe {
-        experts: MoeWeights<W>,
-        /// The shared expert: `[gate; up]` and down.
-        gate_up: W,
-        down: W,
-    },
-    /// Gemma 4's: an MLP and the experts side by side, each normed before and after, their
-    /// sum normed again. The router reads the layer's input normed by `router_norm` (`1 +
-    /// router_norm` = its scale over `sqrt(hidden)`), the experts read it normed by `pre_moe`.
-    Gemma { gate_up: W, down: W, post_mlp: W, experts: MoeWeights<W>, router_norm: W, pre_moe: W, post_moe: W, post: W },
-    /// Gemma 4's without experts (12B, 31B, E2B, E4B): the MLP, normed before (`ffn_norm`) and
-    /// after (`post`).
-    GemmaDense { gate_up: W, down: W, post: W },
-}
-
-/// A Gemma 4 layer's use of its per-layer input `p` (E2B, E4B), after the MLP's residual:
-/// `x += rmsnorm(proj · (gelu(gate · x) * p), post)`.
-struct PerLayer<W> {
-    gate: W,
-    proj: W,
-    post: W,
-}
-
-/// Gemma 4's per-layer inputs (E2B, E4B): for a token and a layer, `dim` values, the token's
-/// row of `table` (every layer's side by side) times `sqrt(dim / 2)` plus the same slice of
-/// `rmsnorm(proj · x / sqrt(hidden), norm) / sqrt(2)`, `x` being the scaled embedding.
-struct PerLayerInputs<W> {
-    table: W,
-    proj: W,
-    /// `norm / sqrt(2) - 1` (as `QwenOps::rmsnorm` takes it).
-    norm: W,
-    dim: usize,
-}
-
-struct Layer<W> {
-    in_norm: W,
-    /// After the mixer (qwen35: with the residual, before the FFN; Gemma 4: on the mixer's
-    /// output, before the residual).
-    post_norm: W,
-    mixer: Mixer<W>,
-    ffn: Ffn<W>,
-    /// Gemma 4: the norm before the MLP (`ffn_norm`).
-    ffn_norm: Option<W>,
-    /// Gemma 4 E2B, E4B.
-    per_layer: Option<PerLayer<W>>,
-    /// A factor on the layer's output (Gemma 4's `layer_output_scale`, else 1).
-    out_scale: f32,
-}
 
 /// How much sequence state a model keeps.
 #[derive(Debug, Clone, Copy)]
@@ -167,13 +66,8 @@ pub struct Model<B: Backend> {
     store: B::Store,
     /// The sequences' KV pages and state slots, and the snapshots.
     pool: SeqPool,
-    mtp: Option<Mtp<B::Weight>>,
-    /// Qwen4's MTP block (instead of `mtp`).
-    mtp4: Option<qwen4::Mtp4<B::Weight>>,
-    /// An EAGLE-3 draft head (instead of `mtp`).
-    eagle3: Option<eagle3::Eagle3<B::Weight>>,
-    /// The KV layer of the MTP head (after those of the full-attention layers).
-    mtp_full: usize,
+    /// The MTP head, or what the model has instead of one.
+    draft: Option<DraftHead<B::Weight>>,
     /// Sequences generating at once (`Options::slots`): with the MTP head, up to
     /// [`SPEC_SEQS`] of them verify their drafts in one pass.
     seqs: usize,
@@ -204,6 +98,22 @@ pub struct Forward {
     /// With `trace`: the activations `[T, hidden]` entering each layer, then the final norm's
     /// output (`layers + 1` entries, like HF's `hidden_states`).
     pub hidden: Vec<Vec<f32>>,
+}
+
+/// Bytes read, as the backend stores them.
+struct ReadBytes {
+    /// By a draft, of the head's layer and of the output matrix it takes.
+    head: usize,
+    out: usize,
+    /// By a decode step of the main model.
+    step: Read,
+}
+
+impl ReadBytes {
+    /// A step's bytes, to divide by.
+    fn main(&self) -> f64 {
+        self.step.all.max(1) as f64
+    }
 }
 
 /// What a pass returns: the logits of the rows asked for, with `trace` every layer's input
@@ -289,7 +199,29 @@ struct Source {
     plain_norm: bool,
 }
 
+/// The tensors of a [`Source`] whose names begin with a prefix (a layer's, mostly).
+struct Named<'a> {
+    s: &'a Source,
+    hf: String,
+    gg: String,
+}
+
+impl<'a> Named<'a> {
+    fn get(&self, hf: &str, gg: &str) -> Result<&'a TensorRef> {
+        self.s.get(&format!("{}{hf}", self.hf), &format!("{}{gg}", self.gg))
+    }
+
+    fn norm(&self, hf: &str, gg: &str) -> Result<Vec<f32>> {
+        self.s.norm(&format!("{}{hf}", self.hf), &format!("{}{gg}", self.gg))
+    }
+}
+
 impl Source {
+    /// The tensors under `hf` in an HF checkpoint, under `gg` in a GGUF file.
+    fn at(&self, hf: &str, gg: &str) -> Named<'_> {
+        Named { s: self, hf: hf.into(), gg: gg.into() }
+    }
+
     fn get(&self, hf: &str, gg: &str) -> Result<&TensorRef> {
         let name = if self.gguf { gg } else { hf };
         self.map.get(name).with_context(|| format!("tensor {name} missing"))
@@ -432,20 +364,17 @@ impl<B: Backend> Model<B> {
         self.rebuild_store()
     }
 
-    /// A new store for the layers there are now (every sequence freed).
+    /// A new store for the layers there are now, the draft head's among them (every sequence freed).
     fn rebuild_store(&mut self) -> Result<()> {
         let (pages, slots) = (self.pool.pages(), self.pool.slots());
-        self.store = self.backend.new_store(&self.store_cfg(), pages, slots, self.spec_seqs())?;
-        Ok(())
-    }
-
-    /// The layers the store keeps state for: the model's, and the MTP head's KV.
-    fn store_cfg(&self) -> Config {
-        let mut cfg = self.cfg.clone();
-        if self.has_mtp() {
-            cfg.layers.push(LayerKind::Full);
+        let mut spec = StoreSpec::new(self.cfg.clone(), pages, slots);
+        spec.ck_runs = self.spec_seqs();
+        if let Some(d) = &self.draft {
+            spec.cfg.layers.push(LayerKind::Full);
+            spec.draft_rope = d.rope();
         }
-        cfg
+        self.store = self.backend.new_store(&spec)?;
+        Ok(())
     }
 
     /// Loads the MTP head, or an EAGLE-3 draft head (a directory of `config.json` and its
@@ -462,74 +391,7 @@ impl<B: Backend> Model<B> {
     pub fn load_mtp_as(&mut self, path: &Path, requant: Option<opokay_core::ggml::GgmlType>) -> Result<()> {
         self.drop_snapshots();
         ensure!(self.pool.idle(), "free every state first");
-        let gguf = !path.is_dir() && opokay_core::gguf::is_gguf(path);
-        if self.cfg.qwen4().is_some() {
-            ensure!(gguf && requant.is_none(), "Qwen4's MTP block is read from the model's GGUF file as it is");
-            return self.load_mtp_q4(path);
-        }
-        ensure!(self.cfg.moe.is_none(), "an MTP head for a mixture-of-experts model is not supported");
-        let map: HashMap<String, TensorRef> = if gguf {
-            Gguf::open(path)?.tensors.into_iter().collect()
-        } else {
-            let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
-            w.into_tensors()
-        };
-        if map.contains_key(eagle3::MARK) {
-            let file = if path.is_dir() { path.join("model.safetensors") } else { path.to_path_buf() };
-            return self.load_eagle3(&map, &file, requant);
-        }
-        let src = Source { map, gguf, plain_norm: false };
-        let (p, g) = ("mtp.layers.0.".to_string(), format!("blk.{}.", self.cfg.num_layers()));
-        let get = |hf: &str, gg: &str| src.get(hf, gg);
-        let layer = |hf: &str, gg: &str| src.get(&format!("{p}{hf}"), &format!("{g}{gg}"));
-        let norm = |hf: &str, gg: &str| src.norm(hf, gg);
-        let h = self.cfg.hidden_size;
-        let fc = get("mtp.fc.weight", &format!("{g}nextn.eh_proj.weight"))?;
-        ensure!(fc.shape == [h, 2 * h], "the MTP head's fc has shape {:?}", fc.shape);
-        let (fc_e, fc_h) = fc.split_cols(h)?;
-        let gate_up = TensorRef::stack_rows(&[
-            layer("mlp.gate_proj.weight", "ffn_gate.weight")?,
-            layer("mlp.up_proj.weight", "ffn_up.weight")?,
-        ])?;
-        let mut mats = [
-            fc_e,
-            fc_h,
-            layer("self_attn.q_proj.weight", "attn_q.weight")?.clone(),
-            layer("self_attn.k_proj.weight", "attn_k.weight")?.clone(),
-            layer("self_attn.v_proj.weight", "attn_v.weight")?.clone(),
-            layer("self_attn.o_proj.weight", "attn_output.weight")?.clone(),
-            gate_up,
-            layer("mlp.down_proj.weight", "ffn_down.weight")?.clone(),
-        ];
-        if let Some(to) = requant {
-            for m in &mut mats {
-                *m = m.requantize(to)?;
-            }
-        }
-        let b = &mut self.backend;
-        let vector = |b: &mut B, v: Vec<f32>| b.load_vector(&v);
-        let mtp = Mtp {
-            fc_e: b.load_matrix(&mats[0])?,
-            fc_h: b.load_matrix(&mats[1])?,
-            q: b.load_matrix(&mats[2])?,
-            k: b.load_matrix(&mats[3])?,
-            v: b.load_matrix(&mats[4])?,
-            o: b.load_matrix(&mats[5])?,
-            gate_up: b.load_matrix(&mats[6])?,
-            down: b.load_matrix(&mats[7])?,
-            enorm: vector(b, norm("mtp.pre_fc_norm_embedding.weight", &format!("{g}nextn.enorm.weight"))?)?,
-            hnorm: vector(b, norm("mtp.pre_fc_norm_hidden.weight", &format!("{g}nextn.hnorm.weight"))?)?,
-            in_norm: vector(b, norm(&format!("{p}input_layernorm.weight"), &format!("{g}attn_norm.weight"))?)?,
-            post_norm: vector(
-                b,
-                norm(&format!("{p}post_attention_layernorm.weight"), &format!("{g}post_attention_norm.weight"))?,
-            )?,
-            q_norm: vector(b, norm(&format!("{p}self_attn.q_norm.weight"), &format!("{g}attn_q_norm.weight"))?)?,
-            k_norm: vector(b, norm(&format!("{p}self_attn.k_norm.weight"), &format!("{g}attn_k_norm.weight"))?)?,
-            norm: vector(b, norm("mtp.norm.weight", &format!("{g}nextn.shared_head_norm.weight"))?)?,
-        };
-        self.mtp = Some(mtp);
-        self.mtp_full = self.cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
+        self.draft = Some(DraftHead::load(&mut self.backend, &self.cfg, path, requant)?);
         self.rebuild_store()
     }
 
@@ -538,108 +400,46 @@ impl<B: Backend> Model<B> {
     /// matrices and the output matrix (the coarse copy, if there is one), and the verification
     /// has one more row ([`ROW_COST`]).
     pub fn draft_cost(&self) -> f64 {
-        let (head, out, main) = self.sizes();
-        (head + out) as f64 / main.max(1) as f64 + self.row_cost()
+        let r = self.read_bytes();
+        (r.head + r.out) as f64 / r.main() + self.row_cost()
     }
 
     /// What one more row of a verification pass costs, as a share of a decode step: [`ROW_COST`],
     /// and for a mixture of experts the experts the row reads of its own (the most it can: Qwen4's
     /// 4 rows took 1.6 steps, HISTORY 8.127).
     pub fn row_cost(&self) -> f64 {
-        let (_, _, main, per_row) = self.sizes_with_experts();
-        ROW_COST + per_row as f64 / main.max(1) as f64
+        let r = self.read_bytes();
+        ROW_COST + r.step.experts as f64 / r.main()
     }
 
     /// What the MTP head costs (of a step) when it only takes the round's pairs into its KV
     /// cache, without drafting (a round of drafts from the context, [`Model::spec_round`]).
     pub fn mtp_feed_cost(&self) -> f64 {
-        let (head, _, main) = self.sizes();
-        head as f64 / main.max(1) as f64
+        let r = self.read_bytes();
+        r.head as f64 / r.main()
     }
 
-    /// Bytes read (as the backend stores them) by the MTP head's layers, by the output matrix a
-    /// draft uses, and by a step of the main model.
-    fn sizes(&self) -> (usize, usize, usize) {
-        let (head, out, main, _) = self.sizes_with_experts();
-        (head, out, main)
-    }
-
-    /// [`Model::sizes`], and the bytes of experts one more row of a pass reads (a row takes experts
-    /// of its own).
-    fn sizes_with_experts(&self) -> (usize, usize, usize, usize) {
-        let b = &self.backend;
-        let size = |ws: &[&B::Weight]| ws.iter().map(|w| b.stored_bytes(w)).sum::<usize>();
-        let mut main = size(&[&self.head.lm_head]);
-        let mut per_row = 0;
-        let experts = |e: &crate::backend::MoeWeights<B::Weight>| size(&[&e.gate_up, &e.down]) * e.used / e.experts;
-        for l in &self.layers {
-            main += match &l.ffn {
-                Ffn::Dense { gate_up, down } | Ffn::GemmaDense { gate_up, down, .. } => size(&[gate_up, down]),
-                // (a token reads the router, the shared expert and `used` of the experts)
-                Ffn::Moe { experts: e, gate_up, down } | Ffn::Gemma { experts: e, gate_up, down, .. } => {
-                    per_row += experts(e);
-                    size(&[&e.router, gate_up, down]) + experts(e)
-                }
-            };
-            main += match &l.mixer {
-                Mixer::Linear { qkv, z, ba, out, .. } => size(&[qkv, z, ba, out]),
-                Mixer::Full { q, k, v, o, .. } => size(&[q, k, v, o]),
-                Mixer::Attn { q, kv, v, o, .. } => {
-                    size(&[q, o]) + kv.as_ref().map_or(0, |(k, _)| size(&[k])) + v.as_ref().map_or(0, |v| size(&[v]))
-                }
-            };
-            main += l.per_layer.as_ref().map_or(0, |p| size(&[&p.gate, &p.proj]));
-        }
-        main += self.per_layer.as_ref().map_or(0, |p| size(&[&p.proj]));
-        // (Qwen4: what a token reads of a layer: its mixer, indexer, two hyper-connections, the
-        // router, the shared expert and `used` of the experts)
-        let q4_layer = |l: &qwen4::Q4Layer<B::Weight>| {
-            let hc = |h: &crate::backend::HcWeights<B::Weight>| {
-                size(&[&h.down, &h.up]) + h.inject.as_ref().map_or(0, |w| size(&[w]))
-            };
-            let mixer = match &l.mixer {
-                Mixer::Linear { qkv, z, ba, out, .. } => size(&[qkv, z, ba, out]),
-                Mixer::Full { q, k, v, o, .. } => size(&[q, k, v, o]),
-                Mixer::Attn { .. } => 0,
-            };
-            let ffn = match &l.ffn {
-                Ffn::Moe { experts: e, gate_up, down } => {
-                    size(&[&e.router, gate_up, down]) + size(&[&e.gate_up, &e.down]) * e.used / e.experts
-                }
-                _ => 0,
-            };
-            mixer + ffn + hc(&l.hc_attn) + hc(&l.hc_ffn) + l.idx.as_ref().map_or(0, |i| size(&[&i.qk]))
+    /// What a draft and a decode step read.
+    fn read_bytes(&self) -> ReadBytes {
+        let size = |w: &B::Weight| self.backend.stored_bytes(w);
+        let mut step: Read = self.layers.iter().map(|l| l.read(&size)).sum();
+        step += self.q4.iter().flat_map(|w| &w.layers).map(|l| l.read(&size)).sum();
+        step.all += size(&self.head.lm_head) + self.per_layer.as_ref().map_or(0, |p| size(&p.proj));
+        let (head, out) = match &self.draft {
+            Some(d) => d.read(&self.head, &size),
+            None => (0, size(self.head.for_drafts())),
         };
-        if let Some(w) = &self.q4 {
-            main += w.layers.iter().map(q4_layer).sum::<usize>();
-            per_row += w
-                .layers
-                .iter()
-                .map(|l| match &l.ffn {
-                    Ffn::Moe { experts: e, .. } => experts(e),
-                    _ => 0,
-                })
-                .sum::<usize>();
-        }
-        let head = match (&self.mtp, &self.mtp4) {
-            (Some(m), _) => size(&[&m.fc_e, &m.fc_h, &m.q, &m.k, &m.v, &m.o, &m.gate_up, &m.down]),
-            (_, Some(m)) => q4_layer(&m.layer) + size(&[&m.fc_e, &m.fc_h, &m.head.down, &m.head.up]),
-            _ => 0,
-        };
-        if let Some(e) = &self.eagle3 {
-            return (size(&e.matrices()), size(&[e.lm_head()]), main, per_row);
-        }
-        (head, size(&[self.head.for_drafts()]), main, per_row)
+        ReadBytes { head, out, step }
     }
 
     /// Whether the layers' feed-forward is a mixture of experts (Qwen3.5-35B-A3B, Gemma 4).
     pub fn is_moe(&self) -> bool {
-        self.q4.is_some() || self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe { .. } | Ffn::Gemma { .. }))
+        self.q4.is_some() || self.layers.iter().any(|l| l.ffn.experts().is_some())
     }
 
     /// Whether the MTP head is loaded.
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some() || self.mtp4.is_some() || self.eagle3.is_some()
+        self.draft.is_some()
     }
 
     /// The most sequences a speculative round ([`Model::spec_rounds`]) may take at once (the
@@ -676,6 +476,7 @@ impl<B: Backend> Model<B> {
         logits: bool,
     ) -> Result<(Option<Vec<f32>>, B::Tensor)> {
         ensure!(!items.is_empty(), "MTP rows of at least one sequence");
+        let head = self.draft.as_ref().context("no MTP head loaded")?;
         let mut meta = opokay_core::PassMeta::default();
         let mut slot = Vec::new();
         let mut lasts = Vec::with_capacity(items.len());
@@ -698,66 +499,13 @@ impl<B: Backend> Model<B> {
         let rows = meta.ids.len();
         let b = &mut self.backend;
         b.begin_pass(&Pass { meta, slot, ckpt: false });
-        let eps = self.cfg.rms_norm_eps;
-        if let Some(m) = &self.mtp4 {
-            // (each stream: fc_e · enorm(embedding) + fc_h · hnorm(h)'s stream)
-            let (hc, hid) = (self.cfg.qwen4().map_or(1, |q| q.hc), self.cfg.hidden_size);
-            let e = b.embed(&self.embed);
-            let en = b.rmsnorm(&e, &m.enorm, eps);
-            let hn = b.rmsnorm(h, &m.hnorm, eps);
-            let ye = b.matmul(&en, &m.fc_e);
-            let mut res = b.repeat_cols(&ye, hc);
-            let streams = b.reshape(hn, hid);
-            let yh = b.matmul(&streams, &m.fc_h);
-            let yh = b.reshape(yh, hc * hid);
-            b.add_assign(&mut res, &yh);
-            let mut full = self.mtp_full;
-            let res = qwen4::layer(b, &mut self.store, &m.layer, (&mut 0, &mut full), res, eps);
-            let last = if lasts.len() == rows { res } else { b.select_rows(&res, &lasts) };
-            if !logits {
-                return Ok((None, last));
-            }
-            let x = qwen4::head(b, &m.head, &last, eps);
-            let logits = b.matmul(&x, self.head.for_drafts());
-            return Ok((Some(b.to_host(&logits)), last));
-        }
-        if let Some(m) = &self.eagle3 {
-            let e = b.embed(&self.embed);
-            let (mut y, mut yn) = m.layer(b, &mut self.store, self.mtp_full, &e, h, rows, eps);
-            if lasts.len() != rows {
-                y = b.select_rows(&y, &lasts);
-                yn = b.select_rows(&yn, &lasts);
-            }
-            let logits = logits.then(|| m.logits(b, &yn, self.cfg.vocab_size));
-            return Ok((logits, y));
-        }
-        let m = self.mtp.as_ref().context("no MTP head loaded")?;
         let e = b.embed(&self.embed);
-        let en = b.rmsnorm(&e, &m.enorm, eps);
-        let hn = b.rmsnorm(h, &m.hnorm, eps);
-        let mut y = b.matmul(&en, &m.fc_e);
-        let yh = b.matmul(&hn, &m.fc_h);
-        b.add_assign(&mut y, &yh);
-        let n1 = b.rmsnorm(&y, &m.in_norm, eps);
-        let [q, k, v] = products(b, &n1, [&m.q, &m.k, &m.v]);
-        let att = b.gated_attention(
-            &mut self.store,
-            self.mtp_full,
-            1,
-            &Qkv { q: &q, k: &k, v: &v, norms: Some((&m.q_norm, &m.k_norm)) },
-        );
-        let a = b.matmul(&att, &m.o);
-        let n2 = b.add_rmsnorm(&mut y, &a, &m.post_norm, eps);
-        let act = b.matmul_glu(&n2, &m.gate_up);
-        let d = b.matmul(&act, &m.down);
-        let hm = b.add_rmsnorm(&mut y, &d, &m.norm, eps);
-        let last = if lasts.len() == rows { hm } else { b.select_rows(&hm, &lasts) };
-        if !logits {
-            return Ok((None, last));
+        let mut d = head.layer(b, &mut self.store, &self.cfg, rows, &e, h);
+        if lasts.len() != rows {
+            d = d.select(b, &lasts);
         }
-        // (a draft needs only the most likely token: the coarse copy, if there is one)
-        let logits = b.matmul(&last, self.head.for_drafts());
-        Ok((Some(b.to_host(&logits)), last))
+        let logits = logits.then(|| head.logits(b, &self.cfg, &self.head, &d));
+        Ok((logits, d.state))
     }
 
     /// Makes a coarse copy of the output matrix (Q2_K, quantized again at load): the MTP head's
@@ -1149,7 +897,7 @@ impl<B: Backend> Model<B> {
         }
         let mut hidden = Vec::new();
         // (what an EAGLE-3 head takes of the pass)
-        let eagle3 = self.eagle3.as_ref().filter(|_| keep_h);
+        let eagle3 = self.draft.as_ref().filter(|_| keep_h).and_then(DraftHead::eagle3);
         let mut mixed = None;
         // (`x` holds the rows `out` alone, in that order)
         let mut pruned = false;

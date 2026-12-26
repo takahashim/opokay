@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use opokay_core::{PAGE, TensorRef, page};
 use rayon::prelude::*;
 
-use crate::backend::{Act, AttnSpec, DeltaNetWeights, GemmaOps, MoeWeights, Pass, Qkv, QwenOps};
+use crate::backend::{Act, AttnSpec, DeltaNetWeights, DraftRope, GemmaOps, MoeWeights, Pass, Qkv, QwenOps, StoreSpec};
 use crate::config::{Config, DeltaNet};
 use crate::ops::{Mat, dot, gelu, l2norm, matmul, rmsnorm_row, route, sigmoid, silu, softplus};
 
@@ -74,7 +74,7 @@ pub struct Store {
     /// Gemma 4's global layers': `1 / (theta^(2i / head_dim) * factor_i)`.
     inv_freq_global: Vec<f32>,
     /// An EAGLE-3 draft head's.
-    inv_freq_draft: Vec<f32>,
+    draft_rope: Option<DraftRope>,
     /// Per full-attention layer: K and V by arena slot (`kv_dim` floats each), grown as
     /// slots are written.
     pub(crate) k: Vec<Vec<f32>>,
@@ -199,7 +199,8 @@ impl QwenOps for Cpu {
         Ok(Weight::Vector(v.to_vec()))
     }
 
-    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<Store> {
+    fn new_store(&mut self, spec: &StoreSpec) -> Result<Store> {
+        let &StoreSpec { ref cfg, kv_pages, slots, ck_runs, .. } = spec;
         ensure!(slots > 0, "at least one state slot");
         let inv_freq = cfg.inv_freq();
         let full = cfg.layers.iter().filter(|k| **k == crate::LayerKind::Full).count();
@@ -210,7 +211,7 @@ impl QwenOps for Cpu {
         Ok(Store {
             cfg: cfg.clone(),
             inv_freq,
-            inv_freq_draft: cfg.draft_inv_freq().map_or(Vec::new(), <[f32]>::to_vec),
+            draft_rope: spec.draft_rope.clone(),
             inv_freq_global: cfg.gemma().map_or(Vec::new(), |g| {
                 let d = g.global_head_dim as f32;
                 (0..g.global_head_dim / 2)
@@ -477,7 +478,8 @@ impl QwenOps for Cpu {
         let mut q = vec![0f32; t * nh * hd];
         let mut gate = vec![0f32; if gated { t * nh * hd } else { 0 }];
         for ti in 0..t {
-            let inv_freq = if c.is_draft_layer(full) { &store.inv_freq_draft } else { &store.inv_freq };
+            let own = store.draft_rope.as_ref().filter(|r| r.layer == full);
+            let inv_freq = own.map_or(&store.inv_freq, |r| &r.inv_freq);
             let (cos, sin) = rope_table(inv_freq, half, meta.pos[ti]);
             for hh in 0..nh {
                 let src = &q_all.data[(ti * nh + hh) * qw..(ti * nh + hh + 1) * qw];

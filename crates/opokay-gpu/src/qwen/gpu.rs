@@ -4,7 +4,9 @@
 
 use anyhow::{Result, ensure};
 use opokay_core::{PAGE, Quant, TensorRef};
-use opokay_model::{Act, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, Qkv, QwenOps, VOrder};
+use opokay_model::{
+    Act, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, Qkv, QwenOps, StoreSpec, VOrder,
+};
 
 use super::attention::{KeySplit, Prefill};
 use super::key_split::target_wgs;
@@ -240,7 +242,8 @@ impl QwenOps for QwenGpu {
         self.gpu.load(|g| Ok(Weight::Vector(g.upload_weight("vector", bytemuck::cast_slice(v)))))
     }
 
-    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<QwenStore> {
+    fn new_store(&mut self, spec: &StoreSpec) -> Result<QwenStore> {
+        let &StoreSpec { ref cfg, kv_pages, slots, .. } = spec;
         // (the attention and DeltaNet kernels are compiled here, not on first use: Gemma 4's
         // took 38 ms of its first prefill of 4,096 rows, HISTORY 8.45)
         ensure!(
@@ -272,9 +275,7 @@ impl QwenOps for QwenGpu {
             .collect();
         let kv = self.gpu.new_kv_layers(&layers, self.kv_f16)?;
         let max_pos = kv_pages * PAGE;
-        self.gpu.g().checked("allocating the sequence state", |g| {
-            Ok(QwenStore::new(&mut g.rec.dev, cfg, kv, max_pos, slots, ck_runs))
-        })
+        self.gpu.g().checked("allocating the sequence state", |g| Ok(QwenStore::new(&mut g.rec.dev, spec, kv, max_pos)))
     }
 
     fn clear_slot(&mut self, store: &mut QwenStore, slot: u32) {

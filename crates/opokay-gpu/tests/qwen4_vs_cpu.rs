@@ -11,7 +11,7 @@ use opokay_core::{PAGE, PassMeta, Quant, TensorRef};
 use opokay_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
 use opokay_model::{
     Backend, Config, Cpu, DeltaNetWeights, EmbeddingRows, HcWeights, IndexerWeights, Model, Options, Pass, PleWeights,
-    Qkv, argmax,
+    Qkv, StoreSpec, argmax,
 };
 
 fn dir() -> PathBuf {
@@ -190,7 +190,7 @@ fn ple_ops<B: Backend>(b: &mut B, cfg: &Config) -> Vec<Vec<f32>> {
         norm_conv: b.load_vector(&rng.vec(wide, 0.1)).unwrap(),
         conv: b.load_vector(&rng.vec(wide * p.conv_kernel, 0.4)).unwrap(),
     };
-    let mut store = b.new_store(cfg, 2, 2, 1).unwrap();
+    let mut store = b.new_store(&StoreSpec::new(cfg.clone(), 2, 2)).unwrap();
     b.clear_slot(&mut store, 0);
     let mut outs = Vec::new();
     let mut at = 0;
@@ -235,7 +235,7 @@ fn attention_run<B: Backend>(b: &mut B, cfg: &Config, lens: &[usize], pages: usi
         q_norm: b.load_vector(&rng.vec(q.idx_dim, 0.1)).unwrap(),
         k_norm: b.load_vector(&rng.vec(q.idx_dim, 0.1)).unwrap(),
     };
-    let mut store = b.new_store(cfg, pages, 2, 1).unwrap();
+    let mut store = b.new_store(&StoreSpec::new(cfg.clone(), pages, 2)).unwrap();
     b.clear_slot(&mut store, 0);
     let mut outs = Vec::new();
     let mut at = 0;
@@ -267,7 +267,7 @@ fn deltanet_ops<B: Backend>(b: &mut B, cfg: &Config) -> Vec<Vec<f32>> {
         norm: b.load_vector(&rng.vec(d.v_dim, 1.0)).unwrap(),
         sigmoid_gate: true,
     };
-    let mut store = b.new_store(cfg, 2, 2, 1).unwrap();
+    let mut store = b.new_store(&StoreSpec::new(cfg.clone(), 2, 2)).unwrap();
     b.clear_slot(&mut store, 0);
     let mut outs = Vec::new();
     let mut at = 0;
