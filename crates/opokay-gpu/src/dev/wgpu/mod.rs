@@ -1,7 +1,5 @@
 //! The device through wgpu: Vulkan, or Metal on macOS.
 
-use std::collections::HashMap;
-
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::{Context, Result, bail};
 use wgpu::util::DeviceExt;
@@ -11,13 +9,21 @@ use super::{Buf, BufImpl};
 use crate::device::Environment;
 use crate::device::{Api, CompileSettings, DeviceCaps, DeviceKind, Vendor};
 
+mod bind_groups;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
 mod timestamps;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
+use bind_groups::BindGroups;
+#[cfg(not(target_arch = "wasm32"))]
+use native::Scalars;
 use timestamps::Timestamps;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::AsyncErrorScope;
+#[cfg(target_arch = "wasm32")]
+use web::Scalars;
 
 /// Weight bytes uploaded between flushes of the staging memory. Smaller in the browser,
 /// where a flush does not wait for the queue and the GPU process holds the copies.
@@ -34,8 +40,8 @@ pub(crate) const PARAM_BINDING: u32 = 15;
 pub(crate) struct WgpuKernel {
     pub(crate) pipeline: wgpu::ComputePipeline,
     pub(crate) layout: wgpu::BindGroupLayout,
-    /// Whether the source takes the per-dispatch struct (a uniform binding on wasm).
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    /// Whether the source takes the per-dispatch struct.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // (push constants are set for all)
     pub(crate) has_params: bool,
 }
 
@@ -45,16 +51,15 @@ pub(crate) struct WgpuDev {
     encoder: Option<wgpu::CommandEncoder>,
     /// The compute pass being recorded into `encoder`, if any.
     pass: Option<wgpu::ComputePass<'static>>,
-    /// Bind groups by (kernel, buffers). Pooled buffers recur every token, so most
-    /// dispatches reuse one instead of creating it.
-    bind_groups: HashMap<(usize, Vec<wgpu::Buffer>), wgpu::BindGroup>,
+    bind_groups: BindGroups,
+    /// The per-dispatch scalars.
+    scalars: Scalars,
     readback: wgpu::Buffer,
     /// Bytes uploaded since the staging memory was last released.
     unflushed_upload: usize,
-    /// What only WebGPU has: the uniform ring of the per-dispatch scalars, and the
-    /// device's first error (see `web`).
+    /// The first error WebGPU reported, or the device's loss.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) web: web::WebState,
+    fault: web::Fault,
     /// `OPOKAY_PROFILE=2`.
     timestamps: Option<Timestamps>,
 }
@@ -103,6 +108,11 @@ impl ErrorScope {
     }
 }
 
+/// The encoder in `slot`, begun if there is none.
+fn open_encoder<'a>(slot: &'a mut Option<wgpu::CommandEncoder>, device: &wgpu::Device) -> &'a mut wgpu::CommandEncoder {
+    slot.get_or_insert_with(|| device.create_command_encoder(&Default::default()))
+}
+
 impl WgpuDev {
     /// Opens the first GPU of the platform's API (Vulkan; Metal on macOS).
     /// `OPOKAY_SOFTWARE_GPU=1` accepts a software adapter too (lavapipe), so the kernel tests
@@ -139,7 +149,7 @@ impl WgpuDev {
             max_storage_buffer_binding_size: alimits.max_storage_buffer_binding_size,
             max_storage_buffers_per_shader_stage: 10,
             max_compute_workgroup_storage_size: caps.max_workgroup_storage,
-            max_immediate_size: 32,
+            max_immediate_size: Scalars::IMMEDIATE_BYTES,
             ..wgpu::Limits::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -185,18 +195,17 @@ impl WgpuDev {
             mapped_at_creation: false,
         });
         let timestamps = timed.then(|| Timestamps::new(&device, &queue));
-        #[cfg(target_arch = "wasm32")]
-        let web = web::WebState::new(&device);
         WgpuDev {
+            bind_groups: BindGroups::default(),
+            scalars: Scalars::new(&device),
+            #[cfg(target_arch = "wasm32")]
+            fault: web::Fault::of(&device),
             device,
             queue,
             encoder: None,
             pass: None,
-            bind_groups: HashMap::new(),
             readback,
             unflushed_upload: 0,
-            #[cfg(target_arch = "wasm32")]
-            web,
             timestamps,
         }
     }
@@ -209,8 +218,7 @@ impl WgpuDev {
     /// The encoder for non-dispatch commands; ends the open compute pass first.
     fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
         self.pass = None;
-        let device = &self.device;
-        self.encoder.get_or_insert_with(|| device.create_command_encoder(&Default::default()))
+        open_encoder(&mut self.encoder, &self.device)
     }
 
     pub(crate) fn storage(&self, label: &str, size: u64) -> Buf {
@@ -294,69 +302,30 @@ impl WgpuDev {
         groups: (u32, u32),
         label: Option<String>,
     ) {
-        // WebGPU: put the scalars in a uniform slot and pass its offset dynamically.
-        #[cfg(target_arch = "wasm32")]
-        let param_offset = if k.has_params { self.next_param(imm) } else { 0 };
-        let key = (id, bufs.iter().map(|b| wb(b).clone()).collect::<Vec<_>>());
-        let bg = match self.bind_groups.get(&key) {
-            Some(bg) => bg.clone(),
-            None => {
-                #[allow(unused_mut)]
-                let mut entries: Vec<_> = key
-                    .1
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
-                    .collect();
-                #[cfg(target_arch = "wasm32")]
-                if k.has_params {
-                    entries.push(self.web.params.bind_entry());
-                }
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &k.layout,
-                    entries: &entries,
-                });
-                // Per-request buffers (KV cache, rope tables) make old entries stale, and
-                // the keys keep their buffers alive: a dropped buffer's memory is released
-                // only here. Clearing everything is simpler than tracking use, and the
-                // groups a token needs are recreated in its first pass.
-                if self.bind_groups.len() >= 4096 {
-                    self.bind_groups.clear();
-                }
-                self.bind_groups.insert(key, bg.clone());
-                bg
-            }
-        };
+        // (before the pass is opened: a submission ends it)
+        if self.scalars.is_full() {
+            self.submit();
+        }
+        let pushed = self.scalars.push(&self.queue, k, imm);
+        let group = self.bind_groups.get(&self.device, id, k, bufs, self.scalars.bind_entry(k));
+        let pass = self.compute_pass(label);
+        pass.set_pipeline(&k.pipeline);
+        pushed.bind(pass, &group);
+        pass.dispatch_workgroups(groups.0, groups.1, 1);
+    }
+
+    /// The compute pass of the next dispatch, `label`: consecutive dispatches share one (wgpu
+    /// still inserts the barriers between dependent dispatches), but timed ones have one each.
+    fn compute_pass(&mut self, label: Option<String>) -> &mut wgpu::ComputePass<'static> {
         let times = self.timestamps.as_mut().and_then(|t| t.next_pass(label.unwrap_or_default()));
-        // Consecutive dispatches share one compute pass (wgpu still inserts the barriers
-        // between dependent dispatches). Timestamp profiling needs a pass per dispatch.
         if self.timestamps.is_some() {
             self.pass = None;
         }
-        if self.pass.is_none() {
-            let device = &self.device;
-            let enc = self.encoder.get_or_insert_with(|| device.create_command_encoder(&Default::default()));
-            let pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: times.as_ref().map(|t| t.writes()),
-            });
-            self.pass = Some(pass.forget_lifetime());
-        }
-        let pass = self.pass.as_mut().unwrap();
-        pass.set_pipeline(&k.pipeline);
-        #[cfg(target_arch = "wasm32")]
-        if k.has_params {
-            pass.set_bind_group(0, &bg, &[param_offset]);
-        } else {
-            pass.set_bind_group(0, &bg, &[]);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            pass.set_bind_group(0, &bg, &[]);
-            pass.set_immediates(0, bytemuck::cast_slice(imm));
-        }
-        pass.dispatch_workgroups(groups.0, groups.1, 1);
+        self.pass.get_or_insert_with(|| {
+            let desc =
+                wgpu::ComputePassDescriptor { label: None, timestamp_writes: times.as_ref().map(|t| t.writes()) };
+            open_encoder(&mut self.encoder, &self.device).begin_compute_pass(&desc).forget_lifetime()
+        })
     }
 
     pub(crate) fn submit(&mut self) {
@@ -364,8 +333,7 @@ impl WgpuDev {
         if let Some(enc) = self.encoder.take() {
             self.queue.submit([enc.finish()]);
         }
-        #[cfg(target_arch = "wasm32")]
-        self.web.params.reset();
+        self.scalars.reset();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -414,7 +382,7 @@ impl WgpuDev {
     pub(crate) fn finish_errors(&self, scope: ErrorScope) -> Option<String> {
         let e = scope.finish();
         #[cfg(target_arch = "wasm32")]
-        let e = e.or_else(|| self.web.fault.get());
+        let e = e.or_else(|| self.fault.get());
         e
     }
 }
@@ -439,23 +407,16 @@ pub(crate) fn compile(
     src: &str,
     read_only: &[bool],
 ) -> WgpuKernel {
-    let _has_params = src.contains("var<immediate> p: P;");
+    let has_params = src.contains("var<immediate> p: P;");
     let (module, entry) = compile_module(device, settings, name, src);
-    #[allow(unused_mut)]
-    let mut entries: Vec<_> = read_only.iter().enumerate().map(|(i, &r)| storage_entry(i as u32, r)).collect();
-    #[cfg(target_arch = "wasm32")]
-    if _has_params {
-        entries.push(web::param_layout_entry());
-    }
+    let storage = read_only.iter().enumerate().map(|(i, &r)| storage_entry(i as u32, r));
+    let entries: Vec<_> = storage.chain(has_params.then(Scalars::layout_entry).flatten()).collect();
     let layout =
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries: &entries });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(name),
         bind_group_layouts: &[Some(&layout)],
-        #[cfg(not(target_arch = "wasm32"))]
-        immediate_size: 32,
-        #[cfg(target_arch = "wasm32")]
-        immediate_size: 0,
+        immediate_size: Scalars::IMMEDIATE_BYTES,
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(name),
@@ -468,7 +429,7 @@ pub(crate) fn compile(
         },
         cache: None,
     });
-    WgpuKernel { pipeline, layout, has_params: _has_params }
+    WgpuKernel { pipeline, layout, has_params }
 }
 
 #[cfg(target_arch = "wasm32")]
