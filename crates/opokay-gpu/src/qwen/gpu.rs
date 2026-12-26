@@ -7,12 +7,12 @@ use opokay_model::{
     Act, AttnSpec, Config, DeltaNetWeights, GemmaOps, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder,
 };
 
-use super::attention::{self, Prefill};
+use super::attention::{KeySplit, Prefill};
 use super::qwen4::Q4Store;
 use super::shaders::recurrence_cols;
 use crate::dev::Dev;
 use crate::kernels::KernelId;
-use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS, decode_attention};
+use crate::plan::{AttentionCase, AttentionFamily, TILE_MIN_ROWS, decode_attention};
 use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, GpuBackend, Kv, KvLayer, MetaBuf, Tensor, Weight};
 
@@ -198,18 +198,6 @@ pub(super) fn qk_prep(
     qo
 }
 
-/// The split of a pass's `keys` (its longest row's) for the split attention: `(splits, keys
-/// per split)`. Passes of decode rows (up to `TILE_MIN_ROWS`) give 0 keys per split: each row
-/// takes its own span in the kernel (`row_span`), the one it has alone, so that its splits and
-/// its rounding do not depend on the other rows (HISTORY 8.54); `splits` is then the longest
-/// row's. Longer passes take fewer splits as they have more rows.
-fn split_keys(keys: usize, nkv: usize, t: usize, target_wgs: usize, min_span: usize) -> (usize, usize) {
-    let nsplit = target_wgs.div_ceil(nkv * if t <= TILE_MIN_ROWS { 1 } else { t }).min(keys.div_ceil(min_span)).max(1);
-    let span = keys.div_ceil(nsplit).next_multiple_of(32);
-    let nsplit = keys.div_ceil(span);
-    if t <= TILE_MIN_ROWS { (nsplit, 0) } else { (nsplit, span) }
-}
-
 impl QwenGpu {
     /// The kernels the layers of `cfg` take besides the matrix products, in passes of any size
     /// (as the attentions choose them).
@@ -331,14 +319,6 @@ impl QwenGpu {
         let o = g.tensor(t, nh * hd);
         // Prefill passes on matrix units (Qwen's kernels without the gate, within the window);
         // the rest split the keys.
-        let case = AttentionCase {
-            family: AttentionFamily::Gemma,
-            rows: t,
-            hd,
-            g: nh / nkv,
-            kv_f16: store.kv.f16,
-            matrices: self.coop_attention,
-        };
         let call = Prefill {
             o: &o,
             qo: &qo,
@@ -350,22 +330,16 @@ impl QwenGpu {
             gated: false,
             heads: nh,
             kv_heads: nkv,
+            head_dim: hd,
+            kv_f16: store.kv.f16,
             kv_dim: kvd,
             first_key: 0,
             window: window.unwrap_or(0),
             scale,
             runs: self.runs,
         };
-        match case.plan(&g.caps, &g.tuning) {
-            AttentionPlan::Coop => {
-                attention::coop(&mut g, &call, hd);
-                return o;
-            }
-            AttentionPlan::Msl(k) => {
-                attention::simdgroup(&mut g, &call, k);
-                return o;
-            }
-            AttentionPlan::Tile | AttentionPlan::Split => {}
+        if call.run(&mut g, AttentionFamily::Gemma, self.coop_attention) {
+            return o;
         }
         // Apple GPUs: the rows that see few keys on `msl::decode`, the others (if any) on the
         // split kernel, dispatched first (HISTORY 8.103).
@@ -413,32 +387,27 @@ impl QwenGpu {
         let t = qo.rows;
         // Split the keys when the rows alone give few workgroups (decode).
         const TARGET_WGS: usize = 256;
-        let (nsplit, span) = split_keys(keys, nkv, t, TARGET_WGS, g.tuning.attn_min_span);
-        let (po, pml) = if nsplit > 1 {
-            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
-        } else {
-            (g.tensor(1, 1), g.tensor(1, 1))
-        };
+        let ks = KeySplit::new(g, keys, t, (nh, nkv, hd), TARGET_WGS);
         g.dispatch(
             ModelKernel::GmAttention { g: nh / nkv, hd, f16 },
-            &[o.buf(), qo.buf(), kc, vc, rows, pages, po.buf(), pml.buf()],
+            &[o.buf(), qo.buf(), kc, vc, rows, pages, ks.po.buf(), ks.pml.buf()],
             &[
                 nh as u32,
                 nkv as u32,
-                nsplit as u32,
+                ks.splits as u32,
                 scale.to_bits(),
-                span as u32,
+                ks.span as u32,
                 0,
                 window.unwrap_or(0) as u32,
                 kvd as u32,
             ],
-            ((nkv * nsplit) as u32, t as u32),
+            ((nkv * ks.splits) as u32, t as u32),
         );
-        if nsplit > 1 {
+        if ks.is_split() {
             g.dispatch(
                 ModelKernel::GmAttnCombine,
-                &[o.buf(), po.buf(), pml.buf()],
-                &[nh as u32, nkv as u32, nsplit as u32, hd as u32],
+                &[o.buf(), ks.po.buf(), ks.pml.buf()],
+                &[nh as u32, nkv as u32, ks.splits as u32, hd as u32],
                 (nh as u32, t as u32),
             );
         }
@@ -824,14 +793,6 @@ impl QwenOps for QwenGpu {
         let scale = 1.0 / (hd as f32).sqrt();
         // Prefill passes: tiles of rows share the keys' loads, on matrix units where the device
         // has them and the KV is f16 (`OPOKAY_ATTN_COOP=0`: the f32 tile kernel).
-        let case = AttentionCase {
-            family: AttentionFamily::Qwen35 { gated },
-            rows: t,
-            hd,
-            g: nh / nkv,
-            kv_f16: store.kv.f16,
-            matrices: self.coop_attention,
-        };
         let call = Prefill {
             o: &o,
             qo: &qo,
@@ -843,38 +804,23 @@ impl QwenOps for QwenGpu {
             gated,
             heads: nh,
             kv_heads: nkv,
+            head_dim: hd,
+            kv_f16: store.kv.f16,
             kv_dim: nkv * hd,
             first_key,
             window: 0,
             scale,
             runs: self.runs,
         };
-        match case.plan(&g.caps, &g.tuning) {
-            AttentionPlan::Coop => {
-                attention::coop(&mut g, &call, hd);
-                return o;
-            }
-            AttentionPlan::Msl(k) => {
-                attention::simdgroup(&mut g, &call, k);
-                return o;
-            }
-            AttentionPlan::Tile => {
-                attention::tile(&mut g, &call, hd, store.kv.f16);
-                return o;
-            }
-            AttentionPlan::Split => {}
+        if call.run(&mut g, AttentionFamily::Qwen35 { gated }, self.coop_attention) {
+            return o;
         }
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
         // least `Tuning::attn_min_span` keys.
         let sg = g.caps.subgroups;
         let target_wgs = if sg { super::shaders::SG_WGS } else { 256 };
         let keys = g.pass.max_pos + 1;
-        let (nsplit, span) = split_keys(keys, nkv, t, target_wgs, g.tuning.attn_min_span);
-        let (po, pml) = if nsplit > 1 {
-            (g.tensor(t * nh * nsplit, hd), g.tensor(t * nh * nsplit, 2))
-        } else {
-            (g.tensor(1, 1), g.tensor(1, 1))
-        };
+        let ks = KeySplit::new(&mut g, keys, t, (nh, nkv, hd), target_wgs);
         // (a run's rows in groups of up to `rmax`, as even as they go, which read the keys and
         // values once)
         let gh = nh / nkv;
@@ -885,24 +831,24 @@ impl QwenOps for QwenGpu {
         let runs = g.meta_buf(MetaBuf::QwRuns);
         g.dispatch(
             ModelKernel::QwAttention { g: gh, hd, f16: store.kv.f16, r, sg },
-            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, po.buf(), pml.buf(), &runs],
+            &[o.buf(), qo.buf(), &kc, &vc, q.buf(), &rows, &pages, ks.po.buf(), ks.pml.buf(), &runs],
             &[
                 nh as u32,
                 nkv as u32,
-                nsplit as u32,
+                ks.splits as u32,
                 scale.to_bits(),
-                span as u32,
+                ks.span as u32,
                 first_key as u32,
                 cpr as u32,
                 gated as u32,
             ],
-            ((nkv * nsplit) as u32, (self.runs * cpr) as u32),
+            ((nkv * ks.splits) as u32, (self.runs * cpr) as u32),
         );
-        if nsplit > 1 {
+        if ks.is_split() {
             g.dispatch(
                 ModelKernel::QwAttnCombine,
-                &[o.buf(), po.buf(), pml.buf(), q.buf()],
-                &[nh as u32, nkv as u32, nsplit as u32, hd as u32, gated as u32],
+                &[o.buf(), ks.po.buf(), ks.pml.buf(), q.buf()],
+                &[nh as u32, nkv as u32, ks.splits as u32, hd as u32, gated as u32],
                 (nh as u32, t as u32),
             );
         }
