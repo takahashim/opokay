@@ -1,7 +1,10 @@
 //! Greedy decoding with MTP drafts against plain greedy decoding: the same tokens, and how
 //! much faster.
 //!
-//! `cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage] [--mtp-q4k] [--long FILE CHARS]`
+//! `cargo run --release -p opokay-gpu --example qwen_spec -- MODEL MTP.safetensors [N] [--two-stage] [--mtp-q4k] [--think] [--ids] [--long FILE CHARS]`
+//!
+//! (the head: MTP layers, or an EAGLE-3 head's directory; `--ids` prints the prompts' tokens, to give
+//! another implementation the same ones)
 //!
 //! `--long FILE CHARS`: the first CHARS characters of FILE, then a request to summarize them, as the only prompt.
 
@@ -9,7 +12,7 @@ use std::time::Instant;
 
 use opokay_core::Quant;
 use opokay_gpu::{GpuBackend, QwenGpu};
-use opokay_model::chat::{ChatOptions, Message, render};
+use opokay_model::chat::{ChatOptions, Format, Message, render};
 use opokay_model::{Model, Options, argmax, repl};
 
 fn main() -> anyhow::Result<()> {
@@ -35,7 +38,8 @@ fn main() -> anyhow::Result<()> {
         model.enable_two_stage_head()?;
     }
     model.backend.gpu.precompile();
-    let stop = tok.token_id("<|im_end|>").unwrap();
+    let format = Format::of(&model.cfg);
+    let stop: Vec<u32> = format.stop_tokens().iter().filter_map(|s| tok.token_id(s)).collect();
     let prompts: Vec<String> = if let Some(l) = &long {
         vec![l.clone()]
     } else {
@@ -48,12 +52,15 @@ fn main() -> anyhow::Result<()> {
         .map(String::from)
         .to_vec()
     };
-    let opts = ChatOptions { enable_thinking: false, ..Default::default() };
+    let opts = ChatOptions { format, enable_thinking: args.iter().any(|a| a == "--think"), ..Default::default() };
     // (a first run warms the kernels up)
     model.generate(&[1, 2, 3], 4)?;
     println!("{:>8} {:>8} {:>8} {:>8} {:>8}", "drafts", "tokens", "tok/s", "accept", "same");
     for p in prompts {
         let ids = tok.encode(&render(&[Message::user(&p)], &opts)?);
+        if args.iter().any(|a| a == "--ids") {
+            println!("ids {ids:?}");
+        }
         // Plain greedy (timed after the prompt).
         let mut st = model.new_state()?;
         let mut logits = model.forward(&mut st, &ids, false, false)?.logits;
@@ -62,7 +69,7 @@ fn main() -> anyhow::Result<()> {
         while plain.len() < n {
             let next = argmax(&logits);
             plain.push(next);
-            if next == stop {
+            if stop.contains(&next) {
                 break;
             }
             logits = model.forward(&mut st, &[next], false, false)?.logits;
@@ -76,7 +83,7 @@ fn main() -> anyhow::Result<()> {
             plain.len() as f64 / plain_s,
             "-",
             "-",
-            &p[..p.len().min(30)]
+            p.chars().take(16).collect::<String>()
         );
         for k in 1..=3 {
             let mut st = model.new_state()?;
@@ -86,7 +93,7 @@ fn main() -> anyhow::Result<()> {
             let mut out = vec![first];
             let (mut drafted, mut kept) = (0, 0);
             let t = Instant::now();
-            while out.len() < n && *out.last().unwrap() != stop {
+            while out.len() < n && !out.iter().any(|t| stop.contains(t)) {
                 let new = model.spec_round(&mut st, &mut pend, k, &[], &mut Greedy)?;
                 drafted += k;
                 kept += new.len() - 1;

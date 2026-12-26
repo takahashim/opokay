@@ -58,7 +58,8 @@ fn main() -> Result<()> {
     let bos = if model.cfg.gemma().is_some() {
         tok.token_id("<bos>")
     } else if model.cfg.is_llama() {
-        tok.token_id("<|begin_of_text|>")
+        // (LLM-jp-4's is the other)
+        tok.token_id("<|begin_of_text|>").or_else(|| tok.token_id("<|startoftext|>"))
     } else {
         None
     };

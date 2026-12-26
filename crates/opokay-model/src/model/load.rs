@@ -553,6 +553,7 @@ impl<B: Backend> Model<B> {
             pool: SeqPool::new(kv, slots, opts.snapshots),
             mtp: None,
             mtp4: None,
+            eagle3: None,
             mtp_full: 0,
             seqs: opts.slots.max(1),
             weight_bytes,

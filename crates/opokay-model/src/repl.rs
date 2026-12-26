@@ -142,8 +142,7 @@ pub fn run<B: Backend>(engine: &mut Engine<B>, tok: &Tokenizer, a: &Args) -> Res
             out.len().saturating_sub(1) as f64 / (secs - prefill).max(1e-9)
         );
         // Keep the reply (and its thinking, if any) for the next turn.
-        let text = tok.decode(&out, true);
-        let reply = match format.split_reasoning(&text) {
+        let reply = match format.read_reply(tok, &out) {
             (Some(r), c) => Message::assistant(c).with_reasoning(r),
             (None, c) => Message::assistant(c),
         };

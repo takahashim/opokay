@@ -84,6 +84,28 @@ fn gguf_tokenizer_encodes_like_hf() {
     check_encode(&tok, "qwen35_tokenizer_3_5.jsonl");
 }
 
+/// LLM-jp-4.2's (Unigram), from the `t5` metadata of its GGUF file, or from the `tokenizer.json`
+/// `OPOKAY_LLMJP4_TOKENIZER` names.
+#[test]
+fn llmjp4_encodes_like_hf() {
+    let json = std::env::var("OPOKAY_LLMJP4_TOKENIZER").ok();
+    if let Some(p) = &json {
+        check_encode(&Tokenizer::from_hf_json(&std::fs::read_to_string(p).unwrap()).unwrap(), "llmjp4_tokenizer.jsonl");
+    }
+    let gguf = opokay_core::hub::snapshot("llm-jp/llm-jp-4.2-8b-thinking-GGUF")
+        .map(|d| d.join("llm-jp-4.2-8b-thinking-Q4_K_M.gguf"))
+        .ok()
+        .filter(|p| p.exists());
+    match gguf {
+        Some(p) => {
+            let g = opokay_core::gguf::Gguf::open(&p).unwrap();
+            check_encode(&Tokenizer::from_gguf(&g).unwrap(), "llmjp4_tokenizer.jsonl");
+        }
+        None if json.is_none() => eprintln!("skipped: no LLM-jp-4.2 GGUF file in the Hugging Face cache"),
+        None => {}
+    }
+}
+
 fn message(v: &Value) -> Message {
     let content = v["content"].as_str().unwrap();
     match v["role"].as_str().unwrap() {

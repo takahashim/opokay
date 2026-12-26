@@ -6,6 +6,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::tokenizer::Tokenizer;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     System,
@@ -43,9 +45,12 @@ impl Message {
 /// How much the model is asked to think (only when thinking is enabled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
-    /// None asked (`high`): the model's own default (Qwen3.5: the `xhigh` instruction; Qwen4: `high`).
+    /// None asked: the model's own default (Qwen3.5: the `xhigh` instruction; Qwen4: `high`;
+    /// LLM-jp-4: `medium`).
     Auto,
     XHigh,
+    /// Qwen's default ([`Effort::Auto`]); LLM-jp-4's most.
+    High,
     Medium,
     Low,
 }
@@ -55,7 +60,7 @@ impl std::str::FromStr for Effort {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "xhigh" => Ok(Effort::XHigh),
-            "high" => Ok(Effort::Auto),
+            "high" => Ok(Effort::High),
             "medium" => Ok(Effort::Medium),
             "low" => Ok(Effort::Low),
             _ => bail!("unknown reasoning effort {s:?} (expected xhigh, high, medium or low)"),
@@ -90,6 +95,18 @@ pub enum Format {
     /// [`llama_default_system`]): no knowledge turn, a system turn always (the conversation's, or
     /// this one), and `<|begin_of_text|>` once more before the first message after it.
     Llama { knowledge: Option<&'static str>, default_system: Option<&'static str> },
+    /// LLM-jp-4 (a Llama with OpenAI's Harmony format: `<|start|>role<|channel|>analysis<|message|>`).
+    Harmony(Harmony),
+}
+
+/// What a Harmony template says of the model in the system turn it opens every conversation with
+/// ([`harmony`] reads it from the checkpoint's template).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Harmony {
+    /// `You are LLM-jp-4, a large language model trained by LLM-jp.`
+    pub identity: &'static str,
+    /// The date after `Knowledge cutoff:`.
+    pub knowledge: &'static str,
 }
 
 impl Format {
@@ -100,6 +117,7 @@ impl Format {
             crate::Family::Qwen2 { system } => Format::Qwen2 { system: *system },
             crate::Family::Qwen35(_) => Format::Qwen,
             crate::Family::Qwen4(_) => Format::Qwen4,
+            crate::Family::Llama { harmony: Some(h), .. } => Format::Harmony(*h),
             crate::Family::Llama { knowledge, default_system, .. } => {
                 Format::Llama { knowledge: *knowledge, default_system: *default_system }
             }
@@ -114,6 +132,7 @@ impl Format {
             Format::Gemma4 { .. } => "gemma4",
             Format::Qwen2 { .. } => "qwen2",
             Format::Llama { .. } => "llama",
+            Format::Harmony(_) => "harmony",
         }
     }
 
@@ -123,7 +142,20 @@ impl Format {
             Format::Qwen | Format::Qwen4 | Format::Qwen2 { .. } => &["<|im_end|>", "<|endoftext|>"],
             Format::Gemma4 { .. } => &["<turn|>", "<eos>"],
             Format::Llama { .. } => &["<|eot_id|>", "<|end_of_text|>"],
+            // (not `<|end|>`, which ends the thinking's message: the answer's follows)
+            Format::Harmony(_) => &["<|return|>", "<|call|>", "<|endoftext|>"],
         }
+    }
+
+    /// Whether the text of a reply is read without the special tokens (not Harmony's, whose
+    /// thinking and answer are told apart by them).
+    pub fn skip_special(self) -> bool {
+        !matches!(self, Format::Harmony(_))
+    }
+
+    /// The thinking (if any) and the answer of a reply's tokens ([`Format::split_reasoning`]).
+    pub fn read_reply(self, tok: &Tokenizer, ids: &[u32]) -> (Option<String>, String) {
+        self.split_reasoning(&tok.decode(ids, self.skip_special()))
     }
 
     /// A reply's thinking (if it has one) and answer, both trimmed.
@@ -135,6 +167,7 @@ impl Format {
             // (the prompt ends with `<think>`)
             Format::Qwen | Format::Qwen4 => (&[], "</think>"),
             Format::Gemma4 { .. } => (&["<|channel>", "thought"], "<channel|>"),
+            Format::Harmony(_) => return split_harmony(text),
         };
         match text.split_once(end) {
             Some((r, c)) => {
@@ -156,7 +189,7 @@ pub struct ChatOptions {
     pub preserve_thinking: bool,
     /// End with the start of the assistant's turn.
     pub add_generation_prompt: bool,
-    /// Today's date as `%d %b %Y` (`05 Dec 2026`), for a template that says it (Llama 3.1's);
+    /// Today's date as the template says it (Llama 3.1's: `05 Dec 2026`; LLM-jp-4's: `2026-12-05`);
     /// `None`: the date by the clock, in UTC.
     pub today: Option<String>,
 }
@@ -194,10 +227,11 @@ pub fn render(messages: &[Message], opts: &ChatOptions) -> Result<String> {
             return Ok(render_llama(messages, opts, knowledge, default_system));
         }
         Format::Qwen4 => return Ok(render_qwen4(messages, opts)),
+        Format::Harmony(h) => return render_harmony(messages, opts, h),
         Format::Qwen => {}
     }
     let instructions = match (opts.enable_thinking, opts.effort) {
-        (true, Effort::XHigh | Effort::Auto) => XHIGH,
+        (true, Effort::XHigh | Effort::High | Effort::Auto) => XHIGH,
         (true, Effort::Low) => LOW,
         _ => "",
     };
@@ -266,7 +300,7 @@ fn render_qwen4(messages: &[Message], opts: &ChatOptions) -> String {
     let effort = match (opts.enable_thinking, opts.effort) {
         (false, _) => "off",
         (true, Effort::XHigh) => "xhigh",
-        (true, Effort::Medium | Effort::Auto) => "high",
+        (true, Effort::Medium | Effort::High | Effort::Auto) => "high",
         (true, Effort::Low) => "low",
     };
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n");
@@ -450,14 +484,117 @@ fn llama_turn(m: &Message) -> String {
     format!("<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>", trim(&m.content))
 }
 
+/// What a Harmony `chat_template` calls the model and its knowledge's date (the defaults of its
+/// `model_identity` and `knowledge_cutoff`); `None` for a template of another format.
+pub fn harmony(template: &str) -> Option<Harmony> {
+    if !template.contains("<|start|>system<|message|>") {
+        return None;
+    }
+    let default = |name: &str| {
+        let open = format!("set {name} = \"");
+        let rest = &template[template.find(&open)? + open.len()..];
+        Some(keep(rest[..rest.find('"')?].to_string()))
+    };
+    Some(Harmony { identity: default("model_identity")?, knowledge: default("knowledge_cutoff")? })
+}
+
+/// LLM-jp-4's template (its `chat_template` without tools): a system turn with the model's name,
+/// the dates and the reasoning effort; the conversation's own system message in a `developer` turn;
+/// every message as it is, without the thinking of earlier turns (its `reasoning_history` at
+/// `toolloop`, with no tool calls). The template has no way not to think: without thinking the
+/// effort is `low` and the reply opens after an empty `analysis` message, at its answer (opened
+/// there with no `analysis` before it, the model does not end its answer, HISTORY 8.139).
+fn render_harmony(messages: &[Message], opts: &ChatOptions, h: Harmony) -> Result<String> {
+    let effort = match (opts.enable_thinking, opts.effort) {
+        (false, _) | (true, Effort::Low) => "low",
+        (true, Effort::Auto | Effort::Medium) => "medium",
+        (true, Effort::High | Effort::XHigh) => "high",
+    };
+    let today = opts.today.clone().unwrap_or_else(|| {
+        let (year, month, day) = civil_of_day(days_since_epoch());
+        format!("{year:04}-{month:02}-{day:02}")
+    });
+    let mut out = format!(
+        "<|start|>system<|message|>{}\nKnowledge cutoff: {}\nCurrent date: {today}\n\nReasoning: {effort}\n\n\
+         # Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|>",
+        h.identity, h.knowledge
+    );
+    let rest = match messages.split_first() {
+        Some((m, rest)) if m.role == Role::System => {
+            if !m.content.is_empty() {
+                out += &format!("<|start|>developer<|message|># Instructions\n\n{}\n\n<|end|>", m.content);
+            }
+            rest
+        }
+        _ => messages,
+    };
+    for (i, m) in rest.iter().enumerate() {
+        match m.role {
+            // (the template leaves it out without a word)
+            Role::System => bail!("System message must be at the beginning."),
+            Role::User => out += &format!("<|start|>user<|message|>{}<|end|>", m.content),
+            Role::Assistant => {
+                let last = i + 1 == rest.len() && !opts.add_generation_prompt;
+                if let Some(r) = m.reasoning.as_ref().filter(|_| last) {
+                    out += &format!("<|start|>assistant<|channel|>analysis<|message|>{r}<|end|>");
+                }
+                let end = if last { "<|return|>" } else { "<|end|>" };
+                out += &format!("<|start|>assistant<|channel|>final<|message|>{}{end}", m.content);
+            }
+        }
+    }
+    if opts.add_generation_prompt {
+        out += "<|start|>assistant";
+        if !opts.enable_thinking {
+            out += "<|channel|>analysis<|message|><|end|><|start|>assistant<|channel|>final<|message|>";
+        }
+    }
+    Ok(out)
+}
+
+/// The thinking (the `analysis` messages) and the answer (the others) of a Harmony reply, whose
+/// text goes on from `<|start|>assistant`, or from inside its answer when the prompt opened it.
+fn split_harmony(text: &str) -> (Option<String>, String) {
+    let (mut thinking, mut answer) = (Vec::new(), Vec::new());
+    for (i, message) in text.split("<|start|>").enumerate() {
+        // (no `<|message|>`: cut short in its header, or the answer the prompt opened)
+        let in_header = i > 0 || message.contains("<|channel|>");
+        let (header, body) =
+            message.split_once("<|message|>").unwrap_or(if in_header { (message, "") } else { ("", message) });
+        let body = ["<|end|>", "<|return|>", "<|call|>"].iter().fold(body, |b, end| b.split(end).next().unwrap_or(b));
+        let part = if harmony_thinks(header) { &mut thinking } else { &mut answer };
+        if !body.trim().is_empty() {
+            part.push(body.trim());
+        }
+    }
+    ((!thinking.is_empty()).then(|| thinking.join("\n\n")), answer.join("\n\n"))
+}
+
+/// Whether the message a Harmony header (`assistant<|channel|>analysis`) opens is thinking.
+pub fn harmony_thinks(header: &str) -> bool {
+    header.rsplit("<|channel|>").next().is_some_and(|c| c.trim_start().starts_with("analysis"))
+}
+
+/// The day by the clock in UTC, counted from 1970-01-01.
+fn days_since_epoch() -> i64 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (secs / 86_400) as i64
+}
+
 /// The date by the clock in UTC, as `strftime("%d %b %Y")`.
 fn today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    date_of_day((secs / 86_400) as i64)
+    date_of_day(days_since_epoch())
 }
 
 /// The Gregorian date of a day counted from 1970-01-01, as `%d %b %Y`.
 fn date_of_day(days: i64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (year, month, day) = civil_of_day(days);
+    format!("{day:02} {} {year}", MONTHS[month as usize - 1])
+}
+
+/// The Gregorian year, month and day of a day counted from 1970-01-01.
+fn civil_of_day(days: i64) -> (i64, i64, i64) {
     // (Howard Hinnant's civil_from_days)
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -467,9 +604,7 @@ fn date_of_day(days: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    format!("{day:02} {} {year}", MONTHS[month as usize - 1])
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
 /// Gemma 4's template (its `chat_template` without tools and media): `<bos>`, a system turn
@@ -807,6 +942,75 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn harmony_replies_split_by_channel() {
+        let f = Format::Harmony(Harmony { identity: "", knowledge: "" });
+        let split = |t: &str| {
+            let (r, c) = f.split_reasoning(t);
+            (r.unwrap_or_default(), c)
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let think = "<|channel|>analysis<|message|>hmm<|end|><|start|>assistant";
+        assert_eq!(split(&format!("{think}<|channel|>final<|message|>Yes.")), s("hmm", "Yes."));
+        // (the prompt opened the answer)
+        assert_eq!(split("Yes."), s("", "Yes."));
+        // (cut short: in the thinking, and in the header of the answer)
+        assert_eq!(split("<|channel|>analysis<|message|>hm"), s("hm", ""));
+        assert_eq!(split(&format!("{think}<|channel|>fin")), s("hmm", ""));
+        assert_eq!(split(think), s("hmm", ""));
+    }
+
+    #[test]
+    fn harmony_without_thinking_opens_the_answer() {
+        let format = Format::Harmony(Harmony { identity: "I.", knowledge: "2025-12" });
+        let opts = ChatOptions { format, enable_thinking: false, effort: Effort::High, ..Default::default() };
+        let text = render(&[Message::user("Hi")], &opts).unwrap();
+        assert!(text.contains("\n\nReasoning: low\n\n"));
+        assert!(text.ends_with(
+            "<|start|>user<|message|>Hi<|end|><|start|>assistant<|channel|>analysis<|message|><|end|>\
+             <|start|>assistant<|channel|>final<|message|>"
+        ));
+    }
+
+    /// LLM-jp-4.2-8b-thinking's template as jinja2 renders it on 2026-12-05
+    /// (`tests/golden/llmjp4_chat.jsonl`, `gen_chat_llmjp4.py`), the model's name and knowledge date
+    /// read from the template (`llmjp4_template.jinja`) as a checkpoint's load does.
+    #[test]
+    fn harmony_template_matches_jinja() {
+        let h = harmony(include_str!("../../../tests/golden/llmjp4_template.jinja")).expect("a Harmony template");
+        assert_eq!(h.knowledge, "2025-12");
+        assert_eq!(harmony(include_str!("../../../tests/golden/llama31_template.jinja")), None);
+        let mut n = 0;
+        for line in include_str!("../../../tests/golden/llmjp4_chat.jsonl").lines() {
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            let messages: Vec<Message> = c["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    let content = m["content"].as_str().unwrap();
+                    match m["role"].as_str().unwrap() {
+                        "system" => Message::system(content),
+                        "user" => Message::user(content),
+                        _ => {
+                            Message { reasoning: m["thinking"].as_str().map(Into::into), ..Message::assistant(content) }
+                        }
+                    }
+                })
+                .collect();
+            let opts = ChatOptions {
+                format: Format::Harmony(h),
+                effort: c["effort"].as_str().map_or(Effort::Auto, |e| e.parse().unwrap()),
+                add_generation_prompt: c["add_generation_prompt"].as_bool().unwrap(),
+                today: Some("2026-12-05".into()),
+                ..Default::default()
+            };
+            assert_eq!(render(&messages, &opts).unwrap(), c["text"].as_str().unwrap(), "{}", c["messages"]);
+            n += 1;
+        }
+        assert_eq!(n, 11);
     }
 
     /// Llama 3.1 8B Instruct's template as jinja2 renders it with `date_string` fixed

@@ -306,7 +306,15 @@ pub enum Family {
     /// `linear` scaling sets them all to its factor); empty without a scaling. `knowledge` is the
     /// date its chat template gives as the model's knowledge, if it does ([`Config::from_hf_dir`]
     /// reads it from the checkpoint's template).
-    Llama { rope_factors: Vec<f32>, knowledge: Option<&'static str>, default_system: Option<&'static str> },
+    /// `harmony`: its template is a Harmony one (LLM-jp-4), and what it says of the model.
+    Llama {
+        rope_factors: Vec<f32>,
+        knowledge: Option<&'static str>,
+        default_system: Option<&'static str>,
+        harmony: Option<crate::chat::Harmony>,
+        /// The RoPE frequencies of an EAGLE-3 draft head, once one is loaded.
+        draft_inv_freq: Option<Vec<f32>>,
+    },
     /// Gemma 4.
     Gemma4(Gemma4),
     /// Qwen4 (`qwen4_moe`).
@@ -411,6 +419,20 @@ impl Config {
         v
     }
 
+    /// The RoPE frequencies of an EAGLE-3 draft head, if one is loaded.
+    pub fn draft_inv_freq(&self) -> Option<&[f32]> {
+        match &self.family {
+            Family::Llama { draft_inv_freq, .. } => draft_inv_freq.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether KV layer `full` is a draft head's with [`Config::draft_inv_freq`] (in the store's
+    /// configuration, which has the head's layer as its last).
+    pub fn is_draft_layer(&self, full: usize) -> bool {
+        self.draft_inv_freq().is_some() && full + 1 == self.layers.len()
+    }
+
     /// Values of a sequence's convolution and recurrent states in a DeltaNet layer (none
     /// without such layers).
     pub fn state_sizes(&self) -> (usize, usize) {
@@ -455,10 +477,11 @@ impl Config {
                     *system = crate::chat::qwen2_default_system(&t);
                 }
             }
-            Family::Llama { knowledge, default_system, .. } => {
+            Family::Llama { knowledge, default_system, harmony, .. } => {
                 let t = hf_chat_template(dir);
                 *knowledge = t.as_deref().and_then(crate::chat::llama_knowledge_date);
                 *default_system = t.as_deref().and_then(crate::chat::llama_default_system);
+                *harmony = t.as_deref().and_then(crate::chat::harmony);
             }
             _ => {}
         }
@@ -783,7 +806,13 @@ impl Config {
             rope_theta,
             tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
             moe: None,
-            family: Family::Llama { rope_factors, knowledge: None, default_system: None },
+            family: Family::Llama {
+                rope_factors,
+                knowledge: None,
+                default_system: None,
+                harmony: None,
+                draft_inv_freq: None,
+            },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1038,6 +1067,7 @@ impl Config {
         let template = g.meta.get("tokenizer.chat_template").and_then(Meta::as_str);
         let knowledge = template.and_then(crate::chat::llama_knowledge_date);
         let default_system = template.and_then(crate::chat::llama_default_system);
+        let harmony = template.and_then(crate::chat::harmony);
         let cfg = Config {
             hidden_size: hidden,
             intermediate_size: u("feed_forward_length")?,
@@ -1052,7 +1082,7 @@ impl Config {
             rope_theta: num("rope.freq_base").unwrap_or(10000.0),
             tie_embeddings: tensor("output.weight").is_none(),
             moe: None,
-            family: Family::Llama { rope_factors, knowledge, default_system },
+            family: Family::Llama { rope_factors, knowledge, default_system, harmony, draft_inv_freq: None },
         };
         cfg.validate()?;
         Ok(cfg)

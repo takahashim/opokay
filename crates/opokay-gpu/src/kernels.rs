@@ -910,6 +910,8 @@ mod tests {
             crate::qwen::shaders::recurrence(64),
             crate::qwen::shaders::recurrence(32),
             crate::qwen::shaders::recurrence(16),
+            crate::qwen::shaders::attn_coop(64),
+            crate::qwen::shaders::attn_coop(128),
             crate::qwen::shaders::attn_coop(256),
             crate::qwen::shaders::attn_coop(512),
             crate::qwen::shaders::V_TAIL.to_string(),

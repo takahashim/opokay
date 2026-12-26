@@ -195,8 +195,8 @@ impl Weights {
                 Dtype::F32 => GgmlType::F32,
                 Dtype::F16 => GgmlType::F16,
                 // (index buffers a checkpoint keeps beside its weights, Qwen4's n-gram hash constants: they
-                // are derived from the configuration)
-                Dtype::I64 => continue,
+                // are derived from the configuration; an EAGLE-3 head's token tables: `Weights::i64s`)
+                Dtype::I64 | Dtype::BOOL => continue,
                 other => bail!("{name}: dtype {other:?} is not supported (expected BF16, F32 or F16)"),
             };
             let (s, e) = info.data_offsets;
@@ -215,6 +215,20 @@ impl Weights {
             );
         }
         Ok(())
+    }
+
+    /// The values of the I64 tensor `name` of one safetensors file ([`Weights::open_file`] leaves
+    /// such tensors out).
+    pub fn i64s(path: &Path, name: &str) -> Result<Vec<i64>> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: as in `add_file`.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let (header_len, meta) = SafeTensors::read_metadata(&mmap[..])?;
+        let info = meta.info(name).with_context(|| format!("tensor {name} missing"))?;
+        ensure!(info.dtype == Dtype::I64, "{name}: dtype {:?}, expected I64", info.dtype);
+        let (s, e) = info.data_offsets;
+        let bytes = &mmap[8 + header_len + s..8 + header_len + e];
+        Ok(bytes.as_chunks::<8>().0.iter().map(|v| i64::from_le_bytes(*v)).collect())
     }
 
     /// The tensors by name, for what edits them before the model is built (an adapter).

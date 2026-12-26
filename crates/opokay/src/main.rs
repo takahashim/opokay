@@ -126,8 +126,9 @@ pub struct LoadArgs {
     /// Qwen2.5 checkpoint directory.
     #[arg(long)]
     pub lora: Option<std::path::PathBuf>,
-    /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors) for
-    /// speculative decoding.
+    /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors), or an EAGLE-3
+    /// draft head (its directory, for a Llama model such as LLM-jp-4.2-8b), for speculative
+    /// decoding.
     #[arg(long)]
     pub mtp: Option<std::path::PathBuf>,
     /// The most tokens the MTP head drafts per step (0: no speculation, not even with drafts
@@ -136,9 +137,12 @@ pub struct LoadArgs {
     #[arg(long, default_value_t = 3)]
     pub drafts: usize,
     /// Keep the MTP head's matrices in Q4_K (quantized at load) instead of Q8: cheaper drafts
-    /// (HISTORY 8.29).
+    /// (HISTORY 8.29). An EAGLE-3 head's are by default.
     #[arg(long)]
     pub mtp_q4k: bool,
+    /// Keep an EAGLE-3 head's matrices in Q8 instead of Q4_K.
+    #[arg(long, conflicts_with = "mtp_q4k")]
+    pub mtp_q8: bool,
     /// Always draft `--drafts` tokens.
     #[arg(long)]
     pub fixed_drafts: bool,

@@ -322,7 +322,7 @@ impl OnModel for Serve {
                         r.first_s.get_or_insert(r.start.elapsed().as_secs_f64());
                         r.tokens.push(t);
                         if let Some(d) = &mut r.stream {
-                            let text = d.push(&ctx.tok, t, true);
+                            let text = d.push(&ctx.tok, t, ctx.format.skip_special());
                             if !text.is_empty() {
                                 emit(json!({"id": r.id, "event": "delta", "text": text}));
                             }
@@ -331,7 +331,7 @@ impl OnModel for Serve {
                     Event::Done { finish, prompt_tokens, reused, completion_tokens } => {
                         let r = replies.remove(&key).expect("a reply in flight");
                         let total = r.start.elapsed().as_secs_f64();
-                        let all = ctx.tok.decode(&r.tokens, true);
+                        let all = ctx.tok.decode(&r.tokens, r.continues || ctx.format.skip_special());
                         let (reasoning, text) = reply_text(ctx.format, all, r.continues);
                         let stop = match finish {
                             Finish::Stop => "stop",
