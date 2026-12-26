@@ -23,6 +23,7 @@ mod translate;
 use self::translate::{Translated, translate};
 use super::{Buf, BufImpl};
 use crate::device::{Api, CompileSettings, DeviceCaps, DeviceKind, Vendor};
+use crate::profile::KernelTotals;
 
 type Device = ProtocolObject<dyn MTLDevice>;
 type Buffer = ProtocolObject<dyn MTLBuffer>;
@@ -140,34 +141,18 @@ pub(crate) struct MetalDev {
 #[derive(Default)]
 pub(crate) struct Timed {
     pending: Vec<(String, Retained<ProtocolObject<dyn MTLCommandBuffer>>)>,
-    totals: std::collections::HashMap<String, (f64, usize)>,
+    totals: KernelTotals,
 }
 
 impl Timed {
     fn collect(&mut self) {
         for (label, c) in self.pending.drain(..) {
-            let e = self.totals.entry(label).or_default();
-            e.0 += c.GPUEndTime() - c.GPUStartTime();
-            e.1 += 1;
+            self.totals.add(label, (c.GPUEndTime() - c.GPUStartTime()) * 1e9);
         }
     }
 
     fn report(&self) {
-        if self.totals.is_empty() {
-            return;
-        }
-        let mut v: Vec<_> = self.totals.iter().collect();
-        v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
-        let total: f64 = v.iter().map(|x| x.1.0).sum();
-        eprintln!("[metal kernels] total {:.1} ms (GPU time of each dispatch alone)", total * 1e3);
-        for (name, (s, n)) in v {
-            eprintln!(
-                "  {name:<34} {:>9.2} ms {:>5.1}%  {n:>6} calls  {:>8.1} us/call",
-                s * 1e3,
-                100.0 * s / total,
-                s * 1e6 / *n as f64
-            );
-        }
+        self.totals.report("metal kernels, each dispatch alone");
     }
 }
 

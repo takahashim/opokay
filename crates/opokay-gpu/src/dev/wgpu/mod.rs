@@ -10,10 +10,12 @@ use super::{Buf, BufImpl};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::device::Environment;
 use crate::device::{Api, CompileSettings, DeviceCaps, DeviceKind, Vendor};
-use crate::profile::{KernelProfile, MAX_TIMED};
 
+mod timestamps;
 #[cfg(target_arch = "wasm32")]
 mod web;
+
+use timestamps::Timestamps;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::AsyncErrorScope;
 
@@ -53,15 +55,16 @@ pub(crate) struct WgpuDev {
     /// device's first error (see `web`).
     #[cfg(target_arch = "wasm32")]
     pub(crate) web: web::WebState,
-    pub(crate) kernels_profile: Option<KernelProfile>,
+    /// `OPOKAY_PROFILE=2`.
+    timestamps: Option<Timestamps>,
 }
 
 impl Drop for WgpuDev {
     fn drop(&mut self) {
         // End the open pass before the encoder it was recorded into goes away.
         self.pass = None;
-        if let Some(k) = &self.kernels_profile {
-            k.report();
+        if let Some(t) = &self.timestamps {
+            t.report();
         }
     }
 }
@@ -181,31 +184,7 @@ impl WgpuDev {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let kernels_profile = timed.then(|| {
-            let size = (MAX_TIMED * 2 * 8) as u64;
-            KernelProfile {
-                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
-                    label: Some("timestamps"),
-                    ty: wgpu::QueryType::Timestamp,
-                    count: (MAX_TIMED * 2) as u32,
-                }),
-                resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size,
-                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                }),
-                staging: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                pending: Vec::new(),
-                totals: HashMap::new(),
-                period_ns: queue.get_timestamp_period() as f64,
-            }
-        });
+        let timestamps = timed.then(|| Timestamps::new(&device, &queue));
         #[cfg(target_arch = "wasm32")]
         let web = web::WebState::new(&device);
         WgpuDev {
@@ -218,8 +197,13 @@ impl WgpuDev {
             unflushed_upload: 0,
             #[cfg(target_arch = "wasm32")]
             web,
-            kernels_profile,
+            timestamps,
         }
+    }
+
+    /// Whether dispatches are timed.
+    pub(crate) fn timing(&self) -> bool {
+        self.timestamps.is_some()
     }
 
     /// The encoder for non-dispatch commands; ends the open compute pass first.
@@ -344,16 +328,10 @@ impl WgpuDev {
                 bg
             }
         };
-        let timing = self.kernels_profile.as_mut().and_then(|kp| {
-            (kp.pending.len() < MAX_TIMED).then(|| {
-                let i = kp.pending.len() as u32;
-                kp.pending.push(label.unwrap_or_default());
-                (kp.queries.clone(), i)
-            })
-        });
+        let times = self.timestamps.as_mut().and_then(|t| t.next_pass(label.unwrap_or_default()));
         // Consecutive dispatches share one compute pass (wgpu still inserts the barriers
         // between dependent dispatches). Timestamp profiling needs a pass per dispatch.
-        if self.kernels_profile.is_some() {
+        if self.timestamps.is_some() {
             self.pass = None;
         }
         if self.pass.is_none() {
@@ -361,11 +339,7 @@ impl WgpuDev {
             let enc = self.encoder.get_or_insert_with(|| device.create_command_encoder(&Default::default()));
             let pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: None,
-                timestamp_writes: timing.as_ref().map(|(q, i)| wgpu::ComputePassTimestampWrites {
-                    query_set: q,
-                    beginning_of_pass_write_index: Some(2 * i),
-                    end_of_pass_write_index: Some(2 * i + 1),
-                }),
+                timestamp_writes: times.as_ref().map(|t| t.writes()),
             });
             self.pass = Some(pass.forget_lifetime());
         }
@@ -408,32 +382,17 @@ impl WgpuDev {
             })
         };
         self.encoder().copy_buffer_to_buffer(&src, offset, &staging, 0, size);
-        let timed_n = self.kernels_profile.as_ref().map_or(0, |k| k.pending.len());
-        if timed_n > 0 {
-            let k = self.kernels_profile.as_ref().unwrap();
-            let (q, r, s) = (k.queries.clone(), k.resolve.clone(), k.staging.clone());
-            let enc = self.encoder();
-            enc.resolve_query_set(&q, 0..(2 * timed_n) as u32, &r, 0);
-            enc.copy_buffer_to_buffer(&r, 0, &s, 0, (timed_n * 16) as u64);
+        if let Some(t) = self.timestamps.take() {
+            t.resolve(self.encoder());
+            self.timestamps = Some(t);
         }
         self.submit();
         staging.map_async(wgpu::MapMode::Read, ..size, |r| r.expect("map failed"));
         self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
         let out = staging.get_mapped_range(..size).expect("mapped").to_vec();
         staging.unmap();
-        if timed_n > 0 {
-            let k = self.kernels_profile.as_mut().unwrap();
-            let bytes = (timed_n * 16) as u64;
-            k.staging.map_async(wgpu::MapMode::Read, ..bytes, |r| r.expect("map failed"));
-            self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
-            let ts: Vec<u64> = bytemuck::cast_slice(&k.staging.get_mapped_range(..bytes).expect("mapped")).to_vec();
-            k.staging.unmap();
-            for (i, name) in k.pending.drain(..).enumerate() {
-                let ns = ts[2 * i + 1].saturating_sub(ts[2 * i]) as f64 * k.period_ns;
-                let e = k.totals.entry(name).or_default();
-                e.0 += ns;
-                e.1 += 1;
-            }
+        if let Some(t) = &mut self.timestamps {
+            t.collect(&self.device);
         }
         out
     }

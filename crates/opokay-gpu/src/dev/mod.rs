@@ -271,7 +271,7 @@ impl Dev {
     /// Whether dispatches are timed (`OPOKAY_PROFILE=2`).
     pub(crate) fn timing(&self) -> bool {
         match self {
-            Dev::Wgpu(d) => d.kernels_profile.is_some(),
+            Dev::Wgpu(d) => d.timing(),
             #[cfg(target_os = "macos")]
             Dev::Metal(d) => d.timed.is_some(),
         }
