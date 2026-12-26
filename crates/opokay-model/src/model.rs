@@ -24,6 +24,7 @@ mod load;
 mod qwen4;
 mod seqs;
 
+pub use eagle3::is_eagle3;
 pub use head::CANDIDATES;
 use head::OutputHead;
 use seqs::SeqPool;

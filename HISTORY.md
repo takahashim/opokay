@@ -4256,3 +4256,9 @@ llm-jp/llm-jp-4.2-8b-thinking-GGUF の Q4_K_M (5.50 GB)。`general.architecture`
 - **`serve`** (Q4_K、greedy、`--slots 3`): 1 本で 15.1 → 23.1、3 本の合計で 39.5 → 46.5 tok/s (どちらもプリフィル込み)。返答は投機なしと 4 / 4 同じ。
 - **テスト**: `qwen_vs_cpu` の投機の 3 件を `OPOKAY_MTP` で動かせるようにした。LLM-jp で 3 / 3 (下書きの logits の GPU 対 CPU 4.4e-3、投機の greedy は GPU も CPU も普通の greedy と同じ、下書きの的中 63%)。Qwen3.5-0.8B は 16 / 16。
 - **残り**: ほかの EAGLE-3 (`norm_before_residual`、`norm_before_fc`、自前の埋め込みを持つもの) は断るか読めない。本体が Llama の形のものだけで、4.1 の 33B と 32B-A3B のドラフトは試していない。
+
+### 8.142 EAGLE-3 のドラフトは Q4_K を既定に (2026-12-26)
+
+8.141 で Q4_K のほうが測ったどの場合も速く、受理率もほぼ同じだったので、GPU では EAGLE-3 のドラフトを読み込み時に Q4_K にするのを既定にした (ユーザーの決定)。Q8 に戻すのは `--mtp-q8` (足したオプション、`--mtp-q4k` とは一緒に使えない)。
+MTP 層の既定は Q8 のまま (8.29)、`--cpu` でも変換しない。見分けるのはテンソルの名前 (`opokay_model::is_eagle3`)。
+`chat` (LLM-jp-4.2-8b、thinking、300 トークン、seed 1、コードの依頼): 既定 30.8、`--mtp-q8` 26.1、`--mtp-q4k` 30.8 tok/s。9B の MTP は下書きのコスト 0.22 ステップの Q8 のまま。

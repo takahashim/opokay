@@ -25,6 +25,16 @@ use crate::config::{Config, Family, LayerKind};
 /// A tensor every such head has (its name tells the file from an MTP head's).
 pub(super) const MARK: &str = "midlayer.hidden_norm.weight";
 
+/// Whether `path` (a directory or a safetensors file) holds an EAGLE-3 head rather than an MTP
+/// head. A path that cannot be read is not one: loading it says why.
+pub fn is_eagle3(path: &Path) -> bool {
+    if !path.is_dir() && opokay_core::gguf::is_gguf(path) {
+        return false;
+    }
+    let w = if path.is_dir() { Weights::open(path) } else { Weights::open_file(path) };
+    w.is_ok_and(|w| w.names().any(|n| n == MARK))
+}
+
 pub(super) struct Eagle3<W> {
     /// The main model's layers whose inputs `g` is made of, and the columns of `fc` for each.
     mix: [(usize, W); 3],

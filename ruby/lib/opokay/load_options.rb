@@ -6,7 +6,7 @@ module Opokay
   module LoadOptions
     WITH_VALUE = {"--mtp" => "PATH", "--drafts" => "N", "--context-drafts" => "N", "--output-quant" => "Q",
                   "--mix" => "auto|on|off"}.freeze
-    FLAGS = %w[--cpu --fixed-drafts --argmax-drafts --mtp-q4k --kv-f32 --exact-head].freeze
+    FLAGS = %w[--cpu --fixed-drafts --argmax-drafts --mtp-q4k --mtp-q8 --kv-f32 --exact-head].freeze
 
     # Adds them to `parser`, collected in o.load_args (and o.cpu, o.mtp set).
     def self.define(parser, o)

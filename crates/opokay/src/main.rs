@@ -137,9 +137,12 @@ pub struct LoadArgs {
     #[arg(long, default_value_t = 3)]
     pub drafts: usize,
     /// Keep the MTP head's matrices in Q4_K (quantized at load) instead of Q8: cheaper drafts
-    /// (HISTORY 8.29).
+    /// (HISTORY 8.29). An EAGLE-3 head's are by default.
     #[arg(long)]
     pub mtp_q4k: bool,
+    /// Keep an EAGLE-3 head's matrices in Q8 instead of Q4_K.
+    #[arg(long, conflicts_with = "mtp_q4k")]
+    pub mtp_q8: bool,
     /// Always draft `--drafts` tokens.
     #[arg(long)]
     pub fixed_drafts: bool,

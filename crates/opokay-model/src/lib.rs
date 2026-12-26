@@ -25,6 +25,6 @@ pub use backend::{
 pub use chat::{ChatOptions, Effort, Format, Message, Role};
 pub use config::{Config, DeltaNet, Family, Gemma4, KvWindow, LayerKind, Moe, Ple, Qwen4, VOrder, WINDOW_SLACK};
 pub use cpu::{Cpu, EmbeddingRows};
-pub use model::{Forward, KvBytes, Model, Options, Pending, SPEC_SEQS, SpecRound, Speculate, State, argmax};
+pub use model::{Forward, KvBytes, Model, Options, Pending, SPEC_SEQS, SpecRound, Speculate, State, argmax, is_eagle3};
 pub use sampler::{Draft, Sampler, SamplerConfig};
 pub use tokenizer::{AddedToken, StreamDecoder, Tokenizer};

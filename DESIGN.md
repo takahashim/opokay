@@ -285,7 +285,7 @@ f32 の素直なループで `QwenOps` を実装したもの。HF transformers �
 
 - 行列は既定 (`Quant::Auto`) でファイルの形式のまま GPU 用に並べ替える: Q8_0、Q4_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_XS、
   IQ3_XXS、IQ3_S、IQ2_S。bf16 の
-  行列 (HF のチェックポイント、MTP 層) は Q8 に変換する (`--mtp-q4k` で MTP 層は読み込み時に Q4_K、HISTORY 8.29)。f32 の経路 (`Quant::Bf16`) は bf16 のまま。
+  行列 (HF のチェックポイント、MTP 層) は Q8 に変換する (`--mtp-q4k` で MTP 層は読み込み時に Q4_K、HISTORY 8.29。EAGLE-3 のドラフトは Q4_K が既定で、`--mtp-q8` で Q8、HISTORY 8.142)。f32 の経路 (`Quant::Bf16`) は bf16 のまま。
 - Q5_K は Q4_K のヘッダと nibble に 5 ビット目の面を足した並び (44 u32 / 256 値、`layout::q5k_from_q5_k`)。
 - IQ4_XS (`Format::Iq4`、`ggml::iq4_from_iq4_xs`): 16 個の非線形の値 (int8) の 4 ビットの番号を Q4_K と同じ要素順で 32 u32 /
   256 値、尺度 (d と 6 ビット × 8) は別のバッファに 2 u32 / 256 値。整数の GEMV と GEMM はバイト (番号 2 つ) → 値 2 つの表
@@ -440,7 +440,7 @@ GPU のメモリ (GTT + VRAM、32.3 GiB) を超えるなら警告する (HISTORY
   (スキャンは OCR の結果、`titles.tsv` のタイトル) システムプロンプトに入れ、その文書について対話する。KV は文書 + 8,192 トークン、
   返答は `-n` がなければ 2,048 トークンまで。システムプロンプトの状態はターンをまたいで使い回す)、`opokay serve MODEL [--addr 127.0.0.1:8080]`。共通の
   オプション: `--cpu`、`--kv-tokens` (32768。GPU で、重み (ファイルの大きさ) とこの大きさの KV が GPU のメモリに収まらないときは、収まる大きさに下げて表示する。HISTORY 8.114。`summarize` と `review` では文書から決める)、`--slots` (4)、`--snapshots` (4)、`--mtp FILE`、`--drafts N` (上限、3)、
-  `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
+  `--fixed-drafts`、`--argmax-drafts`、`--context-drafts N` (7)、`--mtp-q4k`、`--mtp-q8`、`--output-quant q4k`、`--kv-f32`、`--exact-head`。
 - サーバ: `POST /v1/chat/completions` (`messages`、`stream`、`max_tokens`/`max_completion_tokens`、`temperature`、`top_p`、
   `top_k`、`min_p`、`presence_penalty`、`repetition_penalty`、`seed`、`reasoning_effort` (`none` で thinking を切る) と
   `chat_template_kwargs.enable_thinking`)。推論は `reasoning_content` で返す。`usage.prompt_tokens_details.cached_tokens` は

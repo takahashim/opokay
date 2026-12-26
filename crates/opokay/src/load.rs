@@ -125,7 +125,9 @@ fn warn_on_gpu_memory(a: &LoadArgs, before: u64) {
 
 fn engine<B: Backend>(a: &LoadArgs, mut model: Model<B>, t: Instant) -> Result<Engine<B>> {
     if let Some(mtp) = &a.mtp {
-        model.load_mtp_as(mtp, a.mtp_q4k.then_some(opokay_core::ggml::GgmlType::Q4K))?;
+        // (an EAGLE-3 head is faster so and its drafts are kept as often, HISTORY 8.141)
+        let q4k = a.mtp_q4k || (!a.cpu && !a.mtp_q8 && opokay_model::is_eagle3(mtp));
+        model.load_mtp_as(mtp, q4k.then_some(opokay_core::ggml::GgmlType::Q4K))?;
     }
     if !a.cpu && !a.exact_head {
         if model.two_stage_head_fits() {
