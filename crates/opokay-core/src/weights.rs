@@ -228,7 +228,7 @@ impl Weights {
         ensure!(info.dtype == Dtype::I64, "{name}: dtype {:?}, expected I64", info.dtype);
         let (s, e) = info.data_offsets;
         let bytes = &mmap[8 + header_len + s..8 + header_len + e];
-        Ok(bytes.chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().expect("8 bytes"))).collect())
+        Ok(bytes.as_chunks::<8>().0.iter().map(|v| i64::from_le_bytes(*v)).collect())
     }
 
     /// The tensors by name, for what edits them before the model is built (an adapter).

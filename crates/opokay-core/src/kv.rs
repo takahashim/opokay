@@ -324,8 +324,8 @@ impl KvCache {
     fn trim_window(&mut self, id: SeqId) {
         let (Some(w), Some(s)) = (&mut self.window, self.seqs.get_mut(&id)) else { return };
         let first = w.first_kept(s.len).min(s.wpages.len());
-        for pi in s.wfirst..first {
-            w.pool.release(s.wpages[pi]);
+        for &page in s.wpages.iter().take(first).skip(s.wfirst) {
+            w.pool.release(page);
         }
         s.wfirst = s.wfirst.max(first);
     }
