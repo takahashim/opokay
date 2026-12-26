@@ -8,6 +8,7 @@ use opokay_model::{
 };
 
 use super::attention::{KeySplit, Prefill};
+use super::key_split::target_wgs;
 use super::qwen4::Q4Store;
 use super::shaders::recurrence_cols;
 use crate::dev::Dev;
@@ -420,8 +421,7 @@ impl QwenGpu {
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, scale, .. } = spec;
         let t = qo.rows;
         // Split the keys when the rows alone give few workgroups (decode).
-        const TARGET_WGS: usize = 256;
-        let ks = KeySplit::new(g, keys, t, (nh, nkv, hd), TARGET_WGS);
+        let ks = KeySplit::new(g, keys, t, (nh, nkv, hd), target_wgs(false));
         g.dispatch(
             ModelKernel::GmAttention { g: nh / nkv, hd, f16 },
             &[o.buf(), qo.buf(), kc, vc, rows, pages, ks.po.buf(), ks.pml.buf()],
@@ -852,9 +852,8 @@ impl QwenOps for QwenGpu {
         // Split the keys when the rows alone give few workgroups (decode), into spans of at
         // least `Tuning::attn_min_span` keys.
         let sg = g.caps.subgroups;
-        let target_wgs = if sg { super::shaders::SG_WGS } else { 256 };
         let keys = g.pass.max_pos + 1;
-        let ks = KeySplit::new(&mut g, keys, t, (nh, nkv, hd), target_wgs);
+        let ks = KeySplit::new(&mut g, keys, t, (nh, nkv, hd), target_wgs(sg));
         // (a run's rows in groups of up to `rmax`, as even as they go, which read the keys and
         // values once)
         let gh = nh / nkv;

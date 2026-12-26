@@ -9,6 +9,7 @@ mod attention;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
 pub(crate) mod kernels;
+mod key_split;
 #[cfg(not(target_arch = "wasm32"))]
 mod qwen4;
 pub mod shaders;

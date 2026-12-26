@@ -186,7 +186,7 @@ impl ModelKernel {
             QwGatedNorm => sh::GATED_NORM.into(),
             QwQkPrep { f16 } => sh::qk_prep(f16),
             QwAttention { g, hd, f16, r, sg } => {
-                sh::with_min_span(sh::attention_with(g, hd, f16, r, sg, sh::scalar_pw(caps)), tuning.attn_min_span)
+                sh::attention_with(g, hd, f16, r, sg, sh::scalar_pw(caps), tuning.attn_min_span)
             }
             QwAttnCombine => sh::ATTN_COMBINE.into(),
             QwAttnTile { hd, f16 } => sh::attn_tile(hd, f16),
@@ -195,7 +195,7 @@ impl ModelKernel {
             QwAttnMsl(k) => k.source(),
             GmAttnDec(k) => k.source(),
             GmPrep { f16 } => sh::gemma_prep(f16),
-            GmAttention { g, hd, f16 } => sh::with_min_span(sh::attention_plain(g, hd, f16), tuning.attn_min_span),
+            GmAttention { g, hd, f16 } => sh::attention_plain(g, hd, f16, tuning.attn_min_span),
             GmAttnCombine => sh::ATTN_COMBINE_PLAIN.into(),
             Q4RepeatCols => q4::REPEAT_COLS.into(),
             Q4GroupNorm => q4::GROUP_NORM.into(),

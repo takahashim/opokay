@@ -2,8 +2,9 @@
 //! is [`crate::plan::AttentionCase::plan`]'s to say, how it is called is here), and the split of
 //! the keys over workgroups in the passes the prefill kernels do not take.
 
+use super::key_split::split_keys;
 use crate::msl;
-use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan, TILE_MIN_ROWS};
+use crate::plan::{AttentionCase, AttentionFamily, AttentionPlan};
 use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, Gpu, MetaBuf, Tensor};
 
@@ -136,18 +137,6 @@ impl Prefill<'_> {
             (n_tiles, self.heads as u32),
         );
     }
-}
-
-/// The split of a pass's `keys` (its longest row's) for the split attention: `(splits, keys
-/// per split)`. Passes of decode rows (up to `TILE_MIN_ROWS`) give 0 keys per split: each row
-/// takes its own span in the kernel (`row_span`), the one it has alone, so that its splits and
-/// its rounding do not depend on the other rows (HISTORY 8.54); `splits` is then the longest
-/// row's. Longer passes take fewer splits as they have more rows.
-fn split_keys(keys: usize, nkv: usize, t: usize, target_wgs: usize, min_span: usize) -> (usize, usize) {
-    let nsplit = target_wgs.div_ceil(nkv * if t <= TILE_MIN_ROWS { 1 } else { t }).min(keys.div_ceil(min_span)).max(1);
-    let span = keys.div_ceil(nsplit).next_multiple_of(32);
-    let nsplit = keys.div_ceil(span);
-    if t <= TILE_MIN_ROWS { (nsplit, 0) } else { (nsplit, span) }
 }
 
 /// A pass's keys split over workgroups ([`split_keys`]), and the partial results the splits write:

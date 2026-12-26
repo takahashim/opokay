@@ -5,6 +5,8 @@
 //! DeltaNet metadata: `QwRows[row] = (state slot, first row of its run, 0, 0)` and
 //! `QwRuns[run] = (first row, rows, state slot, 0)`, a run being the rows of one sequence.
 
+use super::key_split::{row_span, target_wgs};
+
 /// Causal depthwise convolution (kernel `kern`) over the state's last `kern - 1` inputs and
 /// the pass's rows, then SiLU. One lane per (channel, row); reads the state, which
 /// `CONV_STATE` updates afterwards. Rows `< ckrows` of each run also write the window after
@@ -438,14 +440,7 @@ var<workgroup> rk0: array<u32, {R}>;
 var<workgroup> rk1: array<u32, {R}>;
 var<workgroup> slots: array<u32, 32>;
 
-// Keys per split: `span`, or with 0 the row's own (its `keys` in about 256 / nkv splits of at
-// least 256, as the host splits a pass of one row): the row's splits are then those it has
-// alone, whatever the other rows of the pass (the extra splits are empty, weighted 0).
-fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
-    if (span > 0u) { return span; }
-    let ns = max(1u, min((256u + nkv - 1u) / nkv, (keys + 255u) / 256u));
-    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
-}
+{ROW_SPAN}
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -592,14 +587,6 @@ const BC: u32 = 32u;
 var<workgroup> ks: array<vec4<f32>, 2048>;
 var<workgroup> slots: array<u32, 32>;
 
-// Keys per split: `span`, or with 0 the row's own (its `keys` in about 256 / nkv splits of at
-// least 256, as the host splits a pass of one row): the row's splits are then those it has
-// alone, whatever the other rows of the pass (the extra splits are empty, weighted 0).
-fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
-    if (span > 0u) { return span; }
-    let ns = max(1u, min((256u + nkv - 1u) / nkv, (keys + 255u) / 256u));
-    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
-}
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -760,7 +747,6 @@ const SL: u32 = {SL}u;
 const KC: u32 = 32u;
 const NB: u32 = {NB}u;
 // (about this many workgroups split a row's keys: fewer than 256 read faster here, HISTORY 8.79)
-const SG_WGS: u32 = {SG_WGS}u;
 const GR4: u32 = {GR4}u;
 @group(0) @binding(0) var<storage, read_write> o: array<f32>;
 @group(0) @binding(1) var<storage, read> q: array<f32>;
@@ -785,11 +771,7 @@ var<workgroup> rk0: array<u32, {R}>;
 var<workgroup> rk1: array<u32, {R}>;
 var<workgroup> slots: array<u32, 32>;
 
-fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
-    if (span > 0u) { return span; }
-    let ns = max(1u, min((SG_WGS + nkv - 1u) / nkv, (keys + 255u) / 256u));
-    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
-}
+{ROW_SPAN}
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -954,9 +936,9 @@ pub fn attention_rows(g: usize, hd: usize, sg: bool, max_workgroup_storage: u32)
     [4, 2, 1].into_iter().find(|&r| attention_bytes(g, hd, r, sg) <= max_workgroup_storage).unwrap_or(1)
 }
 
-/// [`attention_with`] with the weights `pw` as scalars (what any device runs).
+/// [`attention_with`] with the weights `pw` as scalars (what any device runs) and spans of 256.
 pub fn attention(g: usize, hd: usize, f16: bool, r: usize, sg: bool) -> String {
-    attention_with(g, hd, f16, r, sg, true)
+    attention_with(g, hd, f16, r, sg, true, 256)
 }
 
 /// Whether a device's attention reads the weights `pw` as scalars (see [`attention_with`]):
@@ -967,7 +949,8 @@ pub fn scalar_pw(caps: &crate::device::DeviceCaps) -> bool {
 
 /// [`ATTENTION`] for `g` query heads per KV head, head size `hd` (a multiple of 8, at most
 /// 256) and groups of up to `r` rows, the loops over the rows and heads written out, with the
-/// KV arena in f32 or f16 pairs.
+/// KV arena in f32 or f16 pairs, a row's keys in spans of at least `min_span`
+/// (`Tuning::attn_min_span`).
 ///
 /// With `sg`, `scalar_pw` says how the weights of a chunk's keys are held in workgroup memory:
 /// as `f32`s (read 4 at a time as scalars), or as `vec4`s that the lanes write a component of
@@ -975,7 +958,8 @@ pub fn scalar_pw(caps: &crate::device::DeviceCaps) -> bool {
 /// two lanes writing components of one vec4 lose each other's: it needs the scalars. Elsewhere
 /// the vec4s read faster (one 16-byte load in place of four: 0.2% against 1.7% slower than
 /// that, on a Radeon 780M, HISTORY 8.85).
-pub fn attention_with(g: usize, hd: usize, f16: bool, r: usize, sg: bool, scalar_pw: bool) -> String {
+#[allow(clippy::too_many_arguments)]
+pub fn attention_with(g: usize, hd: usize, f16: bool, r: usize, sg: bool, scalar_pw: bool, min_span: usize) -> String {
     assert!(hd <= 256 && hd.is_multiple_of(8) && r >= 1);
     // (the f16 subgroup kernel's K loop takes 32 dimensions a step)
     assert!(!(sg && f16) || hd.is_multiple_of(32), "head size {hd} with f16 KV and subgroups: a multiple of 32");
@@ -1145,7 +1129,7 @@ pub fn attention_with(g: usize, hd: usize, f16: bool, r: usize, sg: bool, scalar
         .replace("{GRKC}", &(gr * 32).to_string())
         .replace("{GR}", &gr.to_string())
         .replace("{NB}", &(gr * 32).div_ceil(256).to_string())
-        .replace("{SG_WGS}", &SG_WGS.to_string())
+        .replace("{ROW_SPAN}", &row_span(target_wgs(sg), min_span))
         .replace("{G}", &g.to_string())
         .replace("{R}", &r.to_string())
         .replace("{HD}", &hd.to_string())
@@ -1646,14 +1630,7 @@ var<workgroup> mst: array<f32, {G}>;
 var<workgroup> lst: array<f32, {G}>;
 var<workgroup> slots: array<u32, 32>;
 
-// Keys per split: `span`, or with 0 the row's own (its `keys` in about 256 / nkv splits of at
-// least 256, as the host splits a pass of one row): the row's splits are then those it has
-// alone, whatever the other rows of the pass (the extra splits are empty, weighted 0).
-fn row_span(span: u32, keys: u32, nkv: u32) -> u32 {
-    if (span > 0u) { return span; }
-    let ns = max(1u, min((256u + nkv - 1u) / nkv, (keys + 255u) / 256u));
-    return (((keys + ns - 1u) / ns + 31u) / 32u) * 32u;
-}
+{ROW_SPAN}
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -1737,18 +1714,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
-/// A decode attention kernel (`attention`, `attention_plain`) whose rows split their keys into
-/// spans of at least `span` (`Tuning::attn_min_span`) in place of the 256 its source is written
-/// with (`row_span`).
-pub fn with_min_span(src: String, span: usize) -> String {
-    const WRITTEN: &str = "(keys + 255u) / 256u";
-    assert!(src.contains(WRITTEN) && span.is_multiple_of(32), "a decode attention's row_span, a span of whole blocks");
-    src.replace(WRITTEN, &format!("(keys + {}u) / {span}u", span - 1))
-}
-
 /// [`ATTENTION_PLAIN`] for `g` query heads per KV head and head size `hd` (256 or 512), the
-/// KV arena in f32 or f16 pairs.
-pub fn attention_plain(g: usize, hd: usize, f16: bool) -> String {
+/// KV arena in f32 or f16 pairs, a row's keys in spans of at least `min_span`.
+pub fn attention_plain(g: usize, hd: usize, f16: bool, min_span: usize) -> String {
     assert!(hd == 256 || hd == 512, "head size {hd}");
     let nv = hd / 256;
     let each = |f: &dyn Fn(usize) -> String, sep: &str| (0..g).map(f).collect::<Vec<_>>().join(sep);
@@ -1782,6 +1750,7 @@ pub fn attention_plain(g: usize, hd: usize, f16: bool) -> String {
         })
         .collect();
     ATTENTION_PLAIN
+        .replace("{ROW_SPAN}", &row_span(target_wgs(false), min_span))
         .replace("var<storage, read> kc: array<f32>;", &format!("var<storage, read> kc: {decl};"))
         .replace("var<storage, read> vc: array<f32>;", &format!("var<storage, read> vc: {decl};"))
         .replace("{GHD}", &(g * hd).to_string())
