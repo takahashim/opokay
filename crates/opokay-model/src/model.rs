@@ -411,7 +411,7 @@ impl<B: Backend> Model<B> {
 
     /// Tokens a sequence may reach (prompt and reply together).
     pub fn context(&self) -> usize {
-        self.pool.kv.max_pos()
+        self.pool.max_pos()
     }
 
     /// Bytes of the matrices as the file stores them.
@@ -434,7 +434,7 @@ impl<B: Backend> Model<B> {
 
     /// A new store for the layers there are now (every sequence freed).
     fn rebuild_store(&mut self) -> Result<()> {
-        let (pages, slots) = (self.pool.kv.total_pages(), self.pool.slots());
+        let (pages, slots) = (self.pool.pages(), self.pool.slots());
         self.store = self.backend.new_store(&self.store_cfg(), pages, slots, self.spec_seqs())?;
         Ok(())
     }
@@ -683,13 +683,7 @@ impl<B: Backend> Model<B> {
             let n = next.len();
             ensure!(n > 0 && first_pos >= 1, "MTP rows start at position 1");
             let end = first_pos + n;
-            let len = self.pool.kv.seq_len(st.seq);
-            let mut copies = Vec::new();
-            if end > len {
-                self.pool.kv.reserve_ahead(st.seq, end - len, &mut copies)?;
-            }
-            seqs::apply_copies(&mut self.backend, &mut self.store, &copies);
-            let pages = self.pool.kv.seq_pages(st.seq);
+            let pages = self.pool.reserve_to(&mut self.backend, &mut self.store, st, end)?;
             let off = meta.pages.len() as u32;
             for p in first_pos..end {
                 meta.ids.push(next[p - first_pos]);
@@ -871,7 +865,7 @@ impl<B: Backend> Model<B> {
         }
         self.backend.restore_checkpoint(&mut self.store, st.slot, run, keep - 1);
         st.pos -= n - keep;
-        self.pool.kv.truncate(st.seq, st.pos);
+        self.pool.truncate(st);
     }
 
     /// Feeds a prompt (in passes of `chunk`) with the MTP head over it, and returns the
