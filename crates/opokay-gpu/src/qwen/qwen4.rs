@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use opokay_core::{PAGE, TensorRef};
-use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4, Qwen4Ops, QwenOps};
+use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qkv, Qwen4, Qwen4Ops, QwenOps};
 
 use super::gpu::{PassState, QwenGpu, Run, qk_prep, vector};
 use super::store::{QwenStore, SlotScratch};
@@ -299,11 +299,7 @@ impl Qwen4Ops for QwenGpu {
         &mut self,
         store: &mut QwenStore,
         full: usize,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        q_norm: &Weight,
-        k_norm: &Weight,
+        qkv: &Qkv<Tensor, Weight>,
         idx: &IndexerWeights<Weight>,
         iqk: &Tensor,
     ) -> Tensor {
@@ -314,11 +310,11 @@ impl Qwen4Ops for QwenGpu {
         if max_len < q4.budget + q4.ratio {
             // (no row has more than the budget's complete groups to choose from: it attends to all its keys)
             drop(g);
-            return self.gated_attention(store, full, 0, q, k, v, Some(q_norm), Some(k_norm));
+            return self.gated_attention(store, full, 0, qkv);
         }
-        let qo = qk_prep(&mut g, store, full, q, k, v, Some(q_norm), Some(k_norm));
+        let qo = qk_prep(&mut g, store, full, qkv);
         let sel = select_groups(&mut g, store, full, &iq, max_len);
-        attend_selected(&mut g, store, full, q, &qo, &sel)
+        attend_selected(&mut g, store, full, qkv.q, &qo, &sel)
     }
 }
 

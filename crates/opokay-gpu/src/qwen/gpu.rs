@@ -1,9 +1,10 @@
 //! [`QwenGpu`]: `opokay_model::QwenOps` with the shared kernels (matrix products, norms,
-//! embedding) and those of `shaders` (the Gated DeltaNet and the gated attention).
+//! embedding) and those of `shaders` (the Gated DeltaNet and the attention, gated or plain).
+//! Gemma 4's and Qwen4's operations are in `gemma` and `qwen4`.
 
 use anyhow::{Result, ensure};
 use opokay_core::{PAGE, Quant, TensorRef};
-use opokay_model::{Act, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, QwenOps, VOrder};
+use opokay_model::{Act, Config, DeltaNetWeights, LayerKind, MAX_CHECKPOINTS, MoeWeights, Pass, Qkv, QwenOps, VOrder};
 
 use super::attention::{KeySplit, Prefill};
 use super::key_split::target_wgs;
@@ -14,7 +15,8 @@ use crate::plan::{AttentionCase, AttentionFamily, TILE_MIN_ROWS, decode_attentio
 use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, GpuBackend, KvLayer, MetaBuf, Tensor, Weight};
 
-/// A GPU context running qwen35 models, with the format its matrices are kept in.
+/// A GPU context running the models of `opokay_model` (named for the first, Qwen3.5; Qwen2, Llama,
+/// Gemma 4 and Qwen4 run on it too), with the format its matrices are kept in.
 pub struct QwenGpu {
     pub gpu: GpuBackend,
     /// How matrices are stored (`Quant::Bf16` keeps a checkpoint lossless, `Quant::Auto`
@@ -92,40 +94,21 @@ pub(super) fn vector(w: &Weight) -> &Buf {
 
 /// The queries' norm and RoPE, and the row's K and V (normed, rotated) into the KV arena of
 /// attention layer `full`: returns the queries `[rows, heads * head_dim]`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn qk_prep(
-    g: &mut crate::Gpu,
-    store: &QwenStore,
-    full: usize,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    q_norm: Option<&Weight>,
-    k_norm: Option<&Weight>,
-) -> Tensor {
+pub(super) fn qk_prep(g: &mut crate::Gpu, store: &QwenStore, full: usize, qkv: &Qkv<Tensor, Weight>) -> Tensor {
     let c = &store.cfg;
+    let &Qkv { q, k, v, norms } = qkv;
     let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
-    // (each head's query and gate, or the query alone: Qwen2's, with no q / k norms)
-    let gated = q.cols == nh * 2 * hd;
-    let plain = q_norm.is_none();
+    // (each head's query and gate, or the query alone)
+    let qw = if c.gated_attention() { 2 } else { 1 };
+    assert_eq!(q.cols, nh * qw * hd, "the width of the queries");
+    let (q_norm, k_norm) = norms.map_or((q.buf(), q.buf()), |(q, k)| (vector(q), vector(k)));
     let rows = g.meta_buf(MetaBuf::Rows);
     let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
     let rope = store.rope_for(full, false);
     let qo = g.tensor(t, nh * hd);
     g.dispatch(
         ModelKernel::QwQkPrep { f16: store.kv.f16 },
-        &[
-            qo.buf(),
-            &kc,
-            &vc,
-            q.buf(),
-            k.buf(),
-            v.buf(),
-            q_norm.map_or(q.buf(), vector),
-            k_norm.map_or(q.buf(), vector),
-            &rope.buf,
-            &rows,
-        ],
+        &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.buf(), q_norm, k_norm, &rope.buf, &rows],
         &[
             nh as u32,
             nkv as u32,
@@ -133,8 +116,8 @@ pub(super) fn qk_prep(
             c.rms_norm_eps.to_bits(),
             rope.half as u32,
             store.max_pos as u32,
-            plain as u32,
-            if gated { 2 } else { 1 },
+            norms.is_none() as u32,
+            qw as u32,
         ],
         ((nh + nkv) as u32, t as u32),
     );
@@ -188,7 +171,7 @@ impl QwenGpu {
                 add(ModelKernel::QwAttention { g, hd, f16, r, sg }.into());
             }
             add(ModelKernel::QwAttnCombine.into());
-            let family = AttentionFamily::Qwen35 { gated: !cfg.is_plain_stack() };
+            let family = AttentionFamily::Qwen35 { gated: cfg.gated_attention() };
             prefill(family, hd, g).into_iter().for_each(|k| add(k.into()));
             if cfg.layers.contains(&LayerKind::Linear) {
                 for id in [
@@ -495,22 +478,16 @@ impl QwenOps for QwenGpu {
         store: &mut QwenStore,
         full: usize,
         first_key: usize,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        q_norm: Option<&Weight>,
-        k_norm: Option<&Weight>,
+        qkv: &Qkv<Tensor, Weight>,
     ) -> Tensor {
         let c = &store.cfg;
-        let (t, nh, nkv, hd) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim);
-        // (each head's query and gate, or the query alone: Qwen2's, with no q / k norms)
-        let gated = q.cols == nh * 2 * hd;
-        assert_eq!(q_norm.is_some(), k_norm.is_some(), "q and k are normed both or neither");
+        let q = qkv.q;
+        let (t, nh, nkv, hd, gated) = (q.rows, c.num_heads, c.num_kv_heads, c.head_dim, c.gated_attention());
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
         let (rows, pages) = (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages));
         let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
-        let qo = qk_prep(&mut g, store, full, q, k, v, q_norm, k_norm);
+        let qo = qk_prep(&mut g, store, full, qkv);
         let o = g.tensor(t, nh * hd);
         let scale = 1.0 / (hd as f32).sqrt();
         // Prefill passes: tiles of rows share the keys' loads, on matrix units where the device

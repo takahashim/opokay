@@ -20,7 +20,7 @@ pub mod tokenizer;
 
 pub use backend::{
     Act, AttnSpec, Backend, DeltaNetWeights, GemmaOps, HcWeights, IndexerWeights, MAX_CHECKPOINTS, MoeWeights, Pass,
-    PleWeights, Qwen4Ops, QwenOps,
+    PleWeights, Qkv, Qwen4Ops, QwenOps,
 };
 pub use chat::{ChatOptions, Effort, Format, Message, Role};
 pub use config::{Config, DeltaNet, Family, Gemma4, KvWindow, LayerKind, Moe, Ple, Qwen4, VOrder, WINDOW_SLACK};

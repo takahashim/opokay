@@ -11,7 +11,7 @@ use opokay_core::{PAGE, PassMeta, Quant, TensorRef};
 use opokay_gpu::{GemmKind, Gemv, GpuBackend, QwenGpu};
 use opokay_model::{
     Backend, Config, Cpu, DeltaNetWeights, EmbeddingRows, HcWeights, IndexerWeights, Model, Options, Pass, PleWeights,
-    argmax,
+    Qkv, argmax,
 };
 
 fn dir() -> PathBuf {
@@ -246,7 +246,8 @@ fn attention_run<B: Backend>(b: &mut B, cfg: &Config, lens: &[usize], pages: usi
         let kt = input(b, &mut r, nkv * hd, 1.0);
         let vt = input(b, &mut r, nkv * hd, 1.0);
         let iqk = input(b, &mut r, (q.idx_heads + 1) * q.idx_dim, 1.0);
-        let o = b.indexed_attention(&mut store, 0, &qt, &kt, &vt, &qn, &kn, &idx, &iqk);
+        let o =
+            b.indexed_attention(&mut store, 0, &Qkv { q: &qt, k: &kt, v: &vt, norms: Some((&qn, &kn)) }, &idx, &iqk);
         outs.push(b.to_host(&o));
         at += n;
     }

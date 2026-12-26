@@ -1,4 +1,5 @@
-//! The qwen35 layers on the GPU.
+//! The model layers on the GPU: Qwen3.5's, for which the module is named, and those of Qwen2,
+//! Llama, Gemma 4 and Qwen4.
 //!
 //! The kernels' sources (`shaders`) are built everywhere, so that the kernel tests see them;
 //! the backend (`gpu`) is native only: `QwenOps::to_host` reads back synchronously, which a
