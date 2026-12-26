@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use opokay_core::{TensorRef, ggml::GgmlType};
 
 use super::draft::load_matrix;
-use super::{Source, products};
+use super::products;
+use super::source::Source;
 use crate::backend::{Backend, Qkv};
 
 /// One more decoder layer that predicts the token

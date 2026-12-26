@@ -9,11 +9,12 @@ use opokay_core::{KvCache, PAGE, TensorRef};
 
 use super::layer::{Ffn, Layer, Mixer, PerLayer, PerLayerInputs};
 use super::qwen4::{Mtp4, Q4Layer, Q4Weights};
-use super::{Model, Options, OutputHead, SeqPool, Source};
+use super::source::{Named, Source};
+use super::{Model, Options, OutputHead, SeqPool};
 use crate::backend::{
     Act, AttnSpec, Backend, DeltaNetWeights, HcWeights, IndexerWeights, MoeWeights, PleWeights, StoreSpec,
 };
-use crate::config::{Config, Gemma4, LayerKind, Moe};
+use crate::config::{Config, Gemma4, LayerKind, Moe, Qwen4};
 
 /// Puts tensors into a backend and counts the bytes of the matrices among them.
 struct Loader<'a, B: Backend> {
@@ -94,13 +95,13 @@ impl<B: Backend> Loader<'_, B> {
     /// Layer `i` of Gemma 4 (`sliding`: a sliding-window layer).
     fn gemma_layer(&mut self, cfg: &Config, gm: &Gemma4, i: usize, sliding: bool) -> Result<Layer<B::Weight>> {
         let s = self.s;
-        let g = format!("blk.{i}.");
-        let get = |n: &str| s.get("", &format!("{g}{n}"));
-        let vec = |n: &str| s.vec("", &format!("{g}{n}"));
-        let norm = |n: &str| s.norm("", &format!("{g}{n}"));
+        let t = s.layer("", i);
+        let get = |n: &str| t.get("", n);
+        let vec = |n: &str| t.vec("", n);
+        let norm = |n: &str| t.norm("", n);
         let (kv_heads, head_dim, window) = cfg.attention_of(i);
         let spec = AttnSpec { heads: cfg.num_heads, kv_heads, head_dim, window, global_rope: !sliding, scale: 1.0 };
-        let v = match s.map.get(&format!("{g}attn_v.weight")) {
+        let v = match get("attn_v.weight").ok() {
             Some(t) => Some(self.mat(t)?),
             None => None,
         };
@@ -128,7 +129,7 @@ impl<B: Backend> Loader<'_, B> {
                 post: self.vector(&norm("post_norm.weight")?)?,
             }),
         };
-        let out_scale = s.map.get(&format!("{g}layer_output_scale.weight")).map_or(1.0, |t| t.to_f32_vec()[0]);
+        let out_scale = vec("layer_output_scale.weight").map_or(1.0, |v| v[0]);
         let ffn = match cfg.moe {
             None => {
                 let (gate_up, down) = mlp(self)?;
@@ -176,55 +177,52 @@ impl<B: Backend> Loader<'_, B> {
     /// the layers' names).
     fn qwen_mixer(&mut self, cfg: &Config, hf: &str, i: usize, kind: LayerKind) -> Result<Mixer<B::Weight>> {
         let s = self.s;
-        let (p, g) = (format!("{hf}layers.{i}."), format!("blk.{i}."));
-        let get = |a: &str, n: &str| s.get(&format!("{p}{a}"), &format!("{g}{n}"));
-        let vec = |a: &str, n: &str| s.vec(&format!("{p}{a}"), &format!("{g}{n}"));
-        let norm = |a: &str, n: &str| s.norm(&format!("{p}{a}"), &format!("{g}{n}"));
+        let t = s.layer(hf, i);
         let mixer = match kind {
             LayerKind::Linear => {
-                let mut a_neg = vec("linear_attn.A_log", "ssm_a")?;
+                let mut a_neg = t.vec("linear_attn.A_log", "ssm_a")?;
                 if !s.gguf {
                     a_neg.iter_mut().for_each(|v| *v = -v.exp());
                 }
-                let conv = vec("linear_attn.conv1d.weight", "ssm_conv1d.weight")?;
+                let conv = t.vec("linear_attn.conv1d.weight", "ssm_conv1d.weight")?;
                 let d = cfg.deltanet().context("DeltaNet layers without their shape")?;
                 ensure!(conv.len() == d.conv_dim() * d.conv_kernel, "layer {i}: conv1d has the wrong size");
                 let (ba, qkv, z, out) = if s.gguf && cfg.qwen4().is_some() {
                     // (llama.cpp's converter writes Qwen4's projections that read the same input as one
                     // weight: `[beta; alpha]` and `[qkv; z]`)
-                    let fused = get("", "attn_qkv_gate.weight")?;
+                    let fused = t.get("", "attn_qkv_gate.weight")?;
                     let conv_dim = d.conv_dim();
                     (
-                        self.mat(get("", "ssm_beta_alpha.weight")?)?,
+                        self.mat(t.get("", "ssm_beta_alpha.weight")?)?,
                         self.mat(&fused.rows(0, conv_dim)?)?,
                         self.mat(&fused.rows(conv_dim, fused.shape[0])?)?,
-                        self.mat(get("", "ssm_out.weight")?)?,
+                        self.mat(t.get("", "ssm_out.weight")?)?,
                     )
                 } else {
                     let ba = self.stacked(&[
-                        get("linear_attn.in_proj_b.weight", "ssm_beta.weight")?,
-                        get("linear_attn.in_proj_a.weight", "ssm_alpha.weight")?,
+                        t.get("linear_attn.in_proj_b.weight", "ssm_beta.weight")?,
+                        t.get("linear_attn.in_proj_a.weight", "ssm_alpha.weight")?,
                     ])?;
                     (
                         ba,
-                        self.mat(get("linear_attn.in_proj_qkv.weight", "attn_qkv.weight")?)?,
-                        self.mat(get("linear_attn.in_proj_z.weight", "attn_gate.weight")?)?,
-                        self.mat(get("linear_attn.out_proj.weight", "ssm_out.weight")?)?,
+                        self.mat(t.get("linear_attn.in_proj_qkv.weight", "attn_qkv.weight")?)?,
+                        self.mat(t.get("linear_attn.in_proj_z.weight", "attn_gate.weight")?)?,
+                        self.mat(t.get("linear_attn.out_proj.weight", "ssm_out.weight")?)?,
                     )
                 };
                 let small = DeltaNetWeights {
                     conv: self.vector(&conv)?,
                     a_neg: self.vector(&a_neg)?,
-                    dt_bias: self.vector(&vec("linear_attn.dt_bias", "ssm_dt.bias")?)?,
-                    norm: self.vector(&vec("linear_attn.norm.weight", "ssm_norm.weight")?)?,
+                    dt_bias: self.vector(&t.vec("linear_attn.dt_bias", "ssm_dt.bias")?)?,
+                    norm: self.vector(&t.vec("linear_attn.norm.weight", "ssm_norm.weight")?)?,
                     sigmoid_gate: cfg.qwen4().is_some_and(|q| q.sigmoid_gate),
                 };
                 Mixer::Linear { qkv, z, ba, out, small }
             }
             LayerKind::Full => {
                 let (q_t, k_t) = (
-                    get("self_attn.q_proj.weight", "attn_q.weight")?,
-                    get("self_attn.k_proj.weight", "attn_k.weight")?,
+                    t.get("self_attn.q_proj.weight", "attn_q.weight")?,
+                    t.get("self_attn.k_proj.weight", "attn_k.weight")?,
                 );
                 // (a llama GGUF file's q and k rows are permuted for GGML's rope; see
                 // TensorRef::llama_unpermute. A checkpoint's are not, and neither are Qwen2's)
@@ -236,14 +234,14 @@ impl<B: Backend> Loader<'_, B> {
                 let (q, k, v, o) = (
                     self.mat(q_u.as_ref().unwrap_or(q_t))?,
                     self.mat(k_u.as_ref().unwrap_or(k_t))?,
-                    self.mat(get("self_attn.v_proj.weight", "attn_v.weight")?)?,
-                    self.mat(get("self_attn.o_proj.weight", "attn_output.weight")?)?,
+                    self.mat(t.get("self_attn.v_proj.weight", "attn_v.weight")?)?,
+                    self.mat(t.get("self_attn.o_proj.weight", "attn_output.weight")?)?,
                 );
                 if cfg.is_qwen2() {
                     let bias = [
-                        self.vector(&vec("self_attn.q_proj.bias", "attn_q.bias")?)?,
-                        self.vector(&vec("self_attn.k_proj.bias", "attn_k.bias")?)?,
-                        self.vector(&vec("self_attn.v_proj.bias", "attn_v.bias")?)?,
+                        self.vector(&t.vec("self_attn.q_proj.bias", "attn_q.bias")?)?,
+                        self.vector(&t.vec("self_attn.k_proj.bias", "attn_k.bias")?)?,
+                        self.vector(&t.vec("self_attn.v_proj.bias", "attn_v.bias")?)?,
                     ];
                     Mixer::Full { q, k, v, o, q_norm: None, k_norm: None, bias: Some(bias) }
                 } else if cfg.is_llama() {
@@ -255,8 +253,8 @@ impl<B: Backend> Loader<'_, B> {
                         k,
                         v,
                         o,
-                        q_norm: Some(self.vector(&norm("self_attn.q_norm.weight", "attn_q_norm.weight")?)?),
-                        k_norm: Some(self.vector(&norm("self_attn.k_norm.weight", "attn_k_norm.weight")?)?),
+                        q_norm: Some(self.vector(&t.norm("self_attn.q_norm.weight", "attn_q_norm.weight")?)?),
+                        k_norm: Some(self.vector(&t.norm("self_attn.k_norm.weight", "attn_k_norm.weight")?)?),
                         bias: None,
                     }
                 }
@@ -268,42 +266,27 @@ impl<B: Backend> Loader<'_, B> {
     /// Layer `i` of Qwen3.5 or Qwen2 (`hf`: the HF checkpoint's prefix of the layers' names).
     fn qwen_layer(&mut self, cfg: &Config, hf: &str, i: usize, kind: LayerKind) -> Result<Layer<B::Weight>> {
         let s = self.s;
-        let (p, g) = (format!("{hf}layers.{i}."), format!("blk.{i}."));
-        let get = |a: &str, n: &str| s.get(&format!("{p}{a}"), &format!("{g}{n}"));
-        let norm = |a: &str, n: &str| s.norm(&format!("{p}{a}"), &format!("{g}{n}"));
+        let t = s.layer(hf, i);
         let mixer = self.qwen_mixer(cfg, hf, i, kind)?;
         let ffn = match cfg.moe {
             None => Ffn::Dense {
                 gate_up: self.stacked(&[
-                    get("mlp.gate_proj.weight", "ffn_gate.weight")?,
-                    get("mlp.up_proj.weight", "ffn_up.weight")?,
+                    t.get("mlp.gate_proj.weight", "ffn_gate.weight")?,
+                    t.get("mlp.up_proj.weight", "ffn_up.weight")?,
                 ])?,
-                down: self.mat(get("mlp.down_proj.weight", "ffn_down.weight")?)?,
+                down: self.mat(t.get("mlp.down_proj.weight", "ffn_down.weight")?)?,
             },
             Some(moe) => {
                 ensure!(s.gguf, "mixture-of-experts models load from GGUF files only");
-                let h = cfg.hidden_size;
-                let router = get("", "ffn_gate_inp.weight")?;
-                let sgate = get("", "ffn_gate_inp_shexp.weight")?.reshaped(vec![1, h])?;
-                ensure!(router.shape == [moe.experts, h], "layer {i}: the router has shape {:?}", router.shape);
-                let router = TensorRef::stack_rows(&[router, &sgate])?;
-                let gate_up =
-                    TensorRef::stack_experts(&[get("", "ffn_gate_exps.weight")?, get("", "ffn_up_exps.weight")?])?;
-                let down = get("", "ffn_down_exps.weight")?.reshaped(vec![moe.experts * h, moe.expert_ff])?;
-                let experts = self.experts(moe, &router, &gate_up, &down, Act::Silu, None, true)?;
-                Ffn::Moe {
-                    experts,
-                    gate_up: self.stacked(&[get("", "ffn_gate_shexp.weight")?, get("", "ffn_up_shexp.weight")?])?,
-                    down: self.mat(get("", "ffn_down_shexp.weight")?)?,
-                }
+                self.qwen_moe(moe, cfg.hidden_size, &t, i)?
             }
         };
         // (llama.cpp names Qwen2's and Llama's norm before the MLP for the MLP, Qwen3.5's for
         // the attention)
         let post = if cfg.is_plain_stack() { "ffn_norm.weight" } else { "post_attention_norm.weight" };
         Ok(Layer {
-            in_norm: self.vector(&norm("input_layernorm.weight", "attn_norm.weight")?)?,
-            post_norm: self.vector(&norm("post_attention_layernorm.weight", post)?)?,
+            in_norm: self.vector(&t.norm("input_layernorm.weight", "attn_norm.weight")?)?,
+            post_norm: self.vector(&t.norm("post_attention_layernorm.weight", post)?)?,
             mixer,
             ffn,
             ffn_norm: None,
@@ -312,28 +295,66 @@ impl<B: Backend> Loader<'_, B> {
         })
     }
 
-    /// One of Qwen4's hyper-connections: in an HF checkpoint the tensors under `hf` (`{hf}hc_norm.weight`,
-    /// `input_mix_weight_down`, `input_mix_weight_up` and, with `inject`, `block_inject_weight`); in a GGUF
-    /// file `{gg}_norm`, `{gg}_up` and `{gg}_down_inject` (the down projection's rows, then the
-    /// injection's) or, for the last one that has no injection, `{gg}_down`.
-    fn hc(&mut self, hf: &str, gg: &str, hc: usize, lowrank: usize, inject: bool) -> Result<HcWeights<B::Weight>> {
-        let s = self.s;
-        let norm = s.norm(&format!("{hf}hc_norm.weight"), &format!("{gg}_norm.weight"))?;
-        let norm = self.vector(&norm)?;
-        let (down, up, inj) = if s.gguf {
-            let up = s.get("", &format!("{gg}_up.weight"))?;
+    /// The experts and the shared expert of layer `i` of Qwen3.5 or Qwen4 (`t`: its tensors), `h` wide.
+    fn qwen_moe(&mut self, moe: Moe, h: usize, t: &Named<'_>, i: usize) -> Result<Ffn<B::Weight>> {
+        let (router, sgate) = if self.s.gguf {
+            (t.get("", "ffn_gate_inp.weight")?.clone(), t.get("", "ffn_gate_inp_shexp.weight")?.reshaped(vec![1, h])?)
+        } else {
+            (t.get("mlp.gate.weight", "")?.clone(), t.get("mlp.shared_expert_gate.weight", "")?.clone())
+        };
+        ensure!(router.shape == [moe.experts, h], "layer {i}: the router has shape {:?}", router.shape);
+        let router = TensorRef::stack_rows(&[&router, &sgate])?;
+        let (gate_up, down) = if self.s.gguf {
+            (
+                TensorRef::stack_experts(&[t.get("", "ffn_gate_exps.weight")?, t.get("", "ffn_up_exps.weight")?])?,
+                t.get("", "ffn_down_exps.weight")?.reshaped(vec![moe.experts * h, moe.expert_ff])?,
+            )
+        } else {
+            let gate_up = t.get("mlp.experts.gate_up_proj", "")?;
+            ensure!(
+                gate_up.shape == [moe.experts, 2 * moe.expert_ff, h],
+                "layer {i}: gate_up_proj {:?}",
+                gate_up.shape
+            );
+            let down = t.get("mlp.experts.down_proj", "")?;
+            ensure!(down.shape == [moe.experts, h, moe.expert_ff], "layer {i}: down_proj {:?}", down.shape);
+            (
+                gate_up.reshaped(vec![moe.experts * 2 * moe.expert_ff, h])?,
+                down.reshaped(vec![moe.experts * h, moe.expert_ff])?,
+            )
+        };
+        let experts = self.experts(moe, &router, &gate_up, &down, Act::Silu, None, true)?;
+        Ok(Ffn::Moe {
+            experts,
+            gate_up: self.stacked(&[
+                t.get("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight")?,
+                t.get("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight")?,
+            ])?,
+            down: self.mat(t.get("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight")?)?,
+        })
+    }
+
+    /// One of Qwen4's hyper-connections, whose tensors are `t`: in an HF checkpoint `hc_norm.weight`,
+    /// `input_mix_weight_down`, `input_mix_weight_up` and, with `inject`, `block_inject_weight`; in a GGUF
+    /// file `_norm`, `_up` and `_down_inject` (the down projection's rows, then the injection's) or,
+    /// for the last one that has no injection, `_down`.
+    fn hc(&mut self, t: &Named<'_>, q4: &Qwen4, inject: bool) -> Result<HcWeights<B::Weight>> {
+        let (hc, lowrank) = (q4.hc, q4.hc_lowrank);
+        let norm = self.vector(&t.norm("hc_norm.weight", "_norm.weight")?)?;
+        let (down, up, inj) = if self.s.gguf {
+            let up = t.get("", "_up.weight")?;
             if inject {
-                let both = s.get("", &format!("{gg}_down_inject.weight"))?;
-                ensure!(both.shape[0] == lowrank + hc, "{gg}_down_inject has shape {:?}", both.shape);
+                let both = t.get("", "_down_inject.weight")?;
+                ensure!(both.shape[0] == lowrank + hc, "a hyper-connection's down_inject has shape {:?}", both.shape);
                 let (down, inj) = (both.rows(0, lowrank)?, both.rows(lowrank, lowrank + hc)?);
                 (self.mat(&down)?, self.mat(up)?, Some(self.mat(&inj)?))
             } else {
-                (self.mat(s.get("", &format!("{gg}_down.weight"))?)?, self.mat(up)?, None)
+                (self.mat(t.get("", "_down.weight")?)?, self.mat(up)?, None)
             }
         } else {
-            let get = |n: &str| s.get(&format!("{hf}{n}"), "");
-            let inj = if inject { Some(self.mat(get("block_inject_weight.weight")?)?) } else { None };
-            (self.mat(get("input_mix_weight_down.weight")?)?, self.mat(get("input_mix_weight_up.weight")?)?, inj)
+            let inj = if inject { Some(self.mat(t.get("block_inject_weight.weight", "")?)?) } else { None };
+            let down = self.mat(t.get("input_mix_weight_down.weight", "")?)?;
+            (down, self.mat(t.get("input_mix_weight_up.weight", "")?)?, inj)
         };
         Ok(HcWeights { norm, down, up, inject: inj, hc })
     }
@@ -342,64 +363,27 @@ impl<B: Backend> Loader<'_, B> {
     fn qwen4_layer(&mut self, cfg: &Config, hf: &str, i: usize, kind: LayerKind) -> Result<Q4Layer<B::Weight>> {
         let q4 = cfg.qwen4().context("a Qwen4 model")?;
         let s = self.s;
-        let (p, g) = (format!("{hf}layers.{i}."), format!("blk.{i}."));
-        let get = |a: &str, n: &str| s.get(&format!("{p}{a}"), &format!("{g}{n}"));
-        let norm = |a: &str, n: &str| s.norm(&format!("{p}{a}"), &format!("{g}{n}"));
+        let t = s.layer(hf, i);
         let mixer = self.qwen_mixer(cfg, hf, i, kind)?;
         let idx = match kind {
             LayerKind::Full => {
                 // (HF has one projection for the indexer's queries and key, rows of the queries first;
                 // llama.cpp's converter splits it in two)
                 let qk = if s.gguf {
-                    TensorRef::stack_rows(&[get("", "indexer.q_proj.weight")?, get("", "indexer.k_proj.weight")?])?
+                    TensorRef::stack_rows(&[t.get("", "indexer.q_proj.weight")?, t.get("", "indexer.k_proj.weight")?])?
                 } else {
-                    get("self_attn.indexer.index_qk_proj.weight", "")?.clone()
+                    t.get("self_attn.indexer.index_qk_proj.weight", "")?.clone()
                 };
                 Some(IndexerWeights {
                     qk: self.mat(&qk)?,
-                    q_norm: self.vector(&norm("self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight")?)?,
-                    k_norm: self.vector(&norm("self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight")?)?,
+                    q_norm: self.vector(&t.norm("self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight")?)?,
+                    k_norm: self.vector(&t.norm("self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight")?)?,
                 })
             }
             LayerKind::Linear => None,
         };
         let moe = cfg.moe.context("Qwen4's experts")?;
-        let h = cfg.hidden_size;
-        let (router, sgate) = if s.gguf {
-            (get("", "ffn_gate_inp.weight")?.clone(), get("", "ffn_gate_inp_shexp.weight")?.reshaped(vec![1, h])?)
-        } else {
-            (get("mlp.gate.weight", "")?.clone(), get("mlp.shared_expert_gate.weight", "")?.clone())
-        };
-        ensure!(router.shape == [moe.experts, h], "layer {i}: the router has shape {:?}", router.shape);
-        let router = TensorRef::stack_rows(&[&router, &sgate])?;
-        let (gate_up, down) = if s.gguf {
-            (
-                TensorRef::stack_experts(&[get("", "ffn_gate_exps.weight")?, get("", "ffn_up_exps.weight")?])?,
-                get("", "ffn_down_exps.weight")?.reshaped(vec![moe.experts * h, moe.expert_ff])?,
-            )
-        } else {
-            let gate_up = get("mlp.experts.gate_up_proj", "")?;
-            ensure!(
-                gate_up.shape == [moe.experts, 2 * moe.expert_ff, h],
-                "layer {i}: gate_up_proj {:?}",
-                gate_up.shape
-            );
-            let down = get("mlp.experts.down_proj", "")?;
-            ensure!(down.shape == [moe.experts, h, moe.expert_ff], "layer {i}: down_proj {:?}", down.shape);
-            (
-                gate_up.reshaped(vec![moe.experts * 2 * moe.expert_ff, h])?,
-                down.reshaped(vec![moe.experts * h, moe.expert_ff])?,
-            )
-        };
-        let experts = self.experts(moe, &router, &gate_up, &down, Act::Silu, None, true)?;
-        let ffn = Ffn::Moe {
-            experts,
-            gate_up: self.stacked(&[
-                get("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight")?,
-                get("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight")?,
-            ])?,
-            down: self.mat(get("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight")?)?,
-        };
+        let ffn = self.qwen_moe(moe, cfg.hidden_size, &t, i)?;
         let ple = match q4.ple.as_ref().filter(|pl| pl.layer == i) {
             None => None,
             Some(pl) => {
@@ -407,7 +391,7 @@ impl<B: Backend> Loader<'_, B> {
                 let table = if s.gguf {
                     s.get("", "per_layer_token_embd.weight")?
                 } else {
-                    get("ple.ple_embedding.ngram_embedding.weight", "")?
+                    t.get("ple.ple_embedding.ngram_embedding.weight", "")?
                 };
                 ensure!(
                     table.shape.len() == 2 && table.shape[0] >= pl.rows() && table.shape[1] == pl.row_dim(),
@@ -419,21 +403,20 @@ impl<B: Backend> Loader<'_, B> {
                 self.count(table);
                 Some(PleWeights {
                     table: self.b.load_table(table)?,
-                    key: self.mat(get("ple.key_proj.weight", "ple_key.weight")?)?,
-                    value: self.mat(get("ple.value_proj.weight", "ple_value.weight")?)?,
-                    norm_key: self.vector(&norm("ple.norm_key.weight", "ple_norm_key.weight")?)?,
-                    norm_query: self.vector(&norm("ple.norm_query.weight", "ple_norm_query.weight")?)?,
-                    norm_conv: self.vector(&norm("ple.norm_conv.weight", "ple_norm_conv.weight")?)?,
-                    conv: self.vector(&s.vec(&format!("{p}ple.conv1d.weight"), &format!("{g}ple_conv1d.weight"))?)?,
+                    key: self.mat(t.get("ple.key_proj.weight", "ple_key.weight")?)?,
+                    value: self.mat(t.get("ple.value_proj.weight", "ple_value.weight")?)?,
+                    norm_key: self.vector(&t.norm("ple.norm_key.weight", "ple_norm_key.weight")?)?,
+                    norm_query: self.vector(&t.norm("ple.norm_query.weight", "ple_norm_query.weight")?)?,
+                    norm_conv: self.vector(&t.norm("ple.norm_conv.weight", "ple_norm_conv.weight")?)?,
+                    conv: self.vector(&t.vec("ple.conv1d.weight", "ple_conv1d.weight")?)?,
                 })
             }
         };
-        let (hc, lr) = (q4.hc, q4.hc_lowrank);
         Ok(Q4Layer {
             mixer,
             ffn,
-            hc_attn: self.hc(&format!("{p}attn_hyper_connection."), &format!("{g}hc_attn"), hc, lr, true)?,
-            hc_ffn: self.hc(&format!("{p}mlp_hyper_connection."), &format!("{g}hc_ffn"), hc, lr, true)?,
+            hc_attn: self.hc(&t.at("attn_hyper_connection.", "hc_attn"), q4, true)?,
+            hc_ffn: self.hc(&t.at("mlp_hyper_connection.", "hc_ffn"), q4, true)?,
             idx,
             ple,
         })
@@ -479,7 +462,7 @@ pub(super) fn mtp_block<B: Backend>(b: &mut B, cfg: &Config, path: &Path) -> Res
         fc_h: ld.mat(&fc_h)?,
         enorm,
         hnorm,
-        head: ld.hc("", &format!("{g}nextn.hc_head"), q.hc, q.hc_lowrank, false)?,
+        head: ld.hc(&s.at("", &format!("{g}nextn.hc_head")), q, false)?,
     })
 }
 
@@ -510,7 +493,7 @@ impl<B: Backend> Model<B> {
                     .enumerate()
                     .map(|(i, &kind)| ld.qwen4_layer(&cfg, hf, i, kind))
                     .collect::<Result<Vec<_>>>()?;
-                let head = ld.hc(&format!("{hf}hyper_connection_mixer."), "output_hc", q.hc, q.hc_lowrank, false)?;
+                let head = ld.hc(&s.at(&format!("{hf}hyper_connection_mixer."), "output_hc"), q, false)?;
                 Some(Q4Weights { layers, head })
             }
             None => None,

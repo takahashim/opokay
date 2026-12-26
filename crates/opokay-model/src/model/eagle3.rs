@@ -156,26 +156,24 @@ fn yarn(dim: usize, theta: f64, factor: f64, original: f64) -> (Vec<f32>, f32) {
     (inv, scale as f32)
 }
 
-impl<W> Eagle3<W> {
-    /// The head of the model `cfg`, from its tensors `map` and the `config.json` beside their `file`.
-    pub(super) fn load<B: Backend<Weight = W>>(
-        b: &mut B,
-        cfg: &Config,
-        map: &HashMap<String, TensorRef>,
-        file: &Path,
-        requant: Option<GgmlType>,
-    ) -> Result<Self> {
-        ensure!(cfg.is_llama(), "an EAGLE-3 head goes with a Llama model");
-        let path = file.with_file_name("config.json");
-        let text = std::fs::read_to_string(&path).with_context(|| format!("the head's {}", path.display()))?;
-        let c: Value = serde_json::from_str(&text)?;
+/// What the head's `config.json` says.
+struct HeadConfig {
+    inv_freq: Vec<f32>,
+    /// What the RoPE scaling multiplies cos and sin by.
+    rope_scale: f32,
+    /// The main model's layers whose inputs the head reads.
+    reads: [usize; 3],
+}
+
+impl HeadConfig {
+    /// Of the head `c` for the model `cfg`, which it must fit.
+    fn parse(c: &Value, cfg: &Config) -> Result<Self> {
         let num =
             |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).with_context(|| format!("config.json: {k} missing"));
-        let (h, vocab) = (cfg.hidden_size, cfg.vocab_size);
         let own = |cfg: &Config| [cfg.hidden_size, cfg.vocab_size, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim];
         let keys = ["hidden_size", "vocab_size", "num_attention_heads", "num_key_value_heads", "head_dim"];
         for (k, want) in keys.iter().zip(own(cfg)) {
-            let v = num(&c, k)? as usize;
+            let v = num(c, k)? as usize;
             ensure!(v == want, "the draft head's {k} is {v}, the model's {want}");
         }
         for k in ["norm_before_residual", "norm_before_fc"] {
@@ -187,7 +185,7 @@ impl<W> Eagle3<W> {
             None => 10000.0,
         };
         let dim = cfg.head_dim;
-        let (inv_freq, mscale) = match rope {
+        let (inv_freq, rope_scale) = match rope {
             Some(r) => match r.get("rope_type").and_then(Value::as_str).unwrap_or("default") {
                 "default" => yarn(dim, theta, 1.0, 1.0e9),
                 "yarn" => {
@@ -200,20 +198,41 @@ impl<W> Eagle3<W> {
             },
             None => yarn(dim, theta, 1.0, 1.0e9),
         };
+        // (the layers EAGLE-3 reads unless a config says others: the ones vLLM and llama.cpp take)
+        let n = cfg.layers.len();
+        let reads: Vec<usize> = match c.get("eagle_aux_hidden_state_layer_ids").and_then(Value::as_array) {
+            Some(v) => v.iter().filter_map(Value::as_u64).map(|v| v as usize).collect(),
+            None => vec![2, n / 2, n.saturating_sub(3)],
+        };
+        let known = reads.iter().all(|&l| l < n);
+        let reads = <[usize; 3]>::try_from(reads)
+            .ok()
+            .filter(|_| known)
+            .with_context(|| format!("the head reads three of the {n} layers"))?;
+        Ok(HeadConfig { inv_freq, rope_scale, reads })
+    }
+}
 
+impl<W> Eagle3<W> {
+    /// The head of the model `cfg`, from its tensors `map` and the `config.json` beside their `file`.
+    pub(super) fn load<B: Backend<Weight = W>>(
+        b: &mut B,
+        cfg: &Config,
+        map: &HashMap<String, TensorRef>,
+        file: &Path,
+        requant: Option<GgmlType>,
+    ) -> Result<Self> {
+        ensure!(cfg.is_llama(), "an EAGLE-3 head goes with a Llama model");
+        let path = file.with_file_name("config.json");
+        let text = std::fs::read_to_string(&path).with_context(|| format!("the head's {}", path.display()))?;
+        let HeadConfig { inv_freq, rope_scale, reads: at } = HeadConfig::parse(&serde_json::from_str(&text)?, cfg)?;
+        let (h, vocab) = (cfg.hidden_size, cfg.vocab_size);
         let get = |n: &str| map.get(n).with_context(|| format!("tensor {n} missing"));
         let layer = |n: &str| get(&format!("midlayer.{n}.weight"));
         let mat = |b: &mut B, t: &TensorRef| load_matrix(b, t, requant);
         let vector =
             |b: &mut B, t: &TensorRef| b.load_vector(&t.to_f32_vec().iter().map(|w| w - 1.0).collect::<Vec<_>>());
 
-        // (the layers EAGLE-3 reads unless a config says others: the ones vLLM and llama.cpp take)
-        let n = cfg.layers.len();
-        let at: Vec<usize> = match c.get("eagle_aux_hidden_state_layer_ids").and_then(Value::as_array) {
-            Some(v) => v.iter().filter_map(Value::as_u64).map(|v| v as usize).collect(),
-            None => vec![2, n / 2, n.saturating_sub(3)],
-        };
-        ensure!(at.len() == 3 && at.iter().all(|&l| l < n), "the head reads the layers {at:?} of {n}");
         let fc = get("fc.weight")?;
         ensure!(fc.shape == [h, 3 * h], "the head's fc has shape {:?}", fc.shape);
         let (fa, rest) = fc.split_cols(h)?;
@@ -245,7 +264,7 @@ impl<W> Eagle3<W> {
             hidden_norm: vector(b, layer("hidden_norm")?)?,
             qkv_e: [qe, ke, ve],
             qkv_g: [qg, kg, vg],
-            score_scale: mscale * mscale,
+            score_scale: rope_scale * rope_scale,
             o: mat(b, layer("self_attn.o_proj")?)?,
             post_norm: vector(b, layer("post_attention_layernorm")?)?,
             gate_up: mat(b, &gate_up)?,
@@ -259,7 +278,8 @@ impl<W> Eagle3<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::yarn;
+    use super::{HeadConfig, yarn};
+    use crate::config::Config;
 
     /// The fast pairs keep their frequency, the slow ones are divided by the factor (HF's
     /// `_compute_yarn_parameters` for the head's config: dim 128, theta 500000, 8 times 8192).
@@ -275,5 +295,26 @@ mod tests {
             assert!((f as f64 / want - 1.0).abs() < 1e-6, "{i}");
         }
         assert!(inv[26] as f64 > plain(26) / 8.0 && (inv[26] as f64) < plain(26));
+    }
+
+    /// A head's configuration must fit the model's, and says which layers it reads (or the usual
+    /// three are taken).
+    #[test]
+    fn a_head_config_fits_its_model() {
+        let shape =
+            r#""hidden_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"vocab_size":100"#;
+        let model = format!(
+            r#"{{"model_type":"llama","architectures":["LlamaForCausalLM"],{shape},"intermediate_size":128,
+            "num_hidden_layers":8,"rms_norm_eps":1e-5,"rope_theta":10000.0,"tie_word_embeddings":true}}"#
+        );
+        let cfg = Config::from_hf_json(&model).unwrap();
+        let parse = |c: String| HeadConfig::parse(&serde_json::from_str(&c).unwrap(), &cfg);
+        let c = parse(format!("{{{shape}}}")).unwrap();
+        assert_eq!((c.reads, c.inv_freq.len(), c.rope_scale), ([2, 4, 5], 8, 1.0));
+        let ids = |ids: &str| parse(format!(r#"{{{shape},"eagle_aux_hidden_state_layer_ids":{ids}}}"#));
+        assert_eq!(ids("[1, 3, 7]").unwrap().reads, [1, 3, 7]);
+        assert!(ids("[1, 3]").is_err() && ids("[1, 3, 8]").is_err());
+        assert!(parse(format!("{{{}}}", shape.replace("64", "32"))).is_err());
+        assert!(parse(format!(r#"{{{shape},"norm_before_fc":true}}"#)).is_err());
     }
 }

@@ -7,11 +7,10 @@
 //! sequence's KV pages and state slot. Feeding a sequence in one call or in several gives
 //! the same result; this is also how decoding works (one token per call).
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use opokay_core::{SeqId, TensorRef, Weights, gguf::Gguf};
+use opokay_core::{SeqId, Weights, gguf::Gguf};
 
 use crate::backend::{Backend, MAX_CHECKPOINTS, Pass, StoreSpec};
 use crate::config::{Config, LayerKind};
@@ -28,6 +27,7 @@ mod mtp;
 mod qwen35;
 mod qwen4;
 mod seqs;
+mod source;
 
 use draft::DraftHead;
 pub use eagle3::is_eagle3;
@@ -35,6 +35,7 @@ pub use head::CANDIDATES;
 use head::OutputHead;
 use layer::{Layer, PerLayerInputs, Read};
 use seqs::SeqPool;
+use source::Source;
 
 /// How much sequence state a model keeps.
 #[derive(Debug, Clone, Copy)]
@@ -198,58 +199,6 @@ impl<T> Pending<T> {
     pub fn then(mut self, next: u32) -> Self {
         self.next.push(next);
         self
-    }
-}
-
-/// Tensors by name, with the naming of either checkpoint format.
-struct Source {
-    map: HashMap<String, TensorRef>,
-    gguf: bool,
-    /// The HF checkpoint's norm weights are used as they are (Qwen2's `w * x`), not as `1 + w`.
-    plain_norm: bool,
-}
-
-/// The tensors of a [`Source`] whose names begin with a prefix (a layer's, mostly).
-struct Named<'a> {
-    s: &'a Source,
-    hf: String,
-    gg: String,
-}
-
-impl<'a> Named<'a> {
-    fn get(&self, hf: &str, gg: &str) -> Result<&'a TensorRef> {
-        self.s.get(&format!("{}{hf}", self.hf), &format!("{}{gg}", self.gg))
-    }
-
-    fn norm(&self, hf: &str, gg: &str) -> Result<Vec<f32>> {
-        self.s.norm(&format!("{}{hf}", self.hf), &format!("{}{gg}", self.gg))
-    }
-}
-
-impl Source {
-    /// The tensors under `hf` in an HF checkpoint, under `gg` in a GGUF file.
-    fn at(&self, hf: &str, gg: &str) -> Named<'_> {
-        Named { s: self, hf: hf.into(), gg: gg.into() }
-    }
-
-    fn get(&self, hf: &str, gg: &str) -> Result<&TensorRef> {
-        let name = if self.gguf { gg } else { hf };
-        self.map.get(name).with_context(|| format!("tensor {name} missing"))
-    }
-
-    fn vec(&self, hf: &str, gg: &str) -> Result<Vec<f32>> {
-        Ok(self.get(hf, gg)?.to_f32_vec())
-    }
-
-    /// An RMSNorm weight as the layer takes it (it computes `1 + w`): llama.cpp's converter adds
-    /// the 1 to Qwen3.5's stored weight, and Qwen2's weight (in its checkpoint and in GGUF) is the
-    /// factor itself, so either way the 1 is taken off.
-    fn norm(&self, hf: &str, gg: &str) -> Result<Vec<f32>> {
-        let mut v = self.vec(hf, gg)?;
-        if self.gguf || self.plain_norm {
-            v.iter_mut().for_each(|x| *x -= 1.0);
-        }
-        Ok(v)
     }
 }
 

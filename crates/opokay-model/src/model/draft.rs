@@ -10,9 +10,10 @@ use opokay_core::{TensorRef, Weights, ggml::GgmlType, gguf::Gguf};
 
 use super::eagle3::{self, Eagle3};
 use super::head::OutputHead;
+use super::load;
 use super::mtp::Mtp;
 use super::qwen4::{self, Mtp4};
-use super::{Source, load};
+use super::source::Source;
 use crate::backend::{Backend, DraftRope};
 use crate::config::{Config, LayerKind};
 
