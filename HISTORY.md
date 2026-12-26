@@ -4287,3 +4287,19 @@ MTP 層の既定は Q8 のまま (8.29)、`--cpu` でも変換しない。見分
   Qwen2.5-0.5B、Gemma 4 E4B (KV f16、f32、`OPOKAY_KV_WINDOW=0`)、LLM-jp-4.2-8b と EAGLE-3。
 - 9B (Q4_K_S) の速さは交互に 3 回ずつで同じ: プリフィル 512 が 374〜377 → 376〜378 tok/s、デコードはどちらも 14.7〜14.8 tok/s。
 - Mac では動かしていない。Metal だけが通る経路 (`msl::attn`、`msl::decode`) は、呼び方を移しただけだが未確認。
+
+### 8.144 `opokay-gpu/src/dev/wgpu` の組み替え (2026-12-26)
+
+8.143 に続き、wgpu のデバイス層を出力を変えずに組み替えた。ブランチ `refactor-wgpu-dev` (`refactor-qwen-gpu` の上)。
+
+- 計測 (`OPOKAY_PROFILE=2`): タイムスタンプのクエリの確保、割り当て、読み戻しを `timestamps.rs` の `Timestamps` に移した。名前ごとの集計と表は
+  `profile.rs` の `KernelTotals` 1 つにし、Metal の経路も同じものを使う (Metal の見出しは `metal kernels, each dispatch alone` に変わる)。
+- `dispatch`: bind group のキャッシュを `bind_groups.rs` に、ディスパッチごとのスカラーの渡し方を `Scalars` に分けた。`Scalars` は native
+  (push constants) と web (uniform のリング) に同じ名前で 1 つずつある。
+- プラットフォームの違いは `native.rs` と `web.rs` に同じ名前で置き、`mod.rs` は一方を 1 度だけ選ぶ。`mod.rs` の `cfg` は 31 から 9 になった。
+- 読み戻しの前半 (`stage_read`) と重みのバッファの作成を共通にした。スカラーの宣言の文字列は定数 1 つにし、別の書き方のカーネルは
+  どの環境でもコンパイル時に止まる (これまでは web だけで壊れた)。アダプタの検出は `adapter.rs`。
+
+確かめたこと (780M): `gpu_bits` が 12 構成で変更前と全部同じ。`OPOKAY_PROFILE=2` のカーネルの名前と回数が同じ (0.8B、44 種)。9B (Q4_K_S) の
+プリフィル 512 は 377 → 377〜378 tok/s、デコードは 14.7〜14.8 → 14.6〜14.7 tok/s (交互に 3 回)。0.8B の記録の時間は 1.19〜1.22 → 1.16〜1.22 ms/トークン (交互に 5 回)。
+macOS と wasm32 は型検査だけで、動かしていない。
