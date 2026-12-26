@@ -37,16 +37,33 @@ pub struct QwenGpu {
     /// wide as its own heads (the default; `OPOKAY_KV_WINDOW=0` also turns it off: every
     /// layer then has the whole context at the widest layer's width). Set before loading.
     pub window_kv: bool,
-    /// Runs in the pass being recorded (`MetaBuf::QwRuns`), and the rows of the longest.
-    runs: usize,
-    longest_run: usize,
-    /// Rows of the pass whose state is kept (`Pass::ckpt`).
-    pub(super) ckrows: usize,
-    /// The pass being recorded: its token ids and positions, and its runs `(first row, rows,
-    /// state slot)` (Qwen4's PLE layer and indexer read them on the host).
-    pub(super) pass_ids: Vec<u32>,
-    pub(super) pass_pos: Vec<u32>,
-    pub(super) run_list: Vec<(usize, usize, u32)>,
+    /// The pass being recorded.
+    pub(super) pass: PassState,
+}
+
+/// Rows `first .. first + rows` of a pass: consecutive ones of the sequence in state slot `slot`.
+pub(super) struct Run {
+    pub first: usize,
+    pub rows: usize,
+    pub slot: u32,
+}
+
+/// What the layers read of the pass being recorded on the host ([`QwenOps::begin_pass`] sets it).
+#[derive(Default)]
+pub(super) struct PassState {
+    /// The rows' token ids and positions (Qwen4's PLE layer and indexer read them).
+    pub ids: Vec<u32>,
+    pub pos: Vec<u32>,
+    /// As in `MetaBuf::QwRuns`.
+    pub runs: Vec<Run>,
+    /// Rows of each run whose state is kept (`Pass::ckpt`).
+    pub ckrows: usize,
+}
+
+impl PassState {
+    fn longest_run(&self) -> usize {
+        self.runs.iter().map(|r| r.rows).max().unwrap_or(0)
+    }
 }
 
 /// A model's sequence state on the GPU.
@@ -110,12 +127,7 @@ impl QwenGpu {
             kv_f16: true,
             coop_attention: true,
             window_kv: Self::window_kv_default(),
-            runs: 0,
-            longest_run: 0,
-            ckrows: 0,
-            pass_ids: Vec::new(),
-            pass_pos: Vec::new(),
-            run_list: Vec::new(),
+            pass: PassState::default(),
         }
     }
 }
@@ -336,7 +348,7 @@ impl QwenGpu {
             first_key: 0,
             window: window.unwrap_or(0),
             scale,
-            runs: self.runs,
+            runs: self.pass.runs.len(),
         };
         if call.run(&mut g, AttentionFamily::Gemma, self.coop_attention) {
             return o;
@@ -616,12 +628,15 @@ impl QwenOps for QwenGpu {
         g.upload_ordered(MetaBuf::QwRuns, bytemuck::cast_slice(&runs));
         // (with checkpoints, each run's first `MAX_CHECKPOINTS` rows; the store's room is
         // checked by `deltanet`, which has it)
-        self.run_list = runs.iter().map(|r| (r[0] as usize, r[1] as usize, r[2])).collect();
-        self.pass_ids = pass.meta.ids.clone();
-        self.pass_pos = pass.meta.pos.clone();
-        self.ckrows = if pass.ckpt { MAX_CHECKPOINTS } else { 0 };
-        self.runs = runs.len();
-        self.longest_run = runs.iter().map(|r| r[1] as usize).max().unwrap_or(0);
+        self.pass = PassState {
+            ids: pass.meta.ids.clone(),
+            pos: pass.meta.pos.clone(),
+            runs: runs
+                .iter()
+                .map(|&[first, rows, slot, _]| Run { first: first as usize, rows: rows as usize, slot })
+                .collect(),
+            ckrows: if pass.ckpt { MAX_CHECKPOINTS } else { 0 },
+        };
     }
 
     fn embed(&mut self, table: &Weight) -> Tensor {
@@ -714,8 +729,8 @@ impl QwenOps for QwenGpu {
         let c = store.cfg.deltanet().expect("a model with DeltaNet layers");
         let (t, cd, kern) = (qkv.rows, c.conv_dim(), c.conv_kernel);
         let (nk, nv, dk, dv) = (c.k_heads, c.v_heads, c.k_dim, c.v_dim);
-        let runs = self.runs as u32;
-        assert!(self.ckrows == 0 || self.runs <= store.ck_runs, "more runs than the store keeps checkpoints of");
+        let (runs, ckrows) = (self.pass.runs.len(), self.pass.ckrows);
+        assert!(ckrows == 0 || runs <= store.ck_runs, "more runs than the store keeps checkpoints of");
         let mut g = self.gpu.g();
         let (rows_meta, runs_meta) = (g.meta_buf(MetaBuf::QwRows), g.meta_buf(MetaBuf::QwRuns));
         let (conv_st, rec_st) = (&store.conv[lin], &store.rec[lin]);
@@ -725,14 +740,14 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             ModelKernel::QwConv,
             &[x.buf(), qkv.buf(), conv_st, vector(&w.conv), &rows_meta, &store.ck_conv[lin]],
-            &[cd as u32, kern as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
+            &[cd as u32, kern as u32, ckrows as u32, MAX_CHECKPOINTS as u32],
             (cgroups, t as u32),
         );
         g.dispatch(
             ModelKernel::QwConvState,
             &[conv_st, qkv.buf(), &runs_meta],
             &[cd as u32, kern as u32],
-            (cgroups, runs),
+            (cgroups, runs as u32),
         );
         let qk = g.tensor(t, 2 * nk * dk);
         let scale = 1.0 / (dk as f32).sqrt();
@@ -755,8 +770,8 @@ impl QwenOps for QwenGpu {
         g.dispatch(
             ModelKernel::QwRecurrence { cols },
             &[o.buf(), rec_st, qk.buf(), x.buf(), gb.buf(), &runs_meta, &store.ck_rec[lin]],
-            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, self.ckrows as u32, MAX_CHECKPOINTS as u32],
-            ((nv * (128 / cols)) as u32, runs),
+            &[nv as u32, nk as u32, tiled, cd as u32, (2 * nk * dk) as u32, ckrows as u32, MAX_CHECKPOINTS as u32],
+            ((nv * (128 / cols)) as u32, runs as u32),
         );
         let core = g.tensor(t, nv * dv);
         g.dispatch(
@@ -810,7 +825,7 @@ impl QwenOps for QwenGpu {
             first_key,
             window: 0,
             scale,
-            runs: self.runs,
+            runs: self.pass.runs.len(),
         };
         if call.run(&mut g, AttentionFamily::Qwen35 { gated }, self.coop_attention) {
             return o;
@@ -825,7 +840,7 @@ impl QwenOps for QwenGpu {
         // values once)
         let gh = nh / nkv;
         let rmax = super::shaders::attention_rows(gh, hd, sg, g.caps.max_workgroup_storage);
-        let n = self.longest_run.max(1);
+        let n = self.pass.longest_run().max(1);
         let r = n.div_ceil(n.div_ceil(rmax));
         let cpr = n.div_ceil(r);
         let runs = g.meta_buf(MetaBuf::QwRuns);
@@ -842,7 +857,7 @@ impl QwenOps for QwenGpu {
                 cpr as u32,
                 gated as u32,
             ],
-            ((nkv * ks.splits) as u32, (self.runs * cpr) as u32),
+            ((nkv * ks.splits) as u32, (self.pass.runs.len() * cpr) as u32),
         );
         if ks.is_split() {
             g.dispatch(

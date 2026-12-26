@@ -5,7 +5,7 @@ use anyhow::Result;
 use opokay_core::{PAGE, TensorRef};
 use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4, Qwen4Ops, QwenOps};
 
-use super::gpu::{QwenGpu, QwenStore, SlotScratch, qk_prep, vector};
+use super::gpu::{QwenGpu, QwenStore, Run, SlotScratch, qk_prep, vector};
 use crate::commands::grid;
 use crate::dev::Dev;
 use crate::plan::TILE_MIN_ROWS;
@@ -229,11 +229,11 @@ impl Qwen4Ops for QwenGpu {
         let st = store.q4.as_mut().and_then(|s| s.ple.as_mut()).expect("the PLE layer's state");
         // the table rows each token takes (hashed from it and the tokens before it), on the host
         let mut emb = vec![0f32; rows * p.embed_dim];
-        for (ri, &(r0, n, slot)) in self.run_list.iter().enumerate() {
+        for (ri, &Run { first: r0, rows: n, slot }) in self.pass.runs.iter().enumerate() {
             let ids = &mut st.ids[slot as usize];
             let mut hist = ids.clone();
-            hist.extend_from_slice(&self.pass_ids[r0..r0 + n]);
-            if self.ckrows > 0 {
+            hist.extend_from_slice(&self.pass.ids[r0..r0 + n]);
+            if self.pass.ckrows > 0 {
                 // (the ids after each of the first rows, for a rollback to it)
                 for j in 0..n.min(opokay_model::MAX_CHECKPOINTS) {
                     st.ids_ck[ri * opokay_model::MAX_CHECKPOINTS + j] = hist[j + 1..j + 1 + ctx].to_vec();
@@ -277,19 +277,19 @@ impl Qwen4Ops for QwenGpu {
             &[wide as u32, p.conv_kernel as u32, p.ngram as u32, total as u32],
             grid(total.div_ceil(256) as u32),
         );
-        if self.ckrows > 0 {
+        if self.pass.ckrows > 0 {
             g.dispatch(
                 ModelKernel::Q4PleCkpt,
                 &[&st.ck, conv, normed.buf(), &runs],
                 &[wide as u32, ((p.conv_kernel - 1) * p.ngram) as u32, opokay_model::MAX_CHECKPOINTS as u32],
-                (wide.div_ceil(256) as u32, (self.run_list.len() * opokay_model::MAX_CHECKPOINTS) as u32),
+                (wide.div_ceil(256) as u32, (self.pass.runs.len() * opokay_model::MAX_CHECKPOINTS) as u32),
             );
         }
         g.dispatch(
             ModelKernel::Q4PleState,
             &[conv, normed.buf(), &runs],
             &[wide as u32, ((p.conv_kernel - 1) * p.ngram) as u32],
-            (wide.div_ceil(256) as u32, self.run_list.len() as u32),
+            (wide.div_ceil(256) as u32, self.pass.runs.len() as u32),
         );
         out
     }
@@ -312,7 +312,7 @@ impl Qwen4Ops for QwenGpu {
         let (ih, id, ratio, nb) = (q4.idx_heads, q4.idx_dim, q4.ratio, q4.budget / q4.ratio);
         let (t, half) = (q.rows, c.rotary_dim / 2);
         let st = store.q4.as_ref().expect("Qwen4's state");
-        let max_len = self.pass_pos.iter().max().map_or(0, |&p| p as usize + 1);
+        let max_len = self.pass.pos.iter().max().map_or(0, |&p| p as usize + 1);
         {
             // the indexer's queries (normed, rotated) and its raw keys; the keys pooled from the groups this pass completes
             let mut g = self.gpu.g();
@@ -326,10 +326,11 @@ impl Qwen4Ops for QwenGpu {
                 ((ih + 1) as u32, t as u32),
             );
             let groups = self
-                .run_list
+                .pass
+                .runs
                 .iter()
-                .map(|&(r0, n, _)| {
-                    (self.pass_pos[r0 + n - 1] as usize + 1) / ratio - self.pass_pos[r0] as usize / ratio
+                .map(|&Run { first: r0, rows: n, .. }| {
+                    (self.pass.pos[r0 + n - 1] as usize + 1) / ratio - self.pass.pos[r0] as usize / ratio
                 })
                 .max()
                 .unwrap_or(0);
@@ -338,7 +339,7 @@ impl Qwen4Ops for QwenGpu {
                     ModelKernel::Q4IdxPool,
                     &[&st.pk[full], &st.ik[full], vector(&idx.k_norm), &store.rope, &rows, &pages, &runs],
                     &[id as u32, ratio as u32, eps.to_bits(), half as u32, store.max_pos as u32, PAGE as u32],
-                    (groups as u32, self.run_list.len() as u32),
+                    (groups as u32, self.pass.runs.len() as u32),
                 );
             }
             if max_len < (nb + 1) * ratio {
