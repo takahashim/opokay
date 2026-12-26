@@ -2,8 +2,22 @@
 //! which one runs is [`crate::plan::AttentionCase::plan`]'s to say, how it is called is here.
 
 use crate::msl;
+use crate::plan::AttentionPlan;
 use crate::qwen::kernels::ModelKernel;
 use crate::{Buf, Gpu, MetaBuf, Tensor};
+
+impl AttentionPlan {
+    /// The prefill kernels it dispatches for heads of `hd` (none for `Split`, whose kernels the
+    /// layers of every plan take in short passes).
+    pub(super) fn prefill_kernels(self, hd: usize, f16: bool) -> Vec<ModelKernel> {
+        match self {
+            AttentionPlan::Coop => vec![ModelKernel::QwVTail, ModelKernel::QwAttnCoop { hd }],
+            AttentionPlan::Msl(k) => vec![ModelKernel::QwVTail, ModelKernel::QwAttnMsl(k)],
+            AttentionPlan::Tile => vec![ModelKernel::QwAttnTile { hd, f16 }],
+            AttentionPlan::Split => vec![],
+        }
+    }
+}
 
 /// What the prefill kernels read of a layer's attention call.
 pub(super) struct Prefill<'a> {

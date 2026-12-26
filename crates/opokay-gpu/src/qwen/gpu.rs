@@ -209,7 +209,7 @@ fn split_keys(keys: usize, nkv: usize, t: usize, target_wgs: usize, min_span: us
 
 impl QwenGpu {
     /// The kernels the layers of `cfg` take besides the matrix products, in passes of any size
-    /// (as `attention` and `gated_attention` choose them).
+    /// (as the attentions choose them).
     fn layer_kernels(&self, cfg: &Config) -> Vec<KernelId> {
         let f16 = self.kv_f16;
         let (caps, tuning) = {
@@ -217,22 +217,11 @@ impl QwenGpu {
             (g.caps.clone(), g.tuning.clone())
         };
         let apple = tuning.apple;
-        // (the kernel a long pass takes, for a layer of head size `hd`, `g` query heads per KV head)
+        // (the kernels of a long pass, for a layer of head size `hd`, `g` query heads per KV head)
         let prefill = |family, hd, g| {
             AttentionCase { family, rows: TILE_MIN_ROWS + 1, hd, g, kv_f16: f16, matrices: self.coop_attention }
                 .plan(&caps, &tuning)
-        };
-        let add_prefill = |plan: AttentionPlan, hd: usize, add: &mut dyn FnMut(KernelId)| match plan {
-            AttentionPlan::Coop => {
-                add(ModelKernel::QwVTail.into());
-                add(ModelKernel::QwAttnCoop { hd }.into());
-            }
-            AttentionPlan::Msl(k) => {
-                add(ModelKernel::QwVTail.into());
-                add(ModelKernel::QwAttnMsl(k).into());
-            }
-            AttentionPlan::Tile => add(ModelKernel::QwAttnTile { hd, f16 }.into()),
-            AttentionPlan::Split => {}
+                .prefill_kernels(hd, f16)
         };
         let mut ids = Vec::new();
         let mut add = |id: KernelId| {
@@ -252,7 +241,7 @@ impl QwenGpu {
                 add(ModelKernel::GmAttention { g: cfg.num_heads / nkv, hd, f16 }.into());
                 add(ModelKernel::GmAttnCombine.into());
                 let g = cfg.num_heads / nkv;
-                add_prefill(prefill(AttentionFamily::Gemma, hd, g), hd, &mut add);
+                prefill(AttentionFamily::Gemma, hd, g).into_iter().for_each(|k| add(k.into()));
                 if let Some(k) = decode_attention(&caps, &apple, hd, g, f16) {
                     add(ModelKernel::GmAttnDec(k).into());
                 }
@@ -265,7 +254,8 @@ impl QwenGpu {
                 add(ModelKernel::QwAttention { g, hd, f16, r, sg }.into());
             }
             add(ModelKernel::QwAttnCombine.into());
-            add_prefill(prefill(AttentionFamily::Qwen35 { gated: true }, hd, g), hd, &mut add);
+            let family = AttentionFamily::Qwen35 { gated: !cfg.is_plain_stack() };
+            prefill(family, hd, g).into_iter().for_each(|k| add(k.into()));
             if cfg.layers.contains(&LayerKind::Linear) {
                 for id in [
                     ModelKernel::QwConv,
@@ -278,6 +268,7 @@ impl QwenGpu {
                     add(id.into());
                 }
             }
+            super::qwen4::layer_kernels(cfg, f16).into_iter().for_each(|k| add(k.into()));
         }
         ids
     }
@@ -510,6 +501,14 @@ impl QwenOps for QwenGpu {
         );
         if let Some(d) = cfg.deltanet() {
             ensure!(d.k_dim == 128 && d.v_dim == 128, "the recurrence is written for 128x128 states");
+        }
+        if let Some(q) = cfg.qwen4() {
+            ensure!(
+                q.idx_heads <= 4 && q.idx_dim <= 256,
+                "the indexer's kernels are for at most 4 heads of at most 256, not {} of {}",
+                q.idx_heads,
+                q.idx_dim
+            );
         }
         let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let lin = cfg.num_layers() - full;

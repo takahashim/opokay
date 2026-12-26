@@ -3,12 +3,30 @@
 
 use anyhow::Result;
 use opokay_core::{PAGE, TensorRef};
-use opokay_model::{HcWeights, IndexerWeights, PleWeights, Qwen4Ops, QwenOps};
+use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4Ops, QwenOps};
 
 use super::gpu::{QwenGpu, QwenStore, qk_prep, vector};
 use crate::commands::grid;
+use crate::plan::TILE_MIN_ROWS;
 use crate::qwen::kernels::ModelKernel;
 use crate::{MetaBuf, Tensor, Weight};
+
+/// Workgroups the keys of a (KV head, row) go to in short passes.
+const IDX_SPLITS: usize = 8;
+
+/// The kernels Qwen4's layers take besides those of `QwenGpu::layer_kernels` (none for another model).
+pub(super) fn layer_kernels(cfg: &Config, f16: bool) -> Vec<ModelKernel> {
+    use ModelKernel::*;
+    let Some(q) = cfg.qwen4() else { return vec![] };
+    let (hd, g) = (cfg.head_dim, cfg.num_heads / cfg.num_kv_heads);
+    let mut out = vec![Q4RepeatCols, Q4GroupNorm, Q4HcAct, Q4HcMix, Q4HcCombine];
+    if q.ple.is_some() {
+        out.extend([Q4PleGate, Q4PleConv, Q4PleState, Q4PleCkpt]);
+    }
+    out.extend([Q4IdxPrep, Q4IdxPool, Q4IdxScore { ih: q.idx_heads }, Q4IdxSelect, Q4IdxMerge { g }]);
+    out.extend([false, true].map(|split| Q4IdxAttn { hd, g, f16, split }));
+    out
+}
 
 impl QwenGpu {
     /// `x = act(x)` in place (`Q4HcAct`: 0 `silu(v / hc)`, 1 `sigmoid(v)`, 2 `2 * sigmoid(v / hc)`).
@@ -236,7 +254,6 @@ impl Qwen4Ops for QwenGpu {
                 return self.gated_attention(store, full, 0, q, k, v, Some(q_norm), Some(k_norm));
             }
             let qo = qk_prep(&mut g, store, full, q, k, v, Some(q_norm), Some(k_norm));
-            assert!(ih <= 4 && id <= 256, "the indexer score kernel is for at most 4 heads of at most 256");
             let stride = max_len / ratio + 1;
             let (sc, sel) = (g.tensor(t, stride), g.tensor(t, nb));
             g.dispatch(
@@ -257,7 +274,7 @@ impl Qwen4Ops for QwenGpu {
             let gq = nh / nkv;
             // (a few rows fill few workgroups, a (KV head, row) each: the keys go in ranges, one
             // workgroup each, and are merged)
-            let splits = if t <= 16 { 8 } else { 1 };
+            let splits = if t <= TILE_MIN_ROWS { IDX_SPLITS } else { 1 };
             if splits == 1 {
                 g.dispatch(
                     ModelKernel::Q4IdxAttn { hd, g: gq, f16: store.kv.f16, split: false },
