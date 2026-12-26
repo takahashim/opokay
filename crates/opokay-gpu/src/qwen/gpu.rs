@@ -73,12 +73,11 @@ pub struct QwenStore {
     /// Per DeltaNet layer: `[slot][conv_dim][kernel - 1]` and `[slot][v_heads][k_dim][v_dim]`.
     conv: Vec<Buf>,
     rec: Vec<Buf>,
-    /// `[cos | sin][max_pos][rotary_dim / 2]`
-    pub(super) rope: Buf,
-    /// Gemma 4's global layers': `[cos | sin][max_pos][global_head_dim / 2]`.
-    rope_global: Option<Buf>,
-    /// An EAGLE-3 draft head's, shaped as `rope`.
-    rope_draft: Option<Buf>,
+    /// The layers' RoPE table, and those of the layers with their own: Gemma 4's global ones, and
+    /// an EAGLE-3 draft head's ([`QwenStore::rope_for`]).
+    rope: RopeTable,
+    rope_global: Option<RopeTable>,
+    rope_draft: Option<RopeTable>,
     scratch: SlotScratch,
     /// Per DeltaNet layer: the states after the first `MAX_CHECKPOINTS` rows of the last
     /// pass with `Pass::ckpt`, `[row][conv_dim][kernel - 1]` and `[row][v_heads][k][v]`.
@@ -132,24 +131,39 @@ impl QwenGpu {
     }
 }
 
-/// The RoPE table of `cfg` for positions `< max_pos`, computed as the CPU reference does.
-fn rope_table(cfg: &Config, max_pos: usize) -> Vec<f32> {
-    rope_table_of(&cfg.inv_freq(), max_pos)
+/// Cosines and sines by position, `[cos | sin][max_pos][half]`.
+pub(super) struct RopeTable {
+    pub buf: Buf,
+    /// The rotated dimension pairs.
+    pub half: usize,
 }
 
-/// `[cos | sin][max_pos][frequencies]` of `inv_freq`.
-fn rope_table_of(inv_freq: &[f32], max_pos: usize) -> Vec<f32> {
-    let half = inv_freq.len();
-    let mut tab = vec![0f32; 2 * max_pos * half];
-    let (cos, sin) = tab.split_at_mut(max_pos * half);
-    for pos in 0..max_pos {
-        for (i, &f) in inv_freq.iter().enumerate() {
-            let ang = pos as f32 * f;
-            cos[pos * half + i] = (ang as f64).cos() as f32;
-            sin[pos * half + i] = (ang as f64).sin() as f32;
+impl RopeTable {
+    /// For positions `< max_pos`, computed as the CPU reference does.
+    fn new(dev: &mut Dev, label: &str, inv_freq: &[f32], max_pos: usize) -> Self {
+        let half = inv_freq.len();
+        let mut tab = vec![0f32; 2 * max_pos * half];
+        let (cos, sin) = tab.split_at_mut(max_pos * half);
+        for pos in 0..max_pos {
+            for (i, &f) in inv_freq.iter().enumerate() {
+                let ang = pos as f32 * f;
+                cos[pos * half + i] = (ang as f64).cos() as f32;
+                sin[pos * half + i] = (ang as f64).sin() as f32;
+            }
         }
+        RopeTable { buf: dev.upload(label, bytemuck::cast_slice(&tab)), half }
     }
-    tab
+}
+
+impl QwenStore {
+    /// The RoPE table of KV layer `layer` (`global`: its `AttnSpec::global_rope`).
+    pub(super) fn rope_for(&self, layer: usize, global: bool) -> &RopeTable {
+        let own = match global {
+            true => self.rope_global.as_ref(),
+            false => self.rope_draft.as_ref().filter(|_| self.cfg.is_draft_layer(layer)),
+        };
+        own.unwrap_or(&self.rope)
+    }
 }
 
 pub(super) fn vector(w: &Weight) -> &Buf {
@@ -179,7 +193,7 @@ pub(super) fn qk_prep(
     let plain = q_norm.is_none();
     let rows = g.meta_buf(MetaBuf::Rows);
     let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
-    let rope = store.rope_draft.as_ref().filter(|_| c.is_draft_layer(full)).unwrap_or(&store.rope);
+    let rope = store.rope_for(full, false);
     let qo = g.tensor(t, nh * hd);
     g.dispatch(
         ModelKernel::QwQkPrep { f16: store.kv.f16 },
@@ -192,7 +206,7 @@ pub(super) fn qk_prep(
             v.buf(),
             q_norm.map_or(q.buf(), vector),
             k_norm.map_or(q.buf(), vector),
-            rope,
+            &rope.buf,
             &rows,
         ],
         &[
@@ -200,7 +214,7 @@ pub(super) fn qk_prep(
             nkv as u32,
             hd as u32,
             c.rms_norm_eps.to_bits(),
-            (c.rotary_dim / 2) as u32,
+            rope.half as u32,
             store.max_pos as u32,
             plain as u32,
             if gated { 2 } else { 1 },
@@ -301,10 +315,7 @@ impl QwenGpu {
         let c = &store.cfg;
         let &AttnSpec { heads: nh, kv_heads: nkv, head_dim: hd, window, global_rope, scale } = spec;
         let (t, kvd) = (q.rows, store.kv.dim(layer));
-        let (rope, half) = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
-            _ => (&store.rope, c.rotary_dim / 2),
-        };
+        let rope = store.rope_for(layer, global_rope);
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
         let (rows, pages) = kv_meta(&g, &store.kv, layer);
@@ -315,13 +326,24 @@ impl QwenGpu {
         let (k, v, k_norm) = kv.map_or((q, None, q_norm), |(k, v, k_norm)| (k, v, k_norm));
         g.dispatch(
             ModelKernel::GmPrep { f16: store.kv.f16 },
-            &[qo.buf(), &kc, &vc, q.buf(), k.buf(), v.unwrap_or(k).buf(), vector(q_norm), vector(k_norm), rope, &rows],
+            &[
+                qo.buf(),
+                &kc,
+                &vc,
+                q.buf(),
+                k.buf(),
+                v.unwrap_or(k).buf(),
+                vector(q_norm),
+                vector(k_norm),
+                &rope.buf,
+                &rows,
+            ],
             &[
                 nh as u32,
                 nkv as u32,
                 hd as u32,
                 c.rms_norm_eps.to_bits(),
-                half as u32,
+                rope.half as u32,
                 store.max_pos as u32,
                 kvd as u32,
                 v.is_some() as u32,
@@ -511,22 +533,19 @@ impl QwenOps for QwenGpu {
         let max_pos = kv_pages * PAGE;
         let (conv, rec) = cfg.state_sizes();
         let (conv_bytes, rec_bytes) = ((slots * conv * 4) as u64, (slots * rec * 4) as u64);
-        let tab = rope_table(cfg, max_pos);
-        let tab_global = cfg.gemma().map(|gm| {
+        let global_inv_freq = cfg.gemma().map(|gm| {
             let d = gm.global_head_dim as f32;
-            let inv: Vec<f32> = (0..gm.global_head_dim / 2)
+            (0..gm.global_head_dim / 2)
                 .map(|i| 1.0 / ((gm.global_rope_theta as f32).powf(2.0 * i as f32 / d) * gm.rope_factors[i]))
-                .collect();
-            rope_table_of(&inv, max_pos)
+                .collect::<Vec<f32>>()
         });
         self.gpu.g().checked("allocating the sequence state", |g| {
             let conv_st = (0..lin).map(|_| g.rec.dev.storage("conv-state", conv_bytes)).collect();
             let rec_st = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
-            let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
-            let rope_global = tab_global.as_ref().map(|t| g.rec.dev.upload("rope-global", bytemuck::cast_slice(t)));
-            let rope_draft = cfg
-                .draft_inv_freq()
-                .map(|f| g.rec.dev.upload("rope-draft", bytemuck::cast_slice(&rope_table_of(f, max_pos))));
+            let mut table = |label: &str, inv_freq: &[f32]| RopeTable::new(&mut g.rec.dev, label, inv_freq, max_pos);
+            let rope = table("rope", &cfg.inv_freq());
+            let rope_global = global_inv_freq.map(|f| table("rope-global", &f));
+            let rope_draft = cfg.draft_inv_freq().map(|f| table("rope-draft", f));
             let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
             let ck_conv =
                 (0..lin).map(|_| g.rec.dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
@@ -944,10 +963,7 @@ impl GemmaOps for QwenGpu {
         // queries' bindings filled by what they do not read)
         let c = &store.cfg;
         let &AttnSpec { kv_heads: nkv, head_dim: hd, global_rope, .. } = spec;
-        let rope = match (&store.rope_global, global_rope) {
-            (Some(tab), true) => (tab, c.gemma().map_or(0, |g| g.global_head_dim / 2)),
-            _ => (&store.rope, c.rotary_dim / 2),
-        };
+        let rope = store.rope_for(layer, global_rope);
         let mut g = self.gpu.g();
         assert!(g.pass.max_pos < store.max_pos, "position beyond the RoPE table");
         let (rows, _) = kv_meta(&g, &store.kv, layer);
@@ -964,7 +980,7 @@ impl GemmaOps for QwenGpu {
                 v.unwrap_or(k).buf(),
                 vector(k_norm),
                 vector(k_norm),
-                rope.0,
+                &rope.buf,
                 &rows,
             ],
             &[
@@ -972,7 +988,7 @@ impl GemmaOps for QwenGpu {
                 nkv as u32,
                 hd as u32,
                 c.rms_norm_eps.to_bits(),
-                rope.1 as u32,
+                rope.half as u32,
                 store.max_pos as u32,
                 store.kv.dim(layer) as u32,
                 v.is_some() as u32,

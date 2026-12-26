@@ -310,7 +310,7 @@ impl Qwen4Ops for QwenGpu {
         let q4 = c.qwen4().expect("a Qwen4 model");
         let (nh, nkv, hd, eps) = (c.num_heads, c.num_kv_heads, c.head_dim, c.rms_norm_eps);
         let (ih, id, ratio, nb) = (q4.idx_heads, q4.idx_dim, q4.ratio, q4.budget / q4.ratio);
-        let (t, half) = (q.rows, c.rotary_dim / 2);
+        let (t, rope) = (q.rows, store.rope_for(full, false));
         let st = store.q4.as_ref().expect("Qwen4's state");
         let max_len = self.pass.pos.iter().max().map_or(0, |&p| p as usize + 1);
         {
@@ -321,8 +321,8 @@ impl Qwen4Ops for QwenGpu {
                 (g.meta_buf(MetaBuf::Rows), g.meta_buf(MetaBuf::Pages), g.meta_buf(MetaBuf::QwRuns));
             g.dispatch(
                 ModelKernel::Q4IdxPrep,
-                &[iq.buf(), &st.ik[full], iqk.buf(), vector(&idx.q_norm), &store.rope, &rows],
-                &[ih as u32, id as u32, eps.to_bits(), half as u32, store.max_pos as u32],
+                &[iq.buf(), &st.ik[full], iqk.buf(), vector(&idx.q_norm), &rope.buf, &rows],
+                &[ih as u32, id as u32, eps.to_bits(), rope.half as u32, store.max_pos as u32],
                 ((ih + 1) as u32, t as u32),
             );
             let groups = self
@@ -337,8 +337,8 @@ impl Qwen4Ops for QwenGpu {
             if groups > 0 {
                 g.dispatch(
                     ModelKernel::Q4IdxPool,
-                    &[&st.pk[full], &st.ik[full], vector(&idx.k_norm), &store.rope, &rows, &pages, &runs],
-                    &[id as u32, ratio as u32, eps.to_bits(), half as u32, store.max_pos as u32, PAGE as u32],
+                    &[&st.pk[full], &st.ik[full], vector(&idx.k_norm), &rope.buf, &rows, &pages, &runs],
+                    &[id as u32, ratio as u32, eps.to_bits(), rope.half as u32, store.max_pos as u32, PAGE as u32],
                     (groups as u32, self.pass.runs.len() as u32),
                 );
             }
