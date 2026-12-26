@@ -1,7 +1,7 @@
 //! WebGPU in the browser (wasm32): what it does differently from wgpu on native.
 //!
 //! - No push constants: the per-dispatch scalars go through a uniform ring
-//!   ([`ParamRing`]) at `PARAM_BINDING`, passed by dynamic offset.
+//!   ([`Scalars`]) at `PARAM_BINDING`, passed by dynamic offset.
 //! - No blocking: the device opens and reads back with `await` (`open_async`,
 //!   `read_async`).
 //! - Errors arrive asynchronously: the device records its first one in [`Fault`], and
@@ -9,37 +9,29 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::{Buf, PARAM_BINDING, WgpuDev, detect, wb};
+use super::{Buf, PARAM_BINDING, WgpuDev, WgpuKernel, adapter::detect_webgpu};
 use crate::device::{CompileSettings, DeviceCaps, Environment};
+
+/// Weight bytes uploaded between flushes of the staging memory: smaller than on native, since a
+/// flush here does not wait for the queue and the GPU process holds the copies.
+pub(super) const UPLOAD_FLUSH_BYTES: usize = 64 << 20;
 
 /// The uniform ring: 4096 slots of 256 bytes (the usual offset alignment).
 const PARAM_BYTES: u64 = 1 << 20;
 
-/// What only the WebGPU device has.
-pub(crate) struct WebState {
-    pub(super) params: ParamRing,
-    /// The first error WebGPU reported, or the device's loss.
-    pub(crate) fault: Fault,
-}
-
-impl WebState {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
-        let fault = Fault::default();
-        fault.watch(device);
-        WebState { params: ParamRing::new(device), fault }
-    }
-}
-
 /// The uniform buffer carrying the per-dispatch scalars, and its cursor. A slot is
 /// reused only after the submission that reads it.
-pub(super) struct ParamRing {
+pub(super) struct Scalars {
     buf: wgpu::Buffer,
     offset: u64,
     stride: u64,
 }
 
-impl ParamRing {
-    fn new(device: &wgpu::Device) -> Self {
+impl Scalars {
+    /// The bytes of push constants in a pipeline's layout.
+    pub(super) const IMMEDIATE_BYTES: u32 = 0;
+
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: PARAM_BYTES,
@@ -47,20 +39,22 @@ impl ParamRing {
             mapped_at_creation: false,
         });
         let stride = device.limits().min_uniform_buffer_offset_alignment.max(32) as u64;
-        ParamRing { buf, offset: 0, stride }
+        Scalars { buf, offset: 0, stride }
     }
 
     /// Whether every slot is taken since the last submission.
-    fn is_full(&self) -> bool {
+    pub(super) fn is_full(&self) -> bool {
         self.offset + self.stride > self.buf.size()
     }
 
-    /// Writes `imm` into the next slot and returns its dynamic offset.
-    fn push(&mut self, queue: &wgpu::Queue, imm: &[u32; 8]) -> u32 {
-        let offset = self.offset;
-        queue.write_buffer(&self.buf, offset, bytemuck::cast_slice(imm));
-        self.offset += self.stride;
-        offset as u32
+    /// Writes `imm` into the next slot, if `k` takes scalars.
+    pub(super) fn push(&mut self, queue: &wgpu::Queue, k: &WgpuKernel, imm: &[u32; 8]) -> Pushed {
+        Pushed(k.has_params.then(|| {
+            let offset = self.offset;
+            queue.write_buffer(&self.buf, offset, bytemuck::cast_slice(imm));
+            self.offset += self.stride;
+            offset as u32
+        }))
     }
 
     /// After a submission: every slot may be written again.
@@ -68,30 +62,40 @@ impl ParamRing {
         self.offset = 0;
     }
 
-    /// The ring's entry in a kernel's bind group (one slot, at the dynamic offset).
-    pub(super) fn bind_entry(&self) -> wgpu::BindGroupEntry<'_> {
-        wgpu::BindGroupEntry {
+    /// The ring's entry in the bind group layout of a kernel that takes scalars.
+    pub(super) fn layout_entry() -> Option<wgpu::BindGroupLayoutEntry> {
+        Some(wgpu::BindGroupLayoutEntry {
+            binding: PARAM_BINDING,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: std::num::NonZeroU64::new(32),
+            },
+            count: None,
+        })
+    }
+
+    /// The ring's entry in the bind group of `k` (one slot, at the dynamic offset), if it takes
+    /// scalars.
+    pub(super) fn bind_entry(&self, k: &WgpuKernel) -> Option<wgpu::BindGroupEntry<'_>> {
+        k.has_params.then(|| wgpu::BindGroupEntry {
             binding: PARAM_BINDING,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &self.buf,
                 offset: 0,
                 size: std::num::NonZeroU64::new(32),
             }),
-        }
+        })
     }
 }
 
-/// The ring's entry in the bind group layout of a kernel that takes scalars.
-pub(super) fn param_layout_entry() -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding: PARAM_BINDING,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: true,
-            min_binding_size: std::num::NonZeroU64::new(32),
-        },
-        count: None,
+/// A dispatch's slot in the ring (its dynamic offset), to be set with its bind group.
+pub(super) struct Pushed(Option<u32>);
+
+impl Pushed {
+    pub(super) fn bind(&self, pass: &mut wgpu::ComputePass, group: &wgpu::BindGroup) {
+        pass.set_bind_group(0, group, self.0.as_slice());
     }
 }
 
@@ -116,6 +120,13 @@ pub(super) fn compile_module(
 pub(crate) struct Fault(std::sync::Arc<std::sync::Mutex<Option<String>>>);
 
 impl Fault {
+    /// The errors of `device` from now on.
+    pub(super) fn of(device: &wgpu::Device) -> Self {
+        let fault = Fault::default();
+        fault.watch(device);
+        fault
+    }
+
     fn record(&self, what: String) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
@@ -134,6 +145,21 @@ impl Fault {
         device.set_device_lost_callback(move |reason, message| {
             fault.record(format!("the GPU device was lost ({reason:?}): {message}"));
         });
+    }
+}
+
+/// Around a closure that runs synchronously (see `Gpu::checked`). Popping an error scope is async
+/// in WebGPU, so there is none: the errors go to [`Fault`], and what that holds by the end is
+/// reported here (and by every read-back).
+pub(crate) struct ErrorScope;
+
+impl ErrorScope {
+    pub(super) fn begin(_device: &wgpu::Device) -> Self {
+        ErrorScope
+    }
+
+    pub(super) fn finish(self, dev: &WgpuDev) -> Option<String> {
+        dev.fault.get()
     }
 }
 
@@ -184,13 +210,7 @@ impl WgpuDev {
         if !env.software && info.device_type == wgpu::DeviceType::Cpu {
             bail!("only a software WebGPU adapter is available");
         }
-        let mut caps = detect(&adapter);
-        // The subgroup kernels assume 32 lanes, which WebGPU does not report; keep to
-        // the f32 kernels tested on lavapipe. Cooperative matrices are not in WebGPU.
-        caps.subgroups = false;
-        caps.coop = false;
-        caps.coop_size = 0;
-        caps.msl = false;
+        let caps = detect_webgpu(&adapter);
         let alimits = adapter.limits();
         let timed = false;
         // Ask for what the model needs, not for the adapter's maximum (Deno's WebGPU on
@@ -238,42 +258,22 @@ impl WgpuDev {
         Ok((Self::from_device(device, queue, timed), caps))
     }
 
-    /// Writes the scalars of one dispatch into the next uniform slot and returns its
-    /// dynamic offset, submitting first when every slot is taken.
-    pub(super) fn next_param(&mut self, imm: &[u32; 8]) -> u32 {
-        if self.web.params.is_full() {
-            self.submit();
-        }
-        self.web.params.push(&self.queue, imm)
-    }
-
     /// Submits, waits for the map callback, and returns `size` bytes at `offset`.
     /// WebGPU polls the device itself; `Device::poll` is a no-op there, so the read
     /// must be awaited rather than blocked on. An error the device reported by then (the
     /// work before the read included) fails the read.
     pub(crate) async fn read_async(&mut self, src: &Buf, offset: u64, size: u64) -> Result<Vec<u8>> {
-        if let Some(e) = self.web.fault.get() {
+        if let Some(e) = self.fault.get() {
             bail!("{e}");
         }
-        let src = wb(src).clone();
-        let staging = if size <= self.readback.size() {
-            self.readback.clone()
-        } else {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback-large"),
-                size: size.next_multiple_of(4),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        self.encoder().copy_buffer_to_buffer(&src, offset, &staging, 0, size);
+        let staging = self.stage_read(src, offset, size);
         self.submit();
         let (tx, rx) = futures_channel::oneshot::channel();
         staging.map_async(wgpu::MapMode::Read, ..size, move |r| {
             let _ = tx.send(r);
         });
         let mapped = rx.await;
-        if let Some(e) = self.web.fault.get() {
+        if let Some(e) = self.fault.get() {
             bail!("{e}");
         }
         match mapped {

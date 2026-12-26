@@ -1,20 +1,12 @@
 //! Profiling (`OPOKAY_PROFILE`): time spent recording vs. waiting for the GPU, and the GPU
-//! time of each kernel from timestamp queries.
+//! time of each kernel (which the devices measure: `dev`).
 
 use std::collections::HashMap;
 
-/// Per-kernel GPU time from timestamp queries (`OPOKAY_PROFILE=2`).
+/// The GPU time of each kernel by name (`OPOKAY_PROFILE=2`), however the device measures it.
+#[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) struct KernelProfile {
-    pub(crate) queries: wgpu::QuerySet,
-    pub(crate) resolve: wgpu::Buffer,
-    pub(crate) staging: wgpu::Buffer,
-    pub(crate) pending: Vec<String>,
-    pub(crate) totals: HashMap<String, (f64, usize)>,
-    pub(crate) period_ns: f64,
-}
-
-pub(crate) const MAX_TIMED: usize = 2048;
+pub(crate) struct KernelTotals(HashMap<String, (f64, usize)>);
 
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -26,19 +18,27 @@ pub(crate) struct Profile {
     pub(crate) syncs: usize,
 }
 
-impl KernelProfile {
-    /// The GPU time of each kernel, longest first, on stderr.
-    pub(crate) fn report(&self) {
-        if self.totals.is_empty() {
+impl KernelTotals {
+    /// Adds a dispatch of `name` that took `ns`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn add(&mut self, name: String, ns: f64) {
+        let e = self.0.entry(name).or_default();
+        e.0 += ns;
+        e.1 += 1;
+    }
+
+    /// The kernels, longest first, on stderr under `title`.
+    pub(crate) fn report(&self, title: &str) {
+        if self.0.is_empty() {
             return;
         }
-        let mut v: Vec<_> = self.totals.iter().collect();
+        let mut v: Vec<_> = self.0.iter().collect();
         v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
         let total: f64 = v.iter().map(|x| x.1.0).sum();
-        eprintln!("[wgpu kernels] total {:.1} ms", total / 1e6);
+        eprintln!("[{title}] total {:.1} ms", total / 1e6);
         for (name, (ns, n)) in v {
             eprintln!(
-                "  {name:<26} {:>9.2} ms {:>5.1}%  {n:>6} calls  {:>8.1} us/call",
+                "  {name:<34} {:>9.2} ms {:>5.1}%  {n:>6} calls  {:>8.1} us/call",
                 ns / 1e6,
                 100.0 * ns / total,
                 ns / 1e3 / *n as f64
