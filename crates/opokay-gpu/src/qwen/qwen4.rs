@@ -5,7 +5,8 @@ use anyhow::Result;
 use opokay_core::{PAGE, TensorRef};
 use opokay_model::{Config, HcWeights, IndexerWeights, PleWeights, Qwen4, Qwen4Ops, QwenOps};
 
-use super::gpu::{PassState, QwenGpu, QwenStore, Run, SlotScratch, qk_prep, vector};
+use super::gpu::{PassState, QwenGpu, Run, qk_prep, vector};
+use super::store::{QwenStore, SlotScratch};
 use crate::commands::grid;
 use crate::dev::Dev;
 use crate::plan::TILE_MIN_ROWS;
