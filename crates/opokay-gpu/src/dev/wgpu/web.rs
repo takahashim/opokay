@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::{Buf, PARAM_BINDING, WgpuDev, WgpuKernel, detect, wb};
+use super::{Buf, PARAM_BINDING, WgpuDev, WgpuKernel, detect};
 use crate::device::{CompileSettings, DeviceCaps, Environment};
 
 /// The uniform ring: 4096 slots of 256 bytes (the usual offset alignment).
@@ -144,6 +144,21 @@ impl Fault {
     }
 }
 
+/// Around a closure that runs synchronously (see `Gpu::checked`). Popping an error scope is async
+/// in WebGPU, so there is none: the errors go to [`Fault`], and what that holds by the end is
+/// reported here (and by every read-back).
+pub(crate) struct ErrorScope;
+
+impl ErrorScope {
+    pub(super) fn begin(_device: &wgpu::Device) -> Self {
+        ErrorScope
+    }
+
+    pub(super) fn finish(self, dev: &WgpuDev) -> Option<String> {
+        dev.fault.get()
+    }
+}
+
 /// Error scopes pushed around a stretch of work in the browser (see
 /// `WgpuDev::async_error_scope`).
 pub(crate) struct AsyncErrorScope {
@@ -253,18 +268,7 @@ impl WgpuDev {
         if let Some(e) = self.fault.get() {
             bail!("{e}");
         }
-        let src = wb(src).clone();
-        let staging = if size <= self.readback.size() {
-            self.readback.clone()
-        } else {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback-large"),
-                size: size.next_multiple_of(4),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        self.encoder().copy_buffer_to_buffer(&src, offset, &staging, 0, size);
+        let staging = self.stage_read(src, offset, size);
         self.submit();
         let (tx, rx) = futures_channel::oneshot::channel();
         staging.map_async(wgpu::MapMode::Read, ..size, move |r| {

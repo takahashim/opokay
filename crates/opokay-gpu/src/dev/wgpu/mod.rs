@@ -18,12 +18,14 @@ mod web;
 
 use bind_groups::BindGroups;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::ErrorScope;
+#[cfg(not(target_arch = "wasm32"))]
 use native::Scalars;
 use timestamps::Timestamps;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use web::AsyncErrorScope;
-#[cfg(target_arch = "wasm32")]
 use web::Scalars;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::{AsyncErrorScope, ErrorScope};
 
 /// Weight bytes uploaded between flushes of the staging memory. Smaller in the browser,
 /// where a flush does not wait for the queue and the GPU process holds the copies.
@@ -36,6 +38,17 @@ const UPLOAD_FLUSH_BYTES: usize = 64 << 20;
 /// no push constants). It is above every storage binding the kernels use.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const PARAM_BINDING: u32 = 15;
+
+/// How a kernel's WGSL declares the per-dispatch scalars.
+const SCALARS_DECL: &str = "var<immediate> p: P;";
+
+/// Whether the kernel `src` takes the per-dispatch scalars.
+fn takes_scalars(src: &str) -> bool {
+    let takes = src.contains(SCALARS_DECL);
+    // (in other words it would work on native and not in the browser, where they are replaced)
+    assert!(takes || !src.contains("var<immediate>"), "a kernel's scalars are declared `{SCALARS_DECL}`");
+    takes
+}
 
 pub(crate) struct WgpuKernel {
     pub(crate) pipeline: wgpu::ComputePipeline,
@@ -79,32 +92,6 @@ fn wb(b: &Buf) -> &wgpu::Buffer {
         BufImpl::Wgpu(b) => b,
         #[allow(unreachable_patterns)]
         _ => panic!("a buffer of another device"),
-    }
-}
-
-/// Allocation and validation errors captured around a closure (see `Gpu::checked`).
-pub(crate) struct ErrorScope {
-    #[cfg(not(target_arch = "wasm32"))]
-    oom: wgpu::ErrorScopeGuard,
-    #[cfg(not(target_arch = "wasm32"))]
-    invalid: wgpu::ErrorScopeGuard,
-}
-
-impl ErrorScope {
-    fn finish(self) -> Option<String> {
-        // Popping an error scope is async in WebGPU, and `Gpu::checked` runs while the
-        // model loads, synchronously. The errors go to `Fault` instead, which
-        // `WgpuDev::finish_errors` and every read-back report.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let invalid = pollster::block_on(self.invalid.pop());
-            let oom = pollster::block_on(self.oom.pop());
-            oom.or(invalid).map(|e| e.to_string())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
     }
 }
 
@@ -238,18 +225,13 @@ impl WgpuDev {
         // max_buffer_size) it panics mapping the invalid buffer, before an error scope
         // can report it. A plain buffer and a queued write report the error instead.
         let size = (bytes.len().max(4) as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buf = self.storage(label, size);
         if bytes.len() as u64 == size {
-            self.queue.write_buffer(&buf, 0, bytes);
+            self.queue.write_buffer(wb(&buf), 0, bytes);
         } else {
             let mut padded = bytes.to_vec();
             padded.resize(size as usize, 0);
-            self.queue.write_buffer(&buf, 0, &padded);
+            self.queue.write_buffer(wb(&buf), 0, &padded);
         }
         // Initial contents go through staging memory that is only released after the
         // next submission; flush regularly so loading does not hold a second copy of
@@ -260,7 +242,7 @@ impl WgpuDev {
             self.queue.submit([]);
             self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
         }
-        Buf(BufImpl::Wgpu(buf), None)
+        buf
     }
 
     pub(crate) fn write(&mut self, dst: &Buf, offset: u64, bytes: &[u8]) {
@@ -336,9 +318,8 @@ impl WgpuDev {
         self.scalars.reset();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn read(&mut self, src: &Buf, offset: u64, size: u64) -> Vec<u8> {
-        let src = wb(src).clone();
+    /// Records the copy of `size` bytes of `src` at `offset` to a buffer to map once it is submitted.
+    fn stage_read(&mut self, src: &Buf, offset: u64, size: u64) -> wgpu::Buffer {
         let staging = if size <= self.readback.size() {
             self.readback.clone()
         } else {
@@ -349,7 +330,13 @@ impl WgpuDev {
                 mapped_at_creation: false,
             })
         };
-        self.encoder().copy_buffer_to_buffer(&src, offset, &staging, 0, size);
+        self.encoder().copy_buffer_to_buffer(wb(src), offset, &staging, 0, size);
+        staging
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read(&mut self, src: &Buf, offset: u64, size: u64) -> Vec<u8> {
+        let staging = self.stage_read(src, offset, size);
         if let Some(t) = self.timestamps.take() {
             t.resolve(self.encoder());
             self.timestamps = Some(t);
@@ -366,24 +353,11 @@ impl WgpuDev {
     }
 
     pub(crate) fn error_scope(&self) -> ErrorScope {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            ErrorScope { oom, invalid }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            ErrorScope {}
-        }
+        ErrorScope::begin(&self.device)
     }
 
-    /// The first error of `scope`, or on wasm the browser's fault recorded meanwhile.
     pub(crate) fn finish_errors(&self, scope: ErrorScope) -> Option<String> {
-        let e = scope.finish();
-        #[cfg(target_arch = "wasm32")]
-        let e = e.or_else(|| self.fault.get());
-        e
+        scope.finish(self)
     }
 }
 
@@ -407,7 +381,7 @@ pub(crate) fn compile(
     src: &str,
     read_only: &[bool],
 ) -> WgpuKernel {
-    let has_params = src.contains("var<immediate> p: P;");
+    let has_params = takes_scalars(src);
     let (module, entry) = compile_module(device, settings, name, src);
     let storage = read_only.iter().enumerate().map(|(i, &r)| storage_entry(i as u32, r));
     let entries: Vec<_> = storage.chain(has_params.then(Scalars::layout_entry).flatten()).collect();
@@ -474,7 +448,7 @@ fn compile_module(
 /// the test that parses every kernel with naga.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn webgpu_source(src: &str) -> String {
-    src.replace("var<immediate> p: P;", &format!("@group(0) @binding({PARAM_BINDING}) var<uniform> p: P;"))
+    src.replace(SCALARS_DECL, &format!("@group(0) @binding({PARAM_BINDING}) var<uniform> p: P;"))
 }
 
 /// The wgpu backends of the platform: Metal on macOS, Vulkan elsewhere.
