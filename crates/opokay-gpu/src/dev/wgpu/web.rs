@@ -9,8 +9,12 @@
 
 use anyhow::{Context, Result, bail};
 
-use super::{Buf, PARAM_BINDING, WgpuDev, WgpuKernel, detect};
+use super::{Buf, PARAM_BINDING, WgpuDev, WgpuKernel, adapter::detect_webgpu};
 use crate::device::{CompileSettings, DeviceCaps, Environment};
+
+/// Weight bytes uploaded between flushes of the staging memory: smaller than on native, since a
+/// flush here does not wait for the queue and the GPU process holds the copies.
+pub(super) const UPLOAD_FLUSH_BYTES: usize = 64 << 20;
 
 /// The uniform ring: 4096 slots of 256 bytes (the usual offset alignment).
 const PARAM_BYTES: u64 = 1 << 20;
@@ -206,13 +210,7 @@ impl WgpuDev {
         if !env.software && info.device_type == wgpu::DeviceType::Cpu {
             bail!("only a software WebGPU adapter is available");
         }
-        let mut caps = detect(&adapter);
-        // The subgroup kernels assume 32 lanes, which WebGPU does not report; keep to
-        // the f32 kernels tested on lavapipe. Cooperative matrices are not in WebGPU.
-        caps.subgroups = false;
-        caps.coop = false;
-        caps.coop_size = 0;
-        caps.msl = false;
+        let caps = detect_webgpu(&adapter);
         let alimits = adapter.limits();
         let timed = false;
         // Ask for what the model needs, not for the adapter's maximum (Deno's WebGPU on

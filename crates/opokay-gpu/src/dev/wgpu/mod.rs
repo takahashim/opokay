@@ -1,14 +1,12 @@
-//! The device through wgpu: Vulkan, or Metal on macOS.
+//! The device through wgpu: Vulkan, Metal on macOS, or WebGPU in the browser. What the last does
+//! differently from the others is in `web`, and theirs in `native`, under the same names.
 
-#[cfg(not(target_arch = "wasm32"))]
-use anyhow::{Context, Result, bail};
 use wgpu::util::DeviceExt;
 
 use super::{Buf, BufImpl};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::device::Environment;
-use crate::device::{Api, CompileSettings, DeviceCaps, DeviceKind, Vendor};
+use crate::device::CompileSettings;
 
+mod adapter;
 mod bind_groups;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -18,21 +16,14 @@ mod web;
 
 use bind_groups::BindGroups;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::ErrorScope;
-#[cfg(not(target_arch = "wasm32"))]
-use native::Scalars;
+use native as platform;
+pub(crate) use platform::ErrorScope;
+use platform::{Scalars, UPLOAD_FLUSH_BYTES, compile_module};
 use timestamps::Timestamps;
 #[cfg(target_arch = "wasm32")]
-use web::Scalars;
+use web as platform;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use web::{AsyncErrorScope, ErrorScope};
-
-/// Weight bytes uploaded between flushes of the staging memory. Smaller in the browser,
-/// where a flush does not wait for the queue and the GPU process holds the copies.
-#[cfg(not(target_arch = "wasm32"))]
-const UPLOAD_FLUSH_BYTES: usize = 512 << 20;
-#[cfg(target_arch = "wasm32")]
-const UPLOAD_FLUSH_BYTES: usize = 64 << 20;
+pub(crate) use web::AsyncErrorScope;
 
 /// On wasm, per-dispatch scalars go through a uniform buffer at this binding (WebGPU has
 /// no push constants). It is above every storage binding the kernels use.
@@ -101,79 +92,6 @@ fn open_encoder<'a>(slot: &'a mut Option<wgpu::CommandEncoder>, device: &wgpu::D
 }
 
 impl WgpuDev {
-    /// Opens the first GPU of the platform's API (Vulkan; Metal on macOS).
-    /// `OPOKAY_SOFTWARE_GPU=1` accepts a software adapter too (lavapipe), so the kernel tests
-    /// can run on machines without a GPU (CI).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn open(env: &Environment) -> Result<(WgpuDev, DeviceCaps)> {
-        let backends = platform_backends();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapters = pollster::block_on(instance.enumerate_adapters(backends));
-        let adapter = adapters
-            .into_iter()
-            .find(|a| env.software || a.get_info().device_type != wgpu::DeviceType::Cpu)
-            .with_context(|| {
-                let hint = if cfg!(target_os = "linux") {
-                    ". Check that the user is in the `render` group and that the session has it \
-                     (re-login, or run under `sg render`)"
-                } else {
-                    ""
-                };
-                format!("no {backends:?} GPU found (only a software renderer, if any){hint}")
-            })?;
-        let alimits = adapter.limits();
-        let caps = detect(&adapter);
-        if !adapter.features().contains(wgpu::Features::IMMEDIATES) {
-            bail!("{} does not support push constants (wgpu IMMEDIATES)", caps.name);
-        }
-        let timed = env.profile == Some(2) && caps.timestamps;
-        let (f16, coop, subgroups) = (caps.f16, caps.coop, caps.subgroups);
-        let limits = wgpu::Limits {
-            max_buffer_size: alimits.max_buffer_size,
-            max_storage_buffer_binding_size: alimits.max_storage_buffer_binding_size,
-            max_storage_buffers_per_shader_stage: 10,
-            max_compute_workgroup_storage_size: caps.max_workgroup_storage,
-            max_immediate_size: Scalars::IMMEDIATE_BYTES,
-            ..wgpu::Limits::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("opokay"),
-            required_features: {
-                let mut f = wgpu::Features::IMMEDIATES;
-                if caps.msl {
-                    f |= wgpu::Features::PASSTHROUGH_SHADERS;
-                }
-                if f16 {
-                    f |= wgpu::Features::SHADER_F16;
-                }
-                if coop {
-                    f |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
-                }
-                if subgroups {
-                    f |= wgpu::Features::SUBGROUP;
-                }
-                if timed {
-                    f |= wgpu::Features::TIMESTAMP_QUERY;
-                }
-                f
-            },
-            required_limits: limits,
-            // SAFETY: only the cooperative-matrix feature is experimental here; its kernel is
-            // checked against the f32 GEMM and the CPU reference by the test suite.
-            experimental_features: if coop {
-                unsafe { wgpu::ExperimentalFeatures::enabled() }
-            } else {
-                wgpu::ExperimentalFeatures::disabled()
-            },
-            ..Default::default()
-        }))
-        .context("creating the wgpu device")?;
-        Ok((Self::from_device(device, queue, timed), caps))
-    }
-
     fn from_device(device: wgpu::Device, queue: wgpu::Queue, timed: bool) -> WgpuDev {
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
@@ -334,24 +252,6 @@ impl WgpuDev {
         staging
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn read(&mut self, src: &Buf, offset: u64, size: u64) -> Vec<u8> {
-        let staging = self.stage_read(src, offset, size);
-        if let Some(t) = self.timestamps.take() {
-            t.resolve(self.encoder());
-            self.timestamps = Some(t);
-        }
-        self.submit();
-        staging.map_async(wgpu::MapMode::Read, ..size, |r| r.expect("map failed"));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
-        let out = staging.get_mapped_range(..size).expect("mapped").to_vec();
-        staging.unmap();
-        if let Some(t) = &mut self.timestamps {
-            t.collect(&self.device);
-        }
-        out
-    }
-
     pub(crate) fn error_scope(&self) -> ErrorScope {
         ErrorScope::begin(&self.device)
     }
@@ -406,118 +306,9 @@ pub(crate) fn compile(
     WgpuKernel { pipeline, layout, has_params }
 }
 
-#[cfg(target_arch = "wasm32")]
-use web::compile_module;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn compile_module(
-    device: &wgpu::Device,
-    settings: CompileSettings,
-    name: &str,
-    src: &str,
-) -> (wgpu::ShaderModule, &'static str) {
-    if let Some(size) = crate::msl::workgroup_size(src) {
-        // SAFETY: the source is ours (`msl`), its loops end (`every_kernel_loop_ends`) and
-        // its bindings are those of `read_only` at the buffer indices wgpu gives them.
-        let module = unsafe {
-            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-                label: Some(name),
-                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
-                    name: "k0".into(),
-                    workgroup_size: (size, 1, 1),
-                }]),
-                msl: Some(src.into()),
-                ..Default::default()
-            })
-        };
-        (module, "k0")
-    } else {
-        let desc = wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(src.into()) };
-        let checks = wgpu::ShaderRuntimeChecks {
-            force_loop_bounding: settings.loop_bounding,
-            ..wgpu::ShaderRuntimeChecks::checked()
-        };
-        // SAFETY: without loop counters wgpu requires that no loop runs forever. The
-        // kernels' loops count to shapes or halve to zero, which `every_kernel_loop_ends`
-        // checks for every source; bounds checks stay on.
-        (unsafe { device.create_shader_module_trusted(desc, checks) }, "main")
-    }
-}
-
 /// The WGSL a WebGPU kernel gets: push constants become a uniform binding. Shared with
 /// the test that parses every kernel with naga.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn webgpu_source(src: &str) -> String {
     src.replace(SCALARS_DECL, &format!("@group(0) @binding({PARAM_BINDING}) var<uniform> p: P;"))
-}
-
-/// The wgpu backends of the platform: Metal on macOS, Vulkan elsewhere.
-#[cfg(not(target_arch = "wasm32"))]
-fn platform_backends() -> wgpu::Backends {
-    if cfg!(target_os = "macos") { wgpu::Backends::METAL } else { wgpu::Backends::VULKAN }
-}
-
-/// The vendor of `info`'s adapter (PCI vendor ids; Apple's on Metal).
-fn vendor_of(info: &wgpu::AdapterInfo) -> Vendor {
-    match info.vendor {
-        0x1002 => Vendor::Amd,
-        0x106b => Vendor::Apple,
-        0x8086 => Vendor::Intel,
-        0x10de => Vendor::Nvidia,
-        _ if info.backend == wgpu::Backend::Metal => Vendor::Apple,
-        _ => Vendor::Other,
-    }
-}
-
-/// What the adapter can do.
-pub(crate) fn detect(adapter: &wgpu::Adapter) -> DeviceCaps {
-    let info = adapter.get_info();
-    let features = adapter.features();
-    let vendor = vendor_of(&info);
-    let f16 = features.contains(wgpu::Features::SHADER_F16);
-    // Metal reports subgroup sizes of 4..=64 whatever the GPU, but Apple GPUs run
-    // SIMD-groups of 32 threads, as the kernels need.
-    let lanes32 = info.subgroup_min_size >= 32 || (info.backend == wgpu::Backend::Metal && vendor == Vendor::Apple);
-    let subgroups = features.contains(wgpu::Features::SUBGROUP) && lanes32;
-    let props = adapter.cooperative_matrix_properties();
-    let has = |size: u32, ab: wgpu::CooperativeScalarType| {
-        props.iter().any(|c| {
-            (c.m_size, c.n_size, c.k_size) == (size, size, size)
-                && c.ab_type == ab
-                && c.cr_type == wgpu::CooperativeScalarType::F32
-        })
-    };
-    let matrices = subgroups && features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
-    let coop_size = if matrices && f16 && has(16, wgpu::CooperativeScalarType::F16) {
-        16
-    } else if matrices && info.backend == wgpu::Backend::Metal && has(8, wgpu::CooperativeScalarType::F32) {
-        8
-    } else {
-        0
-    };
-    let coop = coop_size != 0;
-    DeviceCaps {
-        name: info.name.clone(),
-        api: match info.backend {
-            wgpu::Backend::Vulkan => Api::Vulkan,
-            wgpu::Backend::Metal => Api::Metal,
-            wgpu::Backend::BrowserWebGpu => Api::WebGpu,
-            _ => Api::Other,
-        },
-        vendor,
-        kind: match info.device_type {
-            wgpu::DeviceType::IntegratedGpu => DeviceKind::Integrated,
-            wgpu::DeviceType::DiscreteGpu => DeviceKind::Discrete,
-            wgpu::DeviceType::Cpu => DeviceKind::Software,
-            _ => DeviceKind::Other,
-        },
-        f16,
-        subgroups,
-        coop,
-        fast_math: info.backend == wgpu::Backend::Metal,
-        msl: info.backend == wgpu::Backend::Metal && features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
-        coop_size,
-        timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
-        max_workgroup_storage: adapter.limits().max_compute_workgroup_storage_size.min(65536),
-    }
 }
