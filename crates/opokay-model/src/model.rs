@@ -18,6 +18,7 @@ use crate::config::{Config, LayerKind};
 use crate::cpu::Cpu;
 use crate::sampler::Draft;
 
+mod eagle3;
 mod head;
 mod load;
 mod qwen4;
@@ -168,6 +169,8 @@ pub struct Model<B: Backend> {
     mtp: Option<Mtp<B::Weight>>,
     /// Qwen4's MTP block (instead of `mtp`).
     mtp4: Option<qwen4::Mtp4<B::Weight>>,
+    /// An EAGLE-3 draft head (instead of `mtp`).
+    eagle3: Option<eagle3::Eagle3<B::Weight>>,
     /// The KV layer of the MTP head (after those of the full-attention layers).
     mtp_full: usize,
     /// Sequences generating at once (`Options::slots`): with the MTP head, up to
@@ -438,13 +441,14 @@ impl<B: Backend> Model<B> {
     /// The layers the store keeps state for: the model's, and the MTP head's KV.
     fn store_cfg(&self) -> Config {
         let mut cfg = self.cfg.clone();
-        if self.mtp.is_some() || self.mtp4.is_some() {
+        if self.has_mtp() {
             cfg.layers.push(LayerKind::Full);
         }
         cfg
     }
 
-    /// Loads the MTP head: the checkpoint's `mtp.*` tensors (from its directory, or a
+    /// Loads the MTP head, or an EAGLE-3 draft head (a directory of `config.json` and its
+    /// safetensors, for a Llama model). The MTP head: the checkpoint's `mtp.*` tensors (from its directory, or a
     /// safetensors file of them alone), or the `blk.N.nextn` block of a GGUF file (llama.cpp's
     /// converter keeps it in the model's file). Every sequence and snapshot is dropped (the
     /// store gains the head's KV layer).
@@ -469,6 +473,10 @@ impl<B: Backend> Model<B> {
             let w = if path.is_dir() { Weights::open(path)? } else { Weights::open_file(path)? };
             w.into_tensors()
         };
+        if map.contains_key(eagle3::MARK) {
+            let file = if path.is_dir() { path.join("model.safetensors") } else { path.to_path_buf() };
+            return self.load_eagle3(&map, &file, requant);
+        }
         let src = Source { map, gguf, plain_norm: false };
         let (p, g) = ("mtp.layers.0.".to_string(), format!("blk.{}.", self.cfg.num_layers()));
         let get = |hf: &str, gg: &str| src.get(hf, gg);
@@ -617,6 +625,9 @@ impl<B: Backend> Model<B> {
             (_, Some(m)) => q4_layer(&m.layer) + size(&[&m.fc_e, &m.fc_h, &m.head.down, &m.head.up]),
             _ => 0,
         };
+        if let Some(e) = &self.eagle3 {
+            return (size(&e.matrices()), size(&[e.lm_head()]), main, per_row);
+        }
         (head, size(&[self.head.for_drafts()]), main, per_row)
     }
 
@@ -627,7 +638,7 @@ impl<B: Backend> Model<B> {
 
     /// Whether the MTP head is loaded.
     pub fn has_mtp(&self) -> bool {
-        self.mtp.is_some() || self.mtp4.is_some()
+        self.mtp.is_some() || self.mtp4.is_some() || self.eagle3.is_some()
     }
 
     /// The most sequences a speculative round ([`Model::spec_rounds`]) may take at once (the
@@ -714,6 +725,16 @@ impl<B: Backend> Model<B> {
             let x = qwen4::head(b, &m.head, &last, eps);
             let logits = b.matmul(&x, self.head.for_drafts());
             return Ok((Some(b.to_host(&logits)), last));
+        }
+        if let Some(m) = &self.eagle3 {
+            let e = b.embed(&self.embed);
+            let (mut y, mut yn) = m.layer(b, &mut self.store, self.mtp_full, &e, h, rows, eps);
+            if lasts.len() != rows {
+                y = b.select_rows(&y, &lasts);
+                yn = b.select_rows(&yn, &lasts);
+            }
+            let logits = logits.then(|| m.logits(b, &yn, self.cfg.vocab_size));
+            return Ok((logits, y));
         }
         let m = self.mtp.as_ref().context("no MTP head loaded")?;
         let e = b.embed(&self.embed);
@@ -1127,6 +1148,9 @@ impl<B: Backend> Model<B> {
             b.scale(&mut x, self.embed_scale);
         }
         let mut hidden = Vec::new();
+        // (what an EAGLE-3 head takes of the pass)
+        let eagle3 = self.eagle3.as_ref().filter(|_| keep_h);
+        let mut mixed = None;
         // (`x` holds the rows `out` alone, in that order)
         let mut pruned = false;
         if self.cfg.gemma().is_some() {
@@ -1175,6 +1199,9 @@ impl<B: Backend> Model<B> {
             for (li, layer) in self.layers.iter().enumerate() {
                 if trace {
                     hidden.push(b.to_host(&x));
+                }
+                if let Some(e) = eagle3 {
+                    e.mix(b, li, &x, &mut mixed);
                 }
                 let y = match &layer.mixer {
                     Mixer::Linear { qkv, z, ba, out, small } => {
@@ -1247,7 +1274,8 @@ impl<B: Backend> Model<B> {
                 }
             };
             // (the MTP block reads Qwen4's streams, not what its head mixes of them)
-            return Ok((logits, hidden, keep_h.then_some(if q4 { x } else { xn })));
+            // (nor an EAGLE-3 head the last hidden state)
+            return Ok((logits, hidden, keep_h.then_some(mixed.unwrap_or(if q4 { x } else { xn }))));
         }
         let xn = match (&self.q4, out == all) {
             (Some(w), true) => qwen4::head(b, &w.head, &x, eps),

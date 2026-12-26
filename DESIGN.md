@@ -114,7 +114,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   語彙にない文字 (改行も) はバイトのトークン。戻すときは、先頭と Harmony の印の直後の空白 1 つを落とす。別の正規化の Unigram は断る。
   チャットは `Format::Harmony` (`Family::Llama.harmony` があるとき。モデルの名乗りと Knowledge cutoff はテンプレートから読む): system の指示は `developer` ターン、前のターンの thinking は出さない、
   effort は low / medium (既定) / high。thinking なしはテンプレートにないので、空の `analysis` を閉じて `final` を開いた所から書かせる。返答は印を残して読み、`analysis` を thinking、ほかを答えにする。
-  ツール呼び出しと、投機用の eagle3 は未対応。
+  投機は公式の EAGLE-3 のドラフト (3.3、HISTORY 8.141)。ツール呼び出しは未対応。
 - Qwen2.5、Llama、LLM-jp-4 のプリフィルの attention も行列コアのカーネル (`qw_attn_coop`、ヘッド 64 と 128、ゲートなし、HISTORY 8.140)。行列コアがないか KV が f32 なら行ごとのカーネル。
 - **Qwen4-35B-A3B** (HF `qwen4_moe`、GGUF `qwen4exp`、HISTORY 8.118): qwen35moe の層 (DeltaNet 30、attention 10、256 エキスパートの MoE) に 4 つ足したもの。残差が 4 本 (hyper-connections: 層ごとに 2 回、
   ブロックの入力は 4 本のゲート付き平均、出力は本ごとの係数で足し戻す。最後の混合器が出力 norm の代わり)、attention は indexer が選んだ群 (4 位置ずつ、上位 512 群と途中の群) だけを見る (QSA、2,048 位置までは通常の attention)、
@@ -195,6 +195,8 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
 - `Model::load_mtp` が MTP 層を読む (HF のディレクトリ、`mtp.*` だけの safetensors、GGUF の `blk.N.nextn` のどれでも)。`fc` は
   列で 2 つに分け、`fc_e · e + fc_h · h` で計算する。MTP の KV はストアの full attention 層の後ろに 1 層足し、位置 0 のキーは
   飛ばす (`gated_attention` の `first_key`)。MTP の行の位置は本体より 1 つ先なので、ページは `KvCache::reserve_ahead` で先に取る。
+- EAGLE-3 のドラフト (`model/eagle3.rs`、Llama だけ、HISTORY 8.141) も `load_mtp` が読み (テンソルの名前で見分ける)、以下は MTP と同じに動く。違いは、最終 norm 後の隠れ状態の代わりに本体の 3 つの層の入力を `fc` で混ぜた `g` を取ること
+  (本体のパスの中で作る)、出力行列が自前で語彙が狭いこと (ない語は `-inf`)、RoPE の表が別なこと (`Config::draft_inv_freq`)。
 - `Model::spec_round`: MTP で `k` 個 (1〜3、`--drafts`) を下書きし (2 つ目からは MTP 自身の隠れ状態で続ける)、直前に選んだトークンと合わせて
   1 パスで検証し、受理したものと 1 つ多くを返す。検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`、最大
   `MAX_CHECKPOINTS` = 7 行)、外れたら受理した行の後の状態をスロットに写し (`Model::rollback`)、KV は `truncate` する。本体を

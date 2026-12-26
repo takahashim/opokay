@@ -126,8 +126,9 @@ pub struct LoadArgs {
     /// Qwen2.5 checkpoint directory.
     #[arg(long)]
     pub lora: Option<std::path::PathBuf>,
-    /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors) for
-    /// speculative decoding.
+    /// The MTP head (a safetensors file with the checkpoint's `mtp.*` tensors), or an EAGLE-3
+    /// draft head (its directory, for a Llama model such as LLM-jp-4.2-8b), for speculative
+    /// decoding.
     #[arg(long)]
     pub mtp: Option<std::path::PathBuf>,
     /// The most tokens the MTP head drafts per step (0: no speculation, not even with drafts

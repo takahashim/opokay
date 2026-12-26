@@ -22,6 +22,15 @@ fn model_path() -> Option<PathBuf> {
     }
 }
 
+/// The draft head: `OPOKAY_MTP` (an MTP head's file, or an EAGLE-3 head's directory), or the
+/// model's own when it is an HF checkpoint.
+fn mtp_path() -> Option<PathBuf> {
+    match std::env::var("OPOKAY_MTP") {
+        Ok(p) => Some(PathBuf::from(p)),
+        Err(_) => model_path().filter(|p| p.is_dir()),
+    }
+}
+
 /// `|a - b| / |b|` over the whole tensor.
 fn rel(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
@@ -452,11 +461,10 @@ fn mtp_drafts_and_speculation_match() {
         eprintln!("no model; skipping");
         return;
     };
-    let path = model_path().unwrap();
-    if !path.is_dir() {
-        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+    let Some(path) = mtp_path() else {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors, or OPOKAY_MTP; skipping");
         return;
-    }
+    };
     g.load_mtp(&path).unwrap();
     c.load_mtp(&path).unwrap();
     let tol = if lossy { 5e-2 } else { 1e-4 };
@@ -469,7 +477,11 @@ fn mtp_drafts_and_speculation_match() {
         m.free_state(st);
         d
     }
-    let e = rel(&draft(&mut g, &ids), &draft(&mut c, &ids));
+    // (an EAGLE-3 head has no logits for the tokens outside its vocabulary)
+    let (dg, dc) = (draft(&mut g, &ids), draft(&mut c, &ids));
+    assert!(dg.iter().zip(&dc).all(|(a, b)| a.is_finite() == b.is_finite()), "the same tokens");
+    let finite = |v: Vec<f32>| v.into_iter().filter(|x| x.is_finite()).collect::<Vec<_>>();
+    let e = rel(&finite(dg), &finite(dc));
     eprintln!("MTP draft logits, GPU vs CPU: {e:.2e}");
     assert!(e < tol, "{e:.2e}");
 
@@ -507,11 +519,10 @@ fn speculation_of_many_sequences_matches() {
         eprintln!("no model; skipping");
         return;
     };
-    let path = model_path().unwrap();
-    if !path.is_dir() {
-        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+    let Some(path) = mtp_path() else {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors, or OPOKAY_MTP; skipping");
         return;
-    }
+    };
     g.load_mtp(&path).unwrap();
     c.load_mtp(&path).unwrap();
     let prompts: Vec<Vec<u32>> = [30, 45, 38].iter().map(|&n| prompt(n)).collect();
@@ -573,7 +584,8 @@ fn draft_accuracy<B: Backend>(m: &mut Model<B>, tok: &opokay_model::Tokenizer, n
         "日本の四季について、それぞれ一文ずつ説明してください。",
         "Write a Python function that reverses a string.",
     ];
-    let opts = ChatOptions { enable_thinking: false, ..Default::default() };
+    let format = opokay_model::chat::Format::of(&m.cfg);
+    let opts = ChatOptions { format, enable_thinking: false, ..Default::default() };
     let (mut hit, mut all) = (0, 0);
     for p in prompts {
         let ids = tok.encode(&render(&[Message::user(p)], &opts).unwrap());
@@ -601,13 +613,12 @@ fn mtp_drafts_are_mostly_right() {
         eprintln!("no model; skipping");
         return;
     };
-    let path = model_path().unwrap();
-    if !path.is_dir() {
-        eprintln!("needs an HF checkpoint with its mtp.* tensors; skipping");
+    let Some(path) = mtp_path() else {
+        eprintln!("needs an HF checkpoint with its mtp.* tensors, or OPOKAY_MTP; skipping");
         return;
-    }
+    };
     g.load_mtp(&path).unwrap();
-    let tok = opokay_model::repl::tokenizer(&path).unwrap();
+    let tok = opokay_model::repl::tokenizer(&model_path().unwrap()).unwrap();
     let (hit, all) = draft_accuracy(&mut g, &tok, 64);
     let rate = hit as f64 / all as f64;
     eprintln!("MTP drafts right: {hit}/{all} ({:.0}%)", 100.0 * rate);

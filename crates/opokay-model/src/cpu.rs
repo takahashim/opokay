@@ -73,6 +73,8 @@ pub struct Store {
     pub(crate) inv_freq: Vec<f32>,
     /// Gemma 4's global layers': `1 / (theta^(2i / head_dim) * factor_i)`.
     inv_freq_global: Vec<f32>,
+    /// An EAGLE-3 draft head's.
+    inv_freq_draft: Vec<f32>,
     /// Per full-attention layer: K and V by arena slot (`kv_dim` floats each), grown as
     /// slots are written.
     pub(crate) k: Vec<Vec<f32>>,
@@ -208,6 +210,7 @@ impl QwenOps for Cpu {
         Ok(Store {
             cfg: cfg.clone(),
             inv_freq,
+            inv_freq_draft: cfg.draft_inv_freq().map_or(Vec::new(), <[f32]>::to_vec),
             inv_freq_global: cfg.gemma().map_or(Vec::new(), |g| {
                 let d = g.global_head_dim as f32;
                 (0..g.global_head_dim / 2)
@@ -477,7 +480,8 @@ impl QwenOps for Cpu {
         let mut q = vec![0f32; t * nh * hd];
         let mut gate = vec![0f32; if gated { t * nh * hd } else { 0 }];
         for ti in 0..t {
-            let (cos, sin) = rope_table(&store.inv_freq, half, meta.pos[ti]);
+            let inv_freq = if c.is_draft_layer(full) { &store.inv_freq_draft } else { &store.inv_freq };
+            let (cos, sin) = rope_table(inv_freq, half, meta.pos[ti]);
             for hh in 0..nh {
                 let src = &q_all.data[(ti * nh + hh) * qw..(ti * nh + hh + 1) * qw];
                 let dst = &mut q[(ti * nh + hh) * hd..(ti * nh + hh + 1) * hd];

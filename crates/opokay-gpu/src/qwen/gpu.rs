@@ -58,6 +58,8 @@ pub struct QwenStore {
     pub(super) rope: Buf,
     /// Gemma 4's global layers': `[cos | sin][max_pos][global_head_dim / 2]`.
     rope_global: Option<Buf>,
+    /// An EAGLE-3 draft head's, shaped as `rope`.
+    rope_draft: Option<Buf>,
     /// One slot's recurrent state: slots move through it (wgpu rejects a copy within one
     /// buffer).
     scratch: Buf,
@@ -162,6 +164,7 @@ pub(super) fn qk_prep(
     let plain = q_norm.is_none();
     let rows = g.meta_buf(MetaBuf::Rows);
     let (kc, vc) = (store.kv.k[full].clone(), store.kv.v[full].clone());
+    let rope = store.rope_draft.as_ref().filter(|_| c.is_draft_layer(full)).unwrap_or(&store.rope);
     let qo = g.tensor(t, nh * hd);
     g.dispatch(
         ModelKernel::QwQkPrep { f16: store.kv.f16 },
@@ -174,7 +177,7 @@ pub(super) fn qk_prep(
             v.buf(),
             q_norm.map_or(q.buf(), vector),
             k_norm.map_or(q.buf(), vector),
-            &store.rope,
+            rope,
             &rows,
         ],
         &[
@@ -538,6 +541,9 @@ impl QwenOps for QwenGpu {
             let rec = (0..lin).map(|_| g.rec.dev.storage("deltanet-state", rec_bytes)).collect();
             let rope = g.rec.dev.upload("rope", bytemuck::cast_slice(&tab));
             let rope_global = tab_global.as_ref().map(|t| g.rec.dev.upload("rope-global", bytemuck::cast_slice(t)));
+            let rope_draft = cfg
+                .draft_inv_freq()
+                .map(|f| g.rec.dev.upload("rope-draft", bytemuck::cast_slice(&rope_table_of(f, max_pos))));
             // (a buffer of a few bytes without DeltaNet layers)
             let scratch = g.rec.dev.storage("slot-scratch", (rec_bytes / slots as u64).max(16));
             let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
@@ -572,6 +578,7 @@ impl QwenOps for QwenGpu {
                 rec,
                 rope,
                 rope_global,
+                rope_draft,
                 scratch,
                 ck_conv,
                 ck_rec,

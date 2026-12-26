@@ -312,6 +312,8 @@ pub enum Family {
         knowledge: Option<&'static str>,
         default_system: Option<&'static str>,
         harmony: Option<crate::chat::Harmony>,
+        /// The RoPE frequencies of an EAGLE-3 draft head, once one is loaded.
+        draft_inv_freq: Option<Vec<f32>>,
     },
     /// Gemma 4.
     Gemma4(Gemma4),
@@ -415,6 +417,20 @@ impl Config {
             }
         }
         v
+    }
+
+    /// The RoPE frequencies of an EAGLE-3 draft head, if one is loaded.
+    pub fn draft_inv_freq(&self) -> Option<&[f32]> {
+        match &self.family {
+            Family::Llama { draft_inv_freq, .. } => draft_inv_freq.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether KV layer `full` is a draft head's with [`Config::draft_inv_freq`] (in the store's
+    /// configuration, which has the head's layer as its last).
+    pub fn is_draft_layer(&self, full: usize) -> bool {
+        self.draft_inv_freq().is_some() && full + 1 == self.layers.len()
     }
 
     /// Values of a sequence's convolution and recurrent states in a DeltaNet layer (none
@@ -790,7 +806,13 @@ impl Config {
             rope_theta,
             tie_embeddings: t.get("tie_word_embeddings").and_then(Value::as_bool).unwrap_or(false),
             moe: None,
-            family: Family::Llama { rope_factors, knowledge: None, default_system: None, harmony: None },
+            family: Family::Llama {
+                rope_factors,
+                knowledge: None,
+                default_system: None,
+                harmony: None,
+                draft_inv_freq: None,
+            },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1060,7 +1082,7 @@ impl Config {
             rope_theta: num("rope.freq_base").unwrap_or(10000.0),
             tie_embeddings: tensor("output.weight").is_none(),
             moe: None,
-            family: Family::Llama { rope_factors, knowledge, default_system, harmony },
+            family: Family::Llama { rope_factors, knowledge, default_system, harmony, draft_inv_freq: None },
         };
         cfg.validate()?;
         Ok(cfg)

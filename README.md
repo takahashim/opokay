@@ -14,7 +14,7 @@ on an integrated GPU (Radeon 780M, 60 GiB shared memory).
 transformers (see [DESIGN.md](DESIGN.md); the record of how it got there is [HISTORY.md](HISTORY.md)). On a Radeon 780M, Qwen3.8-27B at Q4_K_M decodes at
 4.7 tok/s and prefills at 92 tok/s (llama.cpp: 4.53 and 86.6), with the same greedy output and
 perplexity. Qwen2 / Qwen2.5 models run on Metal and Vulkan from a Hugging Face directory or a GGUF
-file, and `convert` and `--lora` work on them; Llama 3.x runs from either too, and `convert` writes it (no `--lora`). LLM-jp-4.2-8b-thinking runs from its GGUF file. yaxus's own design notes and measurement log are
+file, and `convert` and `--lora` work on them; Llama 3.x runs from either too, and `convert` writes it (no `--lora`). LLM-jp-4.2-8b-thinking runs from its GGUF file, and with its EAGLE-3 draft model (`--mtp DIR`) it decodes 1.5 to 2 times as fast. yaxus's own design notes and measurement log are
 kept, unedited, in [docs/from-yaxus](docs/from-yaxus).
 
 ## Install
