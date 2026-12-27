@@ -162,7 +162,8 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   Gemma 4 だけが使う演算は `GemmaOps: QwenOps` に分ける (層ごとの入力の `load_lookup` と `lookup`、norm の組み合わせ
   `add_normed_rmsnorm`、`add_normed_scaled`、`gemma_tail`、GELU の MLP の `mlp_gelu_glu`、`attention`、`store_kv`、
   `attention_shared`)。`Model<B>` が求めるのは両方 (`Backend`、両方を実装した型に自動で付く)。
-- `Model<B>` (`model.rs`) が重みを持ち層を回す。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
+- `Model<B>` (`model.rs`) が重みを持ち層を回す (層のループは `model/qwen35.rs`、`gemma.rs`、`qwen4.rs`、ドラフトは `draft.rs` の `DraftHead`、
+  KV のページと状態スロットは `seqs.rs` の `SeqPool`。アリーナが満杯なら古いスナップショットから場所を譲る)。`ffn_gate`/`ffn_up` は `[gate; up]`、`ssm_beta`/`ssm_alpha` は `[b; a]` に
   連結して 1 本の行列にする (ファイルの型のまま)。MoE の層 (`Ffn::Moe`、`MoeWeights`) は、ルーターと共有エキスパートのゲートを
   `[experts + 1, hidden]` に、エキスパートの gate と up をエキスパートごとに `[gate_e; up_e]` と並べた 1 本の行列
   (`TensorRef::stack_experts`) に、down を `[experts * hidden, ff]` にする。ルーターは `load_router` (GPU では bf16)。
@@ -196,7 +197,7 @@ Gemma 4 の密な層の MLP の終わりと層の終わり (`x = (x + rmsnorm(d,
   列で 2 つに分け、`fc_e · e + fc_h · h` で計算する。MTP の KV はストアの full attention 層の後ろに 1 層足し、位置 0 のキーは
   飛ばす (`gated_attention` の `first_key`)。MTP の行の位置は本体より 1 つ先なので、ページは `KvCache::reserve_ahead` で先に取る。
 - EAGLE-3 のドラフト (`model/eagle3.rs`、Llama だけ、HISTORY 8.141) も `load_mtp` が読み (テンソルの名前で見分ける)、以下は MTP と同じに動く。違いは、最終 norm 後の隠れ状態の代わりに本体の 3 つの層の入力を `fc` で混ぜた `g` を取ること
-  (本体のパスの中で作る)、出力行列が自前で語彙が狭いこと (ない語は `-inf`)、RoPE の表が別なこと (`Config::draft_inv_freq`)。
+  (本体のパスの中で作る)、出力行列が自前で語彙が狭いこと (ない語は `-inf`)、RoPE の表が別なこと (`StoreSpec::draft_rope`)。
 - `Model::spec_round`: MTP で `k` 個 (1〜3、`--drafts`) を下書きし (2 つ目からは MTP 自身の隠れ状態で続ける)、直前に選んだトークンと合わせて
   1 パスで検証し、受理したものと 1 つ多くを返す。検証のパスは DeltaNet の状態を行ごとに控え (`Pass::ckpt`、最大
   `MAX_CHECKPOINTS` = 7 行)、外れたら受理した行の後の状態をスロットに写し (`Model::rollback`)、KV は `truncate` する。本体を

@@ -113,6 +113,34 @@ pub struct DeltaNetWeights<W> {
     pub sigmoid_gate: bool,
 }
 
+/// What a store is to hold ([`QwenOps::new_store`]).
+pub struct StoreSpec {
+    /// The model's configuration, with a draft head's KV layer after its layers.
+    pub cfg: Config,
+    /// Pages of the KV arena, for each full-attention layer.
+    pub kv_pages: usize,
+    /// DeltaNet state slots.
+    pub slots: usize,
+    /// The runs (sequences) a pass with [`Pass::ckpt`] may have.
+    pub ck_runs: usize,
+    /// The RoPE of the draft head's KV layer, if it is not the model's.
+    pub draft_rope: Option<DraftRope>,
+}
+
+impl StoreSpec {
+    /// Without a draft head.
+    pub fn new(cfg: Config, kv_pages: usize, slots: usize) -> Self {
+        StoreSpec { cfg, kv_pages, slots, ck_runs: 1, draft_rope: None }
+    }
+}
+
+/// The RoPE frequencies of one KV layer, a draft head's.
+#[derive(Clone)]
+pub struct DraftRope {
+    pub layer: usize,
+    pub inv_freq: Vec<f32>,
+}
+
 /// The operations of the qwen35 forward pass. Every op may be recorded and run later;
 /// `to_host` reads a result back.
 pub trait QwenOps {
@@ -156,10 +184,8 @@ pub trait QwenOps {
         self.load_matrix(t)
     }
 
-    /// The KV arena (`kv_pages` pages for each full-attention layer) and `slots` DeltaNet
-    /// state slots, zeroed.
-    /// `ck_runs`: the runs (sequences) a pass with `Pass::ckpt` may have.
-    fn new_store(&mut self, cfg: &Config, kv_pages: usize, slots: usize, ck_runs: usize) -> Result<Self::Store>;
+    /// The KV arena and the DeltaNet state slots, zeroed.
+    fn new_store(&mut self, spec: &StoreSpec) -> Result<Self::Store>;
     /// Whether the store keeps the sliding-window layers' K and V in an arena of their own
     /// ([`Config::kv_window`] of the same `kv_pages` and `slots`): the cache then gives the
     /// rows their slots and page tables there ([`opokay_core::PassMeta::wkv_slot`]).

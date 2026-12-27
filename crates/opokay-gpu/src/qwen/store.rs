@@ -1,7 +1,7 @@
 //! [`QwenStore`]: what the sequences carry between passes on the GPU, and the RoPE tables of their
 //! positions.
 
-use opokay_model::{Config, LayerKind, MAX_CHECKPOINTS};
+use opokay_model::{Config, LayerKind, MAX_CHECKPOINTS, StoreSpec};
 
 use super::qwen4::Q4Store;
 use crate::dev::Dev;
@@ -18,7 +18,8 @@ pub struct QwenStore {
     /// an EAGLE-3 draft head's ([`QwenStore::rope_for`]).
     rope: RopeTable,
     rope_global: Option<RopeTable>,
-    rope_draft: Option<RopeTable>,
+    /// A draft head's, and its KV layer.
+    rope_draft: Option<(usize, RopeTable)>,
     pub(super) scratch: SlotScratch,
     /// Per DeltaNet layer: the states after the first `MAX_CHECKPOINTS` rows of the last
     /// pass with `Pass::ckpt`, `[row][conv_dim][kernel - 1]` and `[row][v_heads][k][v]`.
@@ -78,9 +79,9 @@ impl RopeTable {
 }
 
 impl QwenStore {
-    /// For the arenas `kv` of `max_pos` positions, `slots` sequences, and the checkpoints of
-    /// `ck_runs` runs.
-    pub(super) fn new(dev: &mut Dev, cfg: &Config, kv: Kv, max_pos: usize, slots: usize, ck_runs: usize) -> Self {
+    /// For the arenas `kv` of `max_pos` positions.
+    pub(super) fn new(dev: &mut Dev, spec: &StoreSpec, kv: Kv, max_pos: usize) -> Self {
+        let &StoreSpec { ref cfg, slots, ck_runs, .. } = spec;
         let full = cfg.layers.iter().filter(|k| **k == LayerKind::Full).count();
         let lin = cfg.num_layers() - full;
         let (conv, rec) = cfg.state_sizes();
@@ -96,7 +97,7 @@ impl QwenStore {
         let mut table = |label: &str, inv_freq: &[f32]| RopeTable::new(dev, label, inv_freq, max_pos);
         let rope = table("rope", &cfg.inv_freq());
         let rope_global = global_inv_freq.map(|f| table("rope-global", &f));
-        let rope_draft = cfg.draft_inv_freq().map(|f| table("rope-draft", f));
+        let rope_draft = spec.draft_rope.as_ref().map(|r| (r.layer, table("rope-draft", &r.inv_freq)));
         let n = (MAX_CHECKPOINTS * ck_runs.max(1)) as u64;
         let ck_conv = (0..lin).map(|_| dev.storage("conv-checkpoints", conv_bytes / slots as u64 * n)).collect();
         let ck_rec = (0..lin).map(|_| dev.storage("deltanet-checkpoints", rec_bytes / slots as u64 * n)).collect();
@@ -168,7 +169,7 @@ impl QwenStore {
     pub(super) fn rope_for(&self, layer: usize, global: bool) -> &RopeTable {
         let own = match global {
             true => self.rope_global.as_ref(),
-            false => self.rope_draft.as_ref().filter(|_| self.cfg.is_draft_layer(layer)),
+            false => self.rope_draft.as_ref().filter(|(l, _)| *l == layer).map(|(_, t)| t),
         };
         own.unwrap_or(&self.rope)
     }

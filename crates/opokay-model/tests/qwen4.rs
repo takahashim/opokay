@@ -186,3 +186,32 @@ fn resume_matches_plain<B: opokay_model::Backend>(backend: B) {
 fn resume_matches_plain_on_cpu() {
     resume_matches_plain(opokay_model::Cpu::new());
 }
+
+/// With the KV arena full, a prompt still resumes its snapshot: the other snapshots give way for the
+/// page it needs, and with none left the snapshot becomes the sequence itself.
+#[test]
+fn resume_makes_room_in_a_full_arena() {
+    use opokay_model::{Cpu, Options};
+    let ids = |n: usize, by: usize| (0..n).map(|i| (i * by % 500) as u32 + 2).collect::<Vec<u32>>();
+    let (a, b) = (ids(131, 7919), ids(131, 104729));
+    // (a page is 128 tokens: `a`'s snapshot takes two pages, `b` two and its snapshot one more)
+    for (pages, others) in [(5, true), (4, false)] {
+        let opts = Options { kv_tokens: pages * 128, slots: 3, snapshots: 2 };
+        let mut m = Model::load(&dir(), Cpu::new(), opts).unwrap();
+        let mut st = m.new_state().unwrap();
+        m.forward(&mut st, &a[..130], false, false).unwrap();
+        assert!(m.snapshot(&st).unwrap());
+        let want = m.forward(&mut st, &a[130..], false, false).unwrap().logits;
+        m.free_state(st);
+        let mut live = m.new_state().unwrap();
+        m.forward(&mut live, &b[..130], false, false).unwrap();
+        if others {
+            assert!(m.snapshot(&live).unwrap());
+        }
+        let mut st = m.resume(&a).unwrap();
+        assert_eq!(st.pos, 130);
+        assert_eq!(m.forward(&mut st, &a[130..], false, false).unwrap().logits, want);
+        m.free_state(st);
+        m.free_state(live);
+    }
+}

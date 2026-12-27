@@ -152,3 +152,37 @@ fn drafts_from_the_context_keep_the_output() {
     e.model.drop_snapshots();
     assert_eq!(tokens(&lc), e.model.generate(&c, 8).unwrap());
 }
+
+/// A draft head that writes past a page's end takes the page from a snapshot when the KV arena is
+/// full, as the model's own passes do.
+#[test]
+#[ignore]
+fn drafting_makes_room_in_a_full_arena() {
+    use opokay_model::{Draft, Speculate, argmax};
+    struct Greedy;
+    impl Speculate for Greedy {
+        fn draft(&mut self, logits: &[f32]) -> Draft {
+            Draft::one_hot(argmax(logits))
+        }
+        fn choose(&mut self, logits: &[f32], draft: Option<&Draft>) -> (u32, bool) {
+            let t = argmax(logits);
+            (t, draft.is_some_and(|d| d.token == t))
+        }
+    }
+    let Ok(path) = opokay_core::hub::snapshot("Qwen/Qwen3.5-0.8B") else {
+        eprintln!("no model; skipping");
+        return;
+    };
+    // (two pages of 128 tokens: one for the snapshot, one for the prompt)
+    let mut m = Model::load(&path, Cpu::new(), Options { kv_tokens: 256, slots: 1, snapshots: 1 }).unwrap();
+    m.load_mtp(&path).unwrap();
+    let mut st = m.new_state().unwrap();
+    m.forward(&mut st, &[5, 6, 7], false, false).unwrap();
+    assert!(m.snapshot(&st).unwrap());
+    m.free_state(st);
+    let ids: Vec<u32> = (0..128).map(|i| 100 + i * 37 % 9000).collect();
+    let mut st = m.new_state().unwrap();
+    let (logits, pend) = m.prefill_mtp(&mut st, &ids).unwrap();
+    let mut pend = pend.then(argmax(&logits));
+    assert!(!m.spec_round(&mut st, &mut pend, 2, &[], &mut Greedy).unwrap().is_empty());
+}

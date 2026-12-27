@@ -1,6 +1,6 @@
 //! Prints digests of the exact bits of the GPU's logits for the ways a model is fed (a prompt in
 //! one pass and in pieces, decoding, two sequences in a pass, a verification rolled back, a
-//! snapshot resumed, and with a draft head its rounds), so that a refactoring can be checked to
+//! snapshot resumed, and with a draft head its rounds) and what the drafts are taken to cost, so that a refactoring can be checked to
 //! change nothing. (`examples/bits` of opokay-model is the CPU's.)
 //!
 //! `cargo run --release -p opokay-gpu --example gpu_bits -- MODEL [--mtp HEAD] [--kv-f32] [--no-matrices]`
@@ -40,6 +40,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--mtp") {
         m.load_mtp(std::path::Path::new(&args[i + 1]))?;
     }
+    println!("costs {} {} {} moe {}", m.draft_cost(), m.row_cost(), m.mtp_feed_cost(), m.is_moe());
     let vocab = m.cfg.vocab_size;
     let ids: Vec<u32> = (0..2600).map(|i| ((i * 7919 % 50000) as u32 + 100) % vocab as u32).collect();
 

@@ -2,8 +2,9 @@
 //! attends to the keys its indexer picks), a hyper-connection and the experts, over a residual
 //! stream that is `hc` streams wide.
 
-use super::{Ffn, Mixer};
+use super::layer::{Ffn, Mixer, Read};
 use crate::backend::{Backend, HcWeights, IndexerWeights, PleWeights, Qkv};
+use crate::config::Config;
 
 pub(super) struct Q4Layer<W> {
     pub mixer: Mixer<W>,
@@ -13,6 +14,21 @@ pub(super) struct Q4Layer<W> {
     /// The attention layers'.
     pub idx: Option<IndexerWeights<W>>,
     pub ple: Option<PleWeights<W>>,
+}
+
+impl<W> Q4Layer<W> {
+    /// What a token reads: the mixer, the indexer, the two hyper-connections and the experts.
+    pub(super) fn read(&self, size: &impl Fn(&W) -> usize) -> Read {
+        let mut r = self.ffn.read(size);
+        r.all += self.mixer.matrices().into_iter().map(size).sum::<usize>();
+        r.all += hc_bytes(&self.hc_attn, size) + hc_bytes(&self.hc_ffn, size);
+        r.all += self.idx.as_ref().map_or(0, |i| size(&i.qk));
+        r
+    }
+}
+
+fn hc_bytes<W>(h: &HcWeights<W>, size: &impl Fn(&W) -> usize) -> usize {
+    size(&h.down) + size(&h.up) + h.inject.as_ref().map_or(0, size)
 }
 
 pub(super) struct Q4Weights<W> {
@@ -33,6 +49,35 @@ pub(super) struct Mtp4<W> {
     pub enorm: W,
     pub hnorm: W,
     pub head: HcWeights<W>,
+}
+
+impl<W> Mtp4<W> {
+    /// The block over the pass's rows (their tokens' embeddings `e`, and the main model's streams
+    /// `h`), with its K and V in the store's layer `full`: its streams.
+    pub(super) fn layer<B: Backend<Weight = W>>(
+        &self,
+        b: &mut B,
+        store: &mut B::Store,
+        mut full: usize,
+        e: &B::Tensor,
+        h: &B::Tensor,
+        cfg: &Config,
+    ) -> B::Tensor {
+        let (hc, hid, eps) = (cfg.qwen4().map_or(1, |q| q.hc), cfg.hidden_size, cfg.rms_norm_eps);
+        let en = b.rmsnorm(e, &self.enorm, eps);
+        let hn = b.rmsnorm(h, &self.hnorm, eps);
+        let ye = b.matmul(&en, &self.fc_e);
+        let mut res = b.repeat_cols(&ye, hc);
+        let streams = b.reshape(hn, hid);
+        let yh = b.matmul(&streams, &self.fc_h);
+        let yh = b.reshape(yh, hc * hid);
+        b.add_assign(&mut res, &yh);
+        layer(b, store, &self.layer, (&mut 0, &mut full), res, eps)
+    }
+
+    pub(super) fn bytes(&self, size: &impl Fn(&W) -> usize) -> usize {
+        self.layer.read(size).all + size(&self.fc_e) + size(&self.fc_h) + hc_bytes(&self.head, size)
+    }
 }
 
 /// The `hc` streams that start a pass: the embeddings `x`, repeated.

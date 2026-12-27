@@ -20,7 +20,7 @@ struct Snapshot {
 /// The KV arena and the state slots, shared by live sequences and snapshots: a snapshot gives
 /// way (least recently used first) when a sequence needs a slot or pages.
 pub(super) struct SeqPool {
-    pub(super) kv: KvCache,
+    kv: KvCache,
     free_slots: Vec<u32>,
     snapshots: Vec<Snapshot>,
     max_snapshots: usize,
@@ -28,7 +28,7 @@ pub(super) struct SeqPool {
 }
 
 /// Copies the KV pages `copies` lists (the arena's copy on write) in the backend's store.
-pub(super) fn apply_copies<B: QwenOps>(b: &mut B, store: &mut B::Store, copies: &[PageCopy]) {
+fn apply_copies<B: QwenOps>(b: &mut B, store: &mut B::Store, copies: &[PageCopy]) {
     for c in copies {
         b.copy_kv_page(store, c.src, c.dst, c.window);
     }
@@ -68,11 +68,38 @@ impl SeqPool {
 
     /// Drops the least recently used snapshot; `false` when there is none.
     fn evict_snapshot(&mut self) -> bool {
-        let Some(i) = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].used) else { return false };
+        self.evict_but(None)
+    }
+
+    /// [`SeqPool::evict_snapshot`], but not the one of the sequence `keep`.
+    fn evict_but(&mut self, keep: Option<SeqId>) -> bool {
+        let others = (0..self.snapshots.len()).filter(|&i| Some(self.snapshots[i].seq) != keep);
+        let Some(i) = others.min_by_key(|&i| self.snapshots[i].used) else { return false };
         let s = self.snapshots.swap_remove(i);
         self.kv.free_seq(s.seq);
         self.free_slots.push(s.slot);
         true
+    }
+
+    /// Runs `f`, which takes KV pages, and copies the pages it lists. While the arena is full
+    /// snapshots give way, the least recently used first (never the one of the sequence `keep`).
+    fn with_room<B: QwenOps, T>(
+        &mut self,
+        b: &mut B,
+        store: &mut B::Store,
+        keep: Option<SeqId>,
+        mut f: impl FnMut(&mut KvCache, &mut Vec<PageCopy>) -> Result<T>,
+    ) -> Result<T> {
+        let mut copies = Vec::new();
+        let r = loop {
+            match f(&mut self.kv, &mut copies) {
+                Err(e) if e.is::<KvFull>() && self.evict_but(keep) => continue,
+                r => break r,
+            }
+        };
+        // (also what a failed try listed: the sequence has those pages in its table already)
+        apply_copies(b, store, &copies);
+        r
     }
 
     /// Drops every snapshot.
@@ -96,19 +123,10 @@ impl SeqPool {
             self.evict_snapshot();
         }
         let Ok(slot) = self.take_slot() else { return Ok(false) };
-        let mut copies = Vec::new();
-        let seq = loop {
-            match self.kv.fork(st.seq, st.pos, &mut copies) {
-                Ok(seq) => break seq,
-                // (the KV arena is full: older snapshots go first)
-                Err(e) if e.is::<KvFull>() && self.evict_snapshot() => continue,
-                Err(_) => {
-                    self.free_slots.push(slot);
-                    return Ok(false);
-                }
-            }
+        let Ok(seq) = self.with_room(b, store, None, |kv, copies| kv.fork(st.seq, st.pos, copies)) else {
+            self.free_slots.push(slot);
+            return Ok(false);
         };
-        apply_copies(b, store, &copies);
         b.copy_slot(store, st.slot, slot);
         self.snapshots.push(Snapshot { seq, slot, used: self.clock });
         Ok(true)
@@ -126,34 +144,29 @@ impl SeqPool {
         let Some(i) = best else { return self.new_state(b, store) };
         self.clock += 1;
         self.snapshots[i].used = self.clock;
-        let (src_seq, src_slot) = (self.snapshots[i].seq, self.snapshots[i].slot);
-        let len = self.kv.seq_len(src_seq);
-        // (a slot for the new sequence: a free one, or one of another snapshot)
-        let slot = match self.free_slots.pop() {
-            Some(s) => s,
-            None => {
-                let other = (0..self.snapshots.len()).filter(|&j| j != i).min_by_key(|&j| self.snapshots[j].used);
-                let Some(j) = other else {
-                    // The only snapshot becomes the sequence itself.
-                    let s = self.snapshots.swap_remove(i);
-                    return Ok(State { seq: s.seq, slot: s.slot, pos: len });
-                };
-                let s = self.snapshots.swap_remove(j);
-                self.kv.free_seq(s.seq);
-                s.slot
+        let (src, src_slot) = (self.snapshots[i].seq, self.snapshots[i].slot);
+        let len = self.kv.seq_len(src);
+        if self.free_slots.is_empty() {
+            self.evict_but(Some(src));
+        }
+        let Some(slot) = self.free_slots.pop() else { return Ok(self.take_snapshot(src)) };
+        match self.with_room(b, store, Some(src), |kv, copies| kv.fork(src, len, copies)) {
+            Ok(seq) => {
+                b.copy_slot(store, src_slot, slot);
+                Ok(State { seq, slot, pos: len })
             }
-        };
-        let mut copies = Vec::new();
-        let seq = match self.kv.fork(src_seq, len, &mut copies) {
-            Ok(seq) => seq,
             Err(e) => {
                 self.free_slots.push(slot);
-                return Err(e);
+                if e.is::<KvFull>() { Ok(self.take_snapshot(src)) } else { Err(e) }
             }
-        };
-        apply_copies(b, store, &copies);
-        b.copy_slot(store, src_slot, slot);
-        Ok(State { seq, slot, pos: len })
+        }
+    }
+
+    /// The snapshot of the sequence `seq` becomes a live sequence itself (there is no room for both).
+    fn take_snapshot(&mut self, seq: SeqId) -> State {
+        let i = self.snapshots.iter().position(|s| s.seq == seq).expect("a snapshot");
+        let s = self.snapshots.swap_remove(i);
+        State { seq, slot: s.slot, pos: self.kv.seq_len(seq) }
     }
 
     /// Ends a sequence, freeing its KV pages and state slot.
@@ -170,16 +183,37 @@ impl SeqPool {
         store: &mut B::Store,
         seqs: &[(SeqId, &[u32])],
     ) -> Result<PassRows> {
-        let mut copies = Vec::new();
-        let rows = loop {
-            match self.kv.append(seqs, &mut copies) {
-                Ok(rows) => break rows,
-                // (the KV arena is full: snapshots go first)
-                Err(e) if e.is::<KvFull>() && self.evict_snapshot() => copies.clear(),
-                Err(e) => return Err(e),
-            }
-        };
-        apply_copies(b, store, &copies);
-        Ok(rows)
+        self.with_room(b, store, None, |kv, copies| kv.append(seqs, copies))
+    }
+
+    /// Makes the positions of `st` up to `end` writable without consuming them (a draft head writes
+    /// ahead of the sequence), and returns the sequence's page table.
+    pub(super) fn reserve_to<B: QwenOps>(
+        &mut self,
+        b: &mut B,
+        store: &mut B::Store,
+        st: &State,
+        end: usize,
+    ) -> Result<&[u32]> {
+        let ahead = end.saturating_sub(self.kv.seq_len(st.seq));
+        if ahead > 0 {
+            self.with_room(b, store, None, |kv, copies| kv.reserve_ahead(st.seq, ahead, copies))?;
+        }
+        Ok(self.kv.seq_pages(st.seq))
+    }
+
+    /// Forgets the tokens of `st` from `st.pos` on.
+    pub(super) fn truncate(&mut self, st: &State) {
+        self.kv.truncate(st.seq, st.pos);
+    }
+
+    /// Pages in the KV arena.
+    pub(super) fn pages(&self) -> usize {
+        self.kv.total_pages()
+    }
+
+    /// Positions a sequence may reach.
+    pub(super) fn max_pos(&self) -> usize {
+        self.kv.max_pos()
     }
 }
